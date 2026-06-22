@@ -231,8 +231,13 @@ Create `metadata.json` file with the below metadata:
     - `accel` *(optional, default `"kvm"`)*: value passed verbatim to `-accel`.
       Use `"tcg"` to skip KVM (CI runners without `/dev/kvm`, ARM hosts via x86 emulation, …).
     - `globals`: list of strings, each emitted as `-global <value>`.
-    - `objects`: list of strings, each emitted as `-object <value>`.
+    - `objects`: list of strings, each emitted as `-object <value>`. Must precede `numas`.
+    - `numas`: list of strings, each emitted as `-numa <value>`.
+    - `acpi_tables`: list of strings, each emitted as `-acpitable <value>`. Note: distinct from the top-level `boot_config.acpi_tables` file path.
+    - `chardevs`: list of strings, each emitted as `-chardev <value>`. Must precede `netdevs` and `devices` (vhost-user netdevs reference chardevs by id).
     - `netdevs`: list of strings, each emitted as `-netdev <value>`.
+    - `blockdevs`: list of strings, each emitted as `-blockdev <value>`.
+    - `drives`: list of strings, each emitted as `-drive <value>`.
     - `devices`: list of strings, each emitted as `-device <value>`.
       **Order is part of the API contract**: QEMU's PCI auto-slot assignment iterates `-device` arguments in command-line order and picks the lowest free slot, so `devices` must be authored in the same order as the reference launch you are mirroring.
       A `slot=N` argument on a `pcie-root-port` is only a hint and shifts if the slot is already taken by an earlier auto-assigned device.

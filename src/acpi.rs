@@ -387,8 +387,23 @@ fn build_qemu_args(qemu: Option<&QemuShape>, cpus: u8, memory: &str) -> Result<V
             for v in &q.objects {
                 push(&mut args, "-object", v);
             }
+            for v in &q.numas {
+                push(&mut args, "-numa", v);
+            }
+            for v in &q.acpi_tables {
+                push(&mut args, "-acpitable", v);
+            }
+            for v in &q.chardevs {
+                push(&mut args, "-chardev", v);
+            }
             for v in &q.netdevs {
                 push(&mut args, "-netdev", v);
+            }
+            for v in &q.blockdevs {
+                push(&mut args, "-blockdev", v);
+            }
+            for v in &q.drives {
+                push(&mut args, "-drive", v);
             }
             for v in &q.devices {
                 push(&mut args, "-device", v);
@@ -800,7 +815,12 @@ mod tests {
             accel: "tcg".into(),
             globals: vec!["q35-pcihost.pci-hole64-size=4096G".into()],
             objects: vec!["memory-backend-ram,id=mem0,size=16384M".into()],
+            numas: vec![],
+            acpi_tables: vec![],
             netdevs: vec!["hubport,id=net0,hubid=0".into()],
+            blockdevs: vec![],
+            drives: vec![],
+            chardevs: vec![],
             devices: vec![
                 "e1000,netdev=net0,bus=pcie.0,addr=0x2,romfile=".into(),
                 "virtio-rng-pci".into(),
@@ -814,8 +834,9 @@ mod tests {
             .map(|s| s.into_string().unwrap())
             .collect::<Vec<_>>();
 
-        // Core seven flags first (in a documented order), then -machine, then
-        // user-supplied lists in -global / -object / -netdev / -device / -fw_cfg order.
+        // Core flags first, then -machine, then user-supplied lists in order:
+        // -global / -object / -numa / -acpitable / -chardev / -netdev / -blockdev
+        // / -drive / -device / -fw_cfg.
         assert_eq!(
             args,
             vec![
@@ -862,6 +883,11 @@ mod tests {
             accel: "kvm".into(),
             globals: vec![],
             objects: vec![],
+            numas: vec![],
+            acpi_tables: vec![],
+            chardevs: vec![],
+            blockdevs: vec![],
+            drives: vec![],
             netdevs: vec![],
             devices: vec![],
             fw_cfg: vec![],
@@ -894,6 +920,11 @@ mod tests {
             accel: "kvm".into(),
             globals: vec![],
             objects: vec![],
+            numas: vec![],
+            acpi_tables: vec![],
+            chardevs: vec![],
+            blockdevs: vec![],
+            drives: vec![],
             netdevs: vec![],
             devices: vec![],
             fw_cfg: vec![],
@@ -931,6 +962,11 @@ mod tests {
                 accel: "kvm".into(),
                 globals: vec![],
                 objects: vec![],
+                numas: vec![],
+                acpi_tables: vec![],
+                chardevs: vec![],
+                blockdevs: vec![],
+                drives: vec![],
                 netdevs: vec![],
                 devices: vec![],
                 fw_cfg: vec![],
@@ -953,6 +989,11 @@ mod tests {
                 accel: "kvm".into(),
                 globals: vec![],
                 objects: vec![],
+                numas: vec![],
+                acpi_tables: vec![],
+                chardevs: vec![],
+                blockdevs: vec![],
+                drives: vec![],
                 netdevs: vec![],
                 devices: vec![],
                 fw_cfg: vec![],
@@ -974,6 +1015,11 @@ mod tests {
             accel: "kvm".into(),
             globals: vec![],
             objects: vec![],
+            numas: vec![],
+            acpi_tables: vec![],
+            chardevs: vec![],
+            blockdevs: vec![],
+            drives: vec![],
             netdevs: vec![],
             devices: vec![],
             fw_cfg: vec![],
@@ -1001,6 +1047,11 @@ mod tests {
             accel: "kvm".into(),
             globals: vec![],
             objects: vec![],
+            numas: vec![],
+            acpi_tables: vec![],
+            chardevs: vec![],
+            blockdevs: vec![],
+            drives: vec![],
             netdevs: vec![],
             devices: vec![],
             fw_cfg: vec![],
@@ -1042,6 +1093,11 @@ mod tests {
             accel: "kvm".into(),
             globals: vec![],
             objects: vec![],
+            numas: vec![],
+            acpi_tables: vec![],
+            chardevs: vec![],
+            blockdevs: vec![],
+            drives: vec![],
             netdevs: vec![],
             devices: vec![],
             fw_cfg: vec![],
@@ -1062,5 +1118,80 @@ mod tests {
         assert_eq!(format_qemu_memory_arg("1024B").unwrap(), "1024B");
         assert!(format_qemu_memory_arg("2048").is_err());
         assert!(format_qemu_memory_arg("").is_err());
+    }
+
+    #[test]
+    fn build_qemu_args_new_flags_ordered_correctly() {
+        // Non-empty values for every new pass-through list to lock in their relative order.
+        let shape = QemuShape {
+            machine: "q35".into(),
+            cpu: "host".into(),
+            accel: "kvm".into(),
+            globals: vec![],
+            objects: vec!["memory-backend-ram,id=mem0,size=8G".into()],
+            numas: vec![
+                "node,nodeid=0,cpus=0-1".into(),
+                "node,nodeid=1,cpus=2-3".into(),
+            ],
+            acpi_tables: vec!["sig=SSDT,data=foo".into()],
+            chardevs: vec!["socket,id=char0,path=/tmp/qemu.sock,server=on,wait=off".into()],
+            netdevs: vec!["vhost-user,chardev=char0,id=net0".into()],
+            blockdevs: vec!["node-name=root,driver=file,filename=disk.img".into()],
+            drives: vec!["file=disk.img,if=none,id=drive0".into()],
+            devices: vec![
+                "virtio-net-pci,netdev=net0".into(),
+                "virtio-blk,drive=drive0".into(),
+            ],
+            fw_cfg: vec![],
+            serial: None,
+        };
+        let args = build_qemu_args(Some(&shape), 4, "8G")
+            .unwrap()
+            .into_iter()
+            .map(|s| s.into_string().unwrap())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            args,
+            vec![
+                "-accel",
+                "kvm",
+                "-m",
+                "8G",
+                "-smp",
+                "4,maxcpus=4",
+                "-cpu",
+                "host",
+                "-no-reboot",
+                "-nodefaults",
+                "-vga",
+                "none",
+                "-nographic",
+                "-bios",
+                OVMF_IN_CONTAINER,
+                "-machine",
+                "q35,smm=off,pic=off",
+                "-object",
+                "memory-backend-ram,id=mem0,size=8G",
+                "-numa",
+                "node,nodeid=0,cpus=0-1",
+                "-numa",
+                "node,nodeid=1,cpus=2-3",
+                "-acpitable",
+                "sig=SSDT,data=foo",
+                "-chardev",
+                "socket,id=char0,path=/tmp/qemu.sock,server=on,wait=off",
+                "-netdev",
+                "vhost-user,chardev=char0,id=net0",
+                "-blockdev",
+                "node-name=root,driver=file,filename=disk.img",
+                "-drive",
+                "file=disk.img,if=none,id=drive0",
+                "-device",
+                "virtio-net-pci,netdev=net0",
+                "-device",
+                "virtio-blk,drive=drive0",
+            ]
+        );
     }
 }
