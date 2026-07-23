@@ -7,7 +7,7 @@
 use anyhow::{bail, Context, Result};
 use log::{info, warn};
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub(crate) const DOCKERFILE_QEMU: &str = include_str!("../Dockerfile.qemu");
@@ -204,9 +204,13 @@ pub fn resolve_qemu_archive_version(pkg: &QemuPkg) -> Result<String> {
     run_version_resolver(build_ctx.path(), pkg)
 }
 
+/// A host file and the container path it is bind-mounted at read-only.
+pub(crate) type ReadOnlyMount = (PathBuf, String);
+
 pub(crate) fn run_docker_container(
     bios: &Path,
     output_dir: &Path,
+    inputs: &[ReadOnlyMount],
     qemu_args: &[OsString],
     need_kvm: bool,
     need_vhost_vsock: bool,
@@ -244,6 +248,10 @@ pub(crate) fn run_docker_container(
         .arg(format!("{}:{OVMF_IN_CONTAINER}:ro", bios.display()));
     cmd.arg("-v")
         .arg(format!("{}:/output", output_dir.display()));
+    for (host, container) in inputs {
+        cmd.arg("-v")
+            .arg(format!("{}:{container}:ro", host.display()));
+    }
     cmd.arg(ACPI_TABLES_IMAGE_NAME);
     cmd.args(qemu_args);
 

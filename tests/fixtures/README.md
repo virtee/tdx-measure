@@ -15,7 +15,8 @@ tests/fixtures/
 ├── canonical-defaults/
 │   ├── metadata.json            # input config (cpu / memory / qemu block / ...)
 │   ├── acpi_tables.bin          # the ACPI blob the tool produces for this shape
-│   └── expected.json            # { mrtd, rtmr0 } expected from --platform-only
+│   ├── expected.json            # { mrtd, rtmr0 } expected from --platform-only
+│   └── distribution             # optional; --distribution used to regenerate this fixture
 ├── q35-with-hpet/
 │   └── … (same layout)
 ├── q35-32vcpu-16g-tables/
@@ -81,6 +82,9 @@ All firmware files are local test prerequisites.
 They are created or validated by `tests/fetch_fixtures.sh`.
 The test suite does not build them automatically.
 Run that script once after checking out the repository, or again whenever its pinned inputs change.
+Each fixture is regenerated with `--distribution` read from its optional one-line `distribution` file, or `ubuntu:26.04` when there is none.
+The distribution selects the QEMU release the dumper builds, so a fixture captured from a TD running another QEMU must pin the matching distribution.
+`canonical-defaults` pins `ubuntu:25.04`, the kobuk-team/tdx-release PPA QEMU 9.2.1 that Canonical's direct-boot reference is built against.
 The `upstream-edk2-202502`, `upstream-edk2-202505` and both `upstream-edk2-202511*` fixtures read their captured tables from `q35-32vcpu-16g-tables/`, which their live TDs reproduced byte for byte, instead of committing copies.
 Upstream OVMF only measures the SMBIOS table into RTMR0 from `edk2-stable202505` onward, so `upstream-edk2-202502` does not set `boot_config.smbios`.
 
@@ -116,7 +120,7 @@ The fixtures fall into two flavours depending on where the ground-truth bytes in
 
 Adding a new tool-generated fixture: `mkdir tests/fixtures/<name>/` + a new `metadata.json`, then `tests/regen_fixtures.sh` populates the rest.
 
-Adding a new runtime-captured fixture: drop in the externally-extracted `acpi_tables.bin` first, then write `metadata.json` describing the QEMU shape that produced it.
+Adding a new runtime-captured fixture: drop in the externally-extracted `acpi_tables.bin` first, then write `metadata.json` describing the QEMU shape that produced it, and a `distribution` file naming the distribution whose QEMU release the TD ran.
 `tests/regen_fixtures.sh` will then verify the dumper's round-trip on it (i.e. the regen output must equal the externally-captured bytes); if you change the dumper and the runtime-captured fixture starts failing, that's the dumper drifting from real-TD behaviour.
 
 ## Direct-runtime cases

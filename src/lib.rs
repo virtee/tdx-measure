@@ -26,6 +26,7 @@ mod image;
 mod kernel;
 mod machine;
 mod num;
+mod qemu_sanitize;
 mod secure_boot;
 mod smbios;
 mod tdvf;
@@ -285,13 +286,13 @@ pub struct QemuShape {
     #[serde(default)]
     pub acpi_tables: Vec<String>,
     #[serde(default)]
+    pub chardevs: Vec<String>,
+    #[serde(default)]
     pub netdevs: Vec<String>,
     #[serde(default)]
     pub blockdevs: Vec<String>,
     #[serde(default)]
     pub drives: Vec<String>,
-    #[serde(default)]
-    pub chardevs: Vec<String>,
     #[serde(default)]
     pub devices: Vec<String>,
     #[serde(default)]

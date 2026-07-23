@@ -72,6 +72,19 @@ fn fixture_accel(fixture: &Path) -> String {
         .to_string()
 }
 
+/// Distribution used for a fixture that has no `distribution` file.
+const DEFAULT_DISTRIBUTION: &str = "ubuntu:26.04";
+
+/// Returns the `--distribution` a fixture is regenerated with, which selects the QEMU the dumper builds.
+/// A fixture pins it in an optional one-line `distribution` file, because its `acpi_tables.bin` only reproduces under the QEMU that produced it.
+fn fixture_distribution(fixture: &Path) -> String {
+    match std::fs::read_to_string(fixture.join("distribution")) {
+        Ok(raw) => raw.trim().to_string(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DEFAULT_DISTRIBUTION.to_string(),
+        Err(e) => panic!("read {}/distribution: {e}", fixture.display()),
+    }
+}
+
 fn host_has_kvm() -> bool {
     Path::new("/dev/kvm").exists()
 }
@@ -115,14 +128,7 @@ fn create_acpi_tables_reproduces_each_fixture_byte_for_byte() {
         let stash = captured.with_extension("bin.stash");
         std::fs::rename(&captured, &stash).expect("stash captured bytes");
 
-        // `canonical-defaults` is tested against ubuntu:25.04 (Canonical fallback).
-        // Every other fixture is tested against ubuntu:26.04 (qemu block).
-        let distro = if name == "canonical-defaults" {
-            "ubuntu:25.04"
-        } else {
-            "ubuntu:26.04"
-        };
-
+        let distro = fixture_distribution(&fixture);
         let ovmf_version = ovmf_version_for_fixture(&name);
 
         let status = Command::new(&cli)
@@ -130,7 +136,7 @@ fn create_acpi_tables_reproduces_each_fixture_byte_for_byte() {
             .args(["--platform-only", "--boot-mode", "direct"])
             .args([
                 "--distribution",
-                distro,
+                &distro,
                 "--ovmf-version",
                 &ovmf_version,
                 "--create-acpi-tables",

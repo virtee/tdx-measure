@@ -39,14 +39,14 @@ if [[ ! -f "$fixtures/OVMF.fd" ]]; then
     exit 1
 fi
 
-# distro chosen per fixture: `canonical-defaults` uses ubuntu:25.04 (matches the
-# kobuk-team/tdx-release PPA QEMU 9.2.1 that Canonical's direct-boot reference
-# is built against); everything else uses ubuntu:26.04 (main-archive QEMU 10.2.1).
+# A fixture pins the distribution, and so the QEMU the dumper builds, in an optional one-line `distribution` file.
+# Fixtures without one use ubuntu:26.04 (main-archive QEMU 10.2.1).
 distro_for() {
-    case "$1" in
-        canonical-defaults) echo "ubuntu:25.04" ;;
-        *)                  echo "ubuntu:26.04" ;;
-    esac
+    if [[ -f "$1/distribution" ]]; then
+        tr -d '[:space:]' < "$1/distribution"
+    else
+        echo "ubuntu:26.04"
+    fi
 }
 
 # `upstream-edk2-<YYYYMM>` fixtures pin their own versioned firmware built from the matching `edk2-stableYYYYMM` tag (see tests/fixtures/README.md);
@@ -75,7 +75,7 @@ for dir in "$fixtures"/*/; do
         continue
     fi
 
-    distro="$(distro_for "$name")"
+    distro="$(distro_for "$dir")"
     ovmf_version="$(ovmf_version_for "$name")"
 
     case "$name" in

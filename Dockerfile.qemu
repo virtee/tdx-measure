@@ -54,6 +54,10 @@ RUN apt-get update && \
         build-essential \
         git \
         libglib2.0-dev \
+        libslirp-dev \
+        libnuma-dev \
+        seabios \
+        ipxe-qemu \
         meson \
         ninja-build \
         python3-pycotap \
@@ -104,10 +108,11 @@ RUN ./configure \
     --disable-libiscsi \
     --disable-vnc-jpeg \
     --enable-kvm \
+    --enable-slirp \
     --disable-lzo \
     --disable-curses \
     --disable-libnfs \
-    --disable-numa \
+    --enable-numa \
     --disable-opengl \
     --disable-rbd \
     --disable-vnc-sasl \
