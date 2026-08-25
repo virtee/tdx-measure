@@ -34,6 +34,9 @@ pub const OVMF_FW_CFG_VERSION: (u16, u8) = (2025, 5);
 /// The upstream release that introduced SMBIOS table measurement into RTMR0.
 pub const OVMF_SMBIOS_VERSION: (u16, u8) = (2025, 5);
 
+/// The upstream release that changed initrd command-line ordering.
+pub const OVMF_INITRD_PREFIX_VERSION: (u16, u8) = (2025, 8);
+
 /// Package metadata for a single supported distribution.
 pub struct DistributionDef {
     pub name: &'static str,
@@ -86,7 +89,7 @@ pub const SUPPORTED_DISTRIBUTIONS: SupportedDistributions = SupportedDistributio
         qemu_default_version: "1:10.2.1+ds-1ubuntu4",
         qemu_base_image:
             "ubuntu:26.04@sha256:f3d28607ddd78734bb7f71f117f3c6706c666b8b76cbff7c9ff6e5718d46ff64",
-        ovmf_default_version: "edk2-stable202505",
+        ovmf_default_version: "2025.11-3ubuntu7.2",
     },
 ]);
 
