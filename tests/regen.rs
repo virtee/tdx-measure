@@ -3,7 +3,7 @@
 //! checked-in `acpi_tables.bin`. Gated behind `#[ignore]` because they need:
 //!
 //!   - Docker (with buildx)
-//!   - Internet (to fetch the Ubuntu QEMU source on first build of the image)
+//!   - Internet (to fetch the official QEMU release tarball on first build of the image)
 //!   - A few minutes to compile QEMU
 //!
 //! For the `canonical-defaults` fixture (no `qemu` block in metadata.json) the
@@ -17,6 +17,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+
+// The generator uses a shared Docker image tag and container name.
+static GENERATOR_LOCK: Mutex<()> = Mutex::new(());
 
 fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -105,6 +109,7 @@ fn ovmf_version_for_fixture(name: &str) -> String {
 #[test]
 #[ignore = "needs Docker + buildx + several minutes; run with --ignored"]
 fn create_acpi_tables_reproduces_each_fixture_byte_for_byte() {
+    let _guard = GENERATOR_LOCK.lock().unwrap();
     let cli = cli_binary();
     assert!(
         cli.exists() || which("tdx-measure"),
@@ -167,6 +172,66 @@ fn create_acpi_tables_reproduces_each_fixture_byte_for_byte() {
             regenerated == expected_bytes,
             "{name}: regenerated acpi_tables.bin differs from checked-in fixture",
         );
+    }
+}
+
+#[test]
+#[ignore = "needs Docker + buildx + several minutes; run with --ignored"]
+fn qemu_8_1_generates_acpi_and_platform_measurements() {
+    let _guard = GENERATOR_LOCK.lock().unwrap();
+    let bios = fixtures_dir()
+        .join("OVMF.fd")
+        .canonicalize()
+        .expect("fetch the shared firmware first: ./tests/fetch_ovmf.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let metadata_path = dir.path().join("metadata.json");
+    let metadata = serde_json::json!({
+        "boot_config": {
+            "cpus": 2,
+            "memory": "1G",
+            "bios": bios,
+            "acpi_tables": "acpi_tables.bin",
+            "qemu": {
+                "machine": "pc-q35-8.1,hpet=off,confidential-guest-support=tdx",
+                "cpu": "Skylake-Server,phys-bits=46",
+                "accel": "tcg",
+                "objects": ["tdx-guest,id=tdx"],
+                "devices": ["virtio-rng-pci"],
+                "serial": "stdio"
+            }
+        },
+        "direct": {"kernel": "/dev/null", "initrd": "/dev/null", "cmdline": ""}
+    });
+    std::fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    let measurements_path = dir.path().join("measurements.json");
+    let status = Command::new(cli_binary())
+        .arg(&metadata_path)
+        .args(["--platform-only", "--boot-mode", "direct", "--json-file"])
+        .arg(&measurements_path)
+        .args([
+            "--qemu-version",
+            "8.1.3",
+            "--ovmf-version",
+            "2025.02-3ubuntu2",
+            "--create-acpi-tables",
+        ])
+        .status()
+        .expect("invoke CLI; build it first with cargo build --release");
+    assert!(status.success(), "QEMU 8.1.3 ACPI generation failed");
+
+    let tables = std::fs::read(dir.path().join("acpi_tables.bin")).unwrap();
+    for signature in [b"DSDT", b"FACP", b"APIC", b"RSDT"] {
+        assert!(
+            tables.windows(4).any(|bytes| bytes == signature),
+            "generated tables missing {signature:?}"
+        );
+    }
+    let measurements: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(measurements_path).unwrap()).unwrap();
+    for register in ["mrtd", "rtmr0"] {
+        let value = measurements[register].as_str().unwrap();
+        assert_eq!(value.len(), 96, "{register} must contain SHA-384 hex");
+        assert!(value.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 }
 

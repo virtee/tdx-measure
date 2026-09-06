@@ -4,7 +4,6 @@
  * Copyright (c) 2025-2026 Intel Corporation
  * SPDX-License-Identifier: Apache-2.0
  */
-use crate::docker::QemuPkg;
 use crate::image::BootDisk;
 use crate::tdvf::{
     boot_current_starts_fallback, ovmf_measures_separator_in_rtmr0, page_add_order, Tdvf,
@@ -124,7 +123,8 @@ pub struct Machine<'a> {
     pub metadata_path: &'a Path,
     pub create_acpi_table: bool,
     pub qemu_release: Option<(u32, u32)>,
-    pub qemu_pkg: Option<QemuPkg<'a>>,
+    /// Official QEMU release used to generate ACPI tables when `create_acpi_table` is set.
+    pub qemu_version: Option<&'a str>,
     pub ovmf_version: Option<(u16, u8)>,
     /// Cached UKI metadata populated during measurement so callers (e.g. `--transcript`) do not re-read the disk.
     /// `Mutex` keeps `Machine` `Sync` while allowing each measurement or boot-disk change to refresh the cache.

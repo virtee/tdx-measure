@@ -11,8 +11,7 @@ use fs_err as fs;
 use std::path::{Path, PathBuf};
 use tdx_measure::{
     measured_kernel_is_patched, parse_memory_size, parse_ovmf_version, parse_qemu_version,
-    resolve_qemu_archive_version, BootMode, ImageConfig, Machine, MeasurementSelection, QemuPkg,
-    TdxMeasurements, SUPPORTED_DISTRIBUTIONS,
+    BootMode, ImageConfig, Machine, MeasurementSelection, TdxMeasurements, SUPPORTED_DISTRIBUTIONS,
 };
 
 mod transcript;
@@ -54,29 +53,19 @@ struct Cli {
     #[arg(long)]
     transcript: Option<PathBuf>,
 
-    /// Select distribution defaults for QEMU and OVMF.
-    /// Supported: ubuntu:25.04, ubuntu:26.04.
+    /// Select distribution defaults for the QEMU and OVMF versions.
+    /// Supported: ubuntu:25.04 (QEMU 9.2.1), ubuntu:26.04 (QEMU 10.2.1).
     #[arg(long)]
     distribution: Option<String>,
 
-    /// Select or override the QEMU source-package version.
-    /// Must name the major and minor version (e.g. "10.2" or "1:10.2.1+ds-1ubuntu4");
-    /// a major version alone, such as "10", is rejected.
-    /// Pins the version fetched and compiled in Docker for --create-acpi-tables.
-    /// Pass "" to fetch the latest package version for the base image's release.
+    /// Select or override the official QEMU release version (X.Y.Z or X.Y.Z-rcN, e.g. 10.2.1).
+    /// Distribution package versions such as 1:10.2.1+ds-1ubuntu4 are rejected; pass the upstream release they are based on.
+    /// --create-acpi-tables downloads this release from download.qemu.org, verifies its signature, and compiles it in Docker.
     /// During direct boot, QEMU may modify the kernel's setup header before OVMF measures the kernel into RTMR[1].
     /// For Intel TDX guests, QEMU versions before 10.0 modify the measured kernel, while 10.2 and later leave it unchanged.
     /// With QEMU 10.0 or 10.1, the result depends on --ovmf-version.
     #[arg(long)]
     qemu_version: Option<String>,
-
-    /// QEMU package source: main | ppa:<OWNER>/<NAME> (only used with --create-acpi-tables).
-    #[arg(long, requires_all = ["create_acpi_tables", "qemu_base_image"])]
-    qemu_source: Option<String>,
-
-    /// Base OCI image used to build QEMU (only used with --create-acpi-tables).
-    #[arg(long, requires_all = ["create_acpi_tables", "qemu_source"])]
-    qemu_base_image: Option<String>,
 
     /// Select or override the OVMF version (accepted: edk2-stableYYYYMM or YYYY.MM-N[ubuntuN[.N]][+SUFFIX]).
     /// Only these OVMF package version patterns are supported, not the general Debian version grammar, so for example 2024.02-3.1 is rejected.
@@ -93,7 +82,7 @@ struct Cli {
     ovmf_version: Option<String>,
 
     /// Generate ACPI tables for direct boot when RTMR0 is selected.
-    /// Requires --distribution or both --qemu-source and --qemu-base-image.
+    /// Requires --qemu-version or --distribution.
     #[arg(long)]
     create_acpi_tables: bool,
 }
@@ -243,7 +232,7 @@ impl ResolvedBootInputs {
         metadata_path: &'a Path,
         create_acpi_table: bool,
         qemu_release: Option<(u32, u32)>,
-        qemu_pkg: Option<QemuPkg<'a>>,
+        acpi_qemu_version: Option<&'a str>,
         ovmf_version: Option<(u16, u8)>,
     ) -> Machine<'a> {
         Machine::builder()
@@ -272,58 +261,13 @@ impl ResolvedBootInputs {
             .metadata_path(metadata_path)
             .create_acpi_table(create_acpi_table)
             .maybe_qemu_release(qemu_release)
-            .maybe_qemu_pkg(qemu_pkg)
+            .maybe_qemu_version(acpi_qemu_version)
             .maybe_ovmf_version(ovmf_version)
             .build()
     }
 }
 
-/// The QEMU source, version, and base image overrides given on the command line.
-/// Grouped into one struct so these three same-typed `Option<&str>` values are set and read by name, not by position.
-struct QemuOverrides<'a> {
-    pub version: Option<&'a str>,
-    pub source: Option<&'a str>,
-    pub base_image: Option<&'a str>,
-}
-
-/// Resolves the QEMU source, version, and base image to fetch/build for a given distribution, applying pinned per-distribution defaults and honoring any explicit overrides.
-fn qemu_pkg_for<'a>(
-    distribution: &'a str,
-    qemu_overrides: QemuOverrides<'a>,
-) -> Result<QemuPkg<'a>> {
-    if distribution.is_empty() {
-        // Case 1: no --distribution given, so every QEMU parameter must come from an explicit override.
-        let source = qemu_overrides.source.ok_or_else(|| {
-            anyhow!("--qemu-source is required when --distribution is not specified")
-        })?;
-        let version = qemu_overrides.version.unwrap_or("");
-        let base_image = qemu_overrides.base_image.ok_or_else(|| {
-            anyhow!("--qemu-base-image is required when --distribution is not specified")
-        })?;
-        Ok(QemuPkg {
-            source,
-            version,
-            base_image,
-        })
-    } else {
-        let def = SUPPORTED_DISTRIBUTIONS.find(distribution).ok_or_else(|| {
-            anyhow!(
-                "unsupported distribution: {distribution}. Supported: {}",
-                SUPPORTED_DISTRIBUTIONS.join(", ")
-            )
-        })?;
-
-        // Case 2: --distribution given and a field has no override -> use that distribution's pinned default.
-        // Case 3: --distribution given and a field has an override -> the override wins for that field.
-        Ok(QemuPkg {
-            source: qemu_overrides.source.unwrap_or(def.qemu_source),
-            version: qemu_overrides.version.unwrap_or(def.qemu_default_version),
-            base_image: qemu_overrides.base_image.unwrap_or(def.qemu_base_image),
-        })
-    }
-}
-
-/// Indicates whether no QEMU version is needed, a version has been parsed, or the archive tip must be resolved later.
+/// Indicates whether no QEMU version is needed or one has been parsed.
 #[derive(Debug)]
 enum QemuVersionSelection<'a> {
     NotNeeded,
@@ -331,33 +275,27 @@ enum QemuVersionSelection<'a> {
         version: &'a str,
         release: (u32, u32),
     },
-    ArchiveTip(QemuPkg<'a>),
 }
 
 /// Parses a QEMU package version string into its (major, minor) release, returning a CLI-formatted error on failure.
 fn parse_qemu_release(version: &str) -> Result<(u32, u32)> {
     parse_qemu_version(version).ok_or_else(|| {
         anyhow!(
-            "QEMU version '{version}' is invalid; expected a major and minor version, like '10.2' or '1:10.2.1+ds-1ubuntu4'"
+            "QEMU version '{version}' is invalid; use an official QEMU release version in the format X.Y.Z or X.Y.Z-rcN (e.g. 10.2.1) as published on https://download.qemu.org; for a distribution package such as 1:10.2.1+ds-1ubuntu4, pass its upstream release 10.2.1"
         )
     })
 }
 
-/// Selects and parses a QEMU version or prepares a package for a deferred archive-tip lookup.
-/// A non-empty `--qemu-version` overrides the distribution's pinned default.
-/// An empty `--qemu-version` requests the archive tip for direct-boot RTMR1 or ACPI generation; other selections skip this lookup.
-/// Returns `NotNeeded` when neither a known version nor an archive-tip lookup applies.
-/// The caller validates `create_acpi_table` before calling, so `true` implies direct boot with RTMR0 selected.
+/// Selects and parses the QEMU release for measurement and ACPI generation.
+/// An explicit `--qemu-version` overrides the distribution's default.
+/// Returns `NotNeeded` when neither is given and the selection does not require a version.
 fn resolve_qemu_version_from_cli(
     config: &Cli,
     selection: MeasurementSelection,
     boot_mode: BootMode,
-    create_acpi_table: bool,
 ) -> Result<QemuVersionSelection<'_>> {
     let qemu_version_flag = config.qemu_version.as_deref();
     let distribution = config.distribution.as_deref();
-    let qemu_source = config.qemu_source.as_deref();
-    let qemu_base_image = config.qemu_base_image.as_deref();
 
     // Direct-boot RTMR1 measurement requires either a version or a distribution.
     if boot_mode.is_direct()
@@ -372,55 +310,10 @@ fn resolve_qemu_version_from_cli(
         ));
     }
 
-    // An explicit empty string means "resolve the current archive tip" rather than "no version".
-    if qemu_version_flag == Some("") {
-        if !(create_acpi_table || (boot_mode.is_direct() && selection.rtmr1)) {
-            return Ok(QemuVersionSelection::NotNeeded);
-        }
-
-        // Clap only allows source and base image overrides with ACPI generation.
-        if distribution.is_none() && qemu_source.is_none() && qemu_base_image.is_none() {
-            let hint = if create_acpi_table {
-                "Provide --distribution or both --qemu-source and --qemu-base-image to resolve the QEMU archive tip."
-            } else {
-                "--distribution is required when --qemu-version is empty (archive tip). Alternatively, pass an explicit version such as --qemu-version 10.2."
-            };
-            return Err(anyhow!(
-                "{hint} Supported distributions: {}",
-                SUPPORTED_DISTRIBUTIONS.join(", ")
-            ));
-        }
-
-        // Without --distribution, both --qemu-source and --qemu-base-image must be given together.
-        if distribution.is_none() && (qemu_source.is_none() || qemu_base_image.is_none()) {
-            let missing = match (qemu_source.is_none(), qemu_base_image.is_none()) {
-                (true, false) => "--qemu-source",
-                (false, true) => "--qemu-base-image",
-                _ => "--qemu-source and --qemu-base-image",
-            };
-            return Err(anyhow!(
-                "If --distribution is omitted, {missing} is also required. \
-                 Supported distributions: {}",
-                SUPPORTED_DISTRIBUTIONS.join(", ")
-            ));
-        }
-
-        // Prepare the package for a later lookup, applying distribution defaults to any unset source or base image.
-        return qemu_pkg_for(
-            distribution.unwrap_or(""),
-            QemuOverrides {
-                version: Some(""),
-                source: qemu_source,
-                base_image: qemu_base_image,
-            },
-        )
-        .map(QemuVersionSelection::ArchiveTip);
-    }
-
     let version = qemu_version_flag.or_else(|| {
         distribution
             .and_then(|d| SUPPORTED_DISTRIBUTIONS.find(d))
-            .map(|def| def.qemu_default_version)
+            .map(|def| def.qemu_version)
     });
     match version {
         Some(version) => Ok(QemuVersionSelection::Known {
@@ -428,45 +321,6 @@ fn resolve_qemu_version_from_cli(
             release: parse_qemu_release(version)?,
         }),
         None => Ok(QemuVersionSelection::NotNeeded),
-    }
-}
-
-/// Builds the QEMU package handed to the ACPI table build, pinned to `resolved_version`.
-/// Returns `None` when `create_acpi_table` is false and relies on the caller to validate that flag.
-fn qemu_pkg_for_acpi_generation<'a>(
-    config: &'a Cli,
-    create_acpi_table: bool,
-    resolved_version: Option<&'a str>,
-) -> Result<Option<QemuPkg<'a>>> {
-    if !create_acpi_table {
-        return Ok(None);
-    }
-    qemu_pkg_for(
-        config.distribution.as_deref().unwrap_or(""),
-        QemuOverrides {
-            version: resolved_version,
-            source: config.qemu_source.as_deref(),
-            base_image: config.qemu_base_image.as_deref(),
-        },
-    )
-    .map(Some)
-}
-
-/// Owned counterpart of `QemuPkg` holding resolved QEMU package parameters across CLI stages.
-struct ResolvedQemuPkg {
-    source: String,
-    version: String,
-    base_image: String,
-}
-
-impl ResolvedQemuPkg {
-    /// Borrows the owned QEMU package fields as a `QemuPkg` view for `Machine`.
-    fn as_qemu_pkg(&self) -> QemuPkg<'_> {
-        QemuPkg {
-            source: &self.source,
-            version: &self.version,
-            base_image: &self.base_image,
-        }
     }
 }
 
@@ -486,7 +340,7 @@ struct PreparedInputs<'a> {
     boot_mode: BootMode,
     create_acpi_table: bool,
     qemu_release: Option<(u32, u32)>,
-    qemu_pkg: Option<ResolvedQemuPkg>,
+    acpi_qemu_version: Option<String>,
     ovmf_version: Option<(u16, u8)>,
     output: OutputOptions<'a>,
 }
@@ -1035,15 +889,12 @@ fn validate_rtmr2_inputs(paths: &ResolvedBootInputs, boot_mode: BootMode, error_
     }
 }
 
-/// Validates CLI options and metadata inputs, resolves file paths, OVMF version, and QEMU package/version, and packages the results into `PreparedInputs` for downstream stages.
+/// Validates CLI options and metadata inputs, resolves file paths and the OVMF and QEMU versions, and packages the results into `PreparedInputs` for downstream stages.
 /// CLI option checks fail fast before checking metadata files on disk.
 /// Metadata and file-existence errors are then collected into a single report.
-/// Any Docker archive-tip fetch for `--qemu-version ""` runs last, only after all CLI and metadata checks pass.
-/// The archive-tip resolver is injected so tests can stub out Docker.
 fn prepare_measurement_inputs<'a>(
     config: &'a Cli,
     image_config: &ImageConfig,
-    resolve_tip: impl FnOnce(&QemuPkg) -> Result<String>,
 ) -> Result<PreparedInputs<'a>> {
     let selection = MeasurementSelection::from(config);
     // Validate the configuration
@@ -1087,8 +938,6 @@ fn prepare_measurement_inputs<'a>(
     }
 
     let create_acpi_table = config.create_acpi_tables;
-    let qemu_source = config.qemu_source.as_deref();
-    let qemu_base_image = config.qemu_base_image.as_deref();
 
     // Validate --distribution
     let distribution = config.distribution.as_deref();
@@ -1121,33 +970,6 @@ fn prepare_measurement_inputs<'a>(
         None
     };
 
-    // Validate --qemu-source and --qemu-base-image
-    if let Some(src) = qemu_source {
-        let valid_ppa = src
-            .strip_prefix("ppa:")
-            .and_then(|rest| rest.split_once('/'))
-            .map(|(owner, name)| !owner.is_empty() && !name.is_empty())
-            .unwrap_or(false);
-        if src != "main" && !valid_ppa {
-            return Err(anyhow!(
-                "--qemu-source must be 'main' or 'ppa:<OWNER>/<NAME>' (got '{src}')"
-            ));
-        }
-    }
-    if let Some(img) = qemu_base_image {
-        let valid = match img.split_once("@sha256:") {
-            Some((_, digest)) => {
-                digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit())
-            }
-            None => false,
-        };
-        if !valid {
-            return Err(anyhow!(
-                "--qemu-base-image must be a full reference including a 64-char sha256 digest (e.g. ubuntu:26.04@sha256:...) (got '{img}')"
-            ));
-        }
-    }
-
     // Check usage of --create-acpi-tables flag
     if create_acpi_table {
         // Only RTMR0 uses the generated ACPI tables.
@@ -1169,15 +991,16 @@ fn prepare_measurement_inputs<'a>(
                 return Err(anyhow!("--create-acpi-tables is not valid with UKI boot"))
             }
         }
-        // Validate that --create-acpi-tables is only used with a supported distribution or both --qemu-source and --qemu-base-image.
-        if distribution.is_none() && (qemu_source.is_none() || qemu_base_image.is_none()) {
-            return Err(anyhow!("--create-acpi-tables requires --distribution or both --qemu-source and --qemu-base-image"));
+        // Validate that --create-acpi-tables has a QEMU version or a supported distribution.
+        if config.qemu_version.is_none() && distribution.is_none() {
+            return Err(anyhow!(
+                "--create-acpi-tables requires --qemu-version or --distribution"
+            ));
         }
     }
 
     // Select the QEMU version before checking metadata files so CLI errors are reported first.
-    let qemu_version_selection =
-        resolve_qemu_version_from_cli(config, selection, boot_mode, create_acpi_table)?;
+    let qemu_version_selection = resolve_qemu_version_from_cli(config, selection, boot_mode)?;
 
     // Both boot modes need the OVMF version to place the boot-services separator when calculating RTMR0 or RTMR1.
     if ovmf_version.is_none() && (selection.rtmr0 || selection.rtmr1) {
@@ -1261,27 +1084,10 @@ fn prepare_measurement_inputs<'a>(
             Some(release),
             known_version_rtmr1_memory_size,
         ),
-        QemuVersionSelection::ArchiveTip(pkg) => {
-            // Run the Docker archive-tip lookup only after all CLI and metadata checks pass.
-            let version =
-                resolve_tip(&pkg).context("Failed to resolve QEMU archive tip version")?;
-            let release = parse_qemu_release(&version)?;
-            // Validate RTMR1 memory now that the archive tip's QEMU release is known.
-            let memory_size = validate_rtmr1_memory(
-                selection,
-                boot_mode,
-                boot_inputs.initrd.is_some(),
-                release,
-                ovmf_version,
-                boot_inputs.memory.as_deref(),
-            )?;
-            (Some(version), Some(release), memory_size)
-        }
     };
 
-    // When ACPI tables will actually be generated, resolve the full QEMU package (applying distribution defaults) up front so `Machine` receives concrete values instead of raw overrides.
-    let qemu_pkg =
-        qemu_pkg_for_acpi_generation(config, create_acpi_table, resolved_qemu_version.as_deref())?;
+    // Only hand the version to `Machine` for ACPI generation when the tables will actually be generated.
+    let acpi_qemu_version = resolved_qemu_version.filter(|_| create_acpi_table);
 
     // Both validators parse the same configured guest memory size when they require it.
     let memory_size = if selection.rtmr0 {
@@ -1298,11 +1104,7 @@ fn prepare_measurement_inputs<'a>(
         boot_mode,
         create_acpi_table,
         qemu_release,
-        qemu_pkg: qemu_pkg.map(|pkg| ResolvedQemuPkg {
-            source: pkg.source.to_owned(),
-            version: pkg.version.to_owned(),
-            base_image: pkg.base_image.to_owned(),
-        }),
+        acpi_qemu_version,
         ovmf_version,
         output: OutputOptions {
             transcript: config.transcript.as_deref(),
@@ -1321,14 +1123,13 @@ fn compute_measurements(inputs: &PreparedInputs<'_>) -> Result<TdxMeasurements> 
 
 /// Builds the machine described by the prepared inputs.
 fn prepared_machine<'a>(inputs: &'a PreparedInputs<'_>) -> Machine<'a> {
-    let qemu_pkg = inputs.qemu_pkg.as_ref().map(ResolvedQemuPkg::as_qemu_pkg);
     inputs.boot_inputs.build_machine(
         inputs.memory_size,
         inputs.boot_mode,
         inputs.metadata_path,
         inputs.create_acpi_table,
         inputs.qemu_release,
-        qemu_pkg,
+        inputs.acpi_qemu_version.as_deref(),
         inputs.ovmf_version,
     )
 }
@@ -1403,7 +1204,7 @@ fn main() -> Result<()> {
     let image_config: ImageConfig =
         serde_json::from_str(&metadata).context("Failed to parse image metadata")?;
 
-    let inputs = prepare_measurement_inputs(&cli, &image_config, resolve_qemu_archive_version)?;
+    let inputs = prepare_measurement_inputs(&cli, &image_config)?;
     let machine = prepared_machine(&inputs);
     let measurements = machine.measure_selected(inputs.selection)?;
 
@@ -1657,107 +1458,9 @@ mod tests {
     }
 
     fn validate_metadata(metadata: serde_json::Value, flags: &[&str]) -> Result<()> {
-        validate_metadata_with_tip_resolver(metadata, flags, no_docker)
-    }
-
-    fn validate_metadata_with_tip_resolver(
-        metadata: serde_json::Value,
-        flags: &[&str],
-        resolve_tip: impl FnOnce(&QemuPkg) -> Result<String>,
-    ) -> Result<()> {
         let config = parse_cli(flags);
         let image_config = serde_json::from_value(metadata).unwrap();
-        prepare_measurement_inputs(&config, &image_config, resolve_tip).map(|_| ())
-    }
-
-    /// Shorthand for constructing `QemuOverrides` from three plain `Option<&str>` values in tests.
-    fn qemu_overrides<'a>(
-        version: Option<&'a str>,
-        source: Option<&'a str>,
-        base_image: Option<&'a str>,
-    ) -> QemuOverrides<'a> {
-        QemuOverrides {
-            version,
-            source,
-            base_image,
-        }
-    }
-
-    #[test]
-    fn qemu_pkg_for_known_distros_returns_pinned_defaults() {
-        let p = qemu_pkg_for("ubuntu:25.04", qemu_overrides(None, None, None)).unwrap();
-        assert_eq!(p.source, "ppa:kobuk-team/tdx-release");
-        assert_eq!(p.version, "1:9.2.1+ds-1ubuntu4+tdx2.0~ppa2");
-        assert!(p.base_image.contains("@sha256:"));
-
-        let p = qemu_pkg_for("ubuntu:26.04", qemu_overrides(None, None, None)).unwrap();
-        assert_eq!(p.source, "main");
-        assert_eq!(p.version, "1:10.2.1+ds-1ubuntu4");
-        assert!(p.base_image.contains("@sha256:"));
-    }
-
-    #[test]
-    fn qemu_pkg_for_rejects_unknown_distro() {
-        assert!(qemu_pkg_for("debian:12", qemu_overrides(None, None, None)).is_err());
-    }
-
-    #[test]
-    fn qemu_pkg_for_honors_version_override() {
-        let p = qemu_pkg_for(
-            "ubuntu:26.04",
-            qemu_overrides(Some("1:10.3.0-1ubuntu1"), None, None),
-        )
-        .unwrap();
-        assert_eq!(p.source, "main");
-        assert_eq!(p.version, "1:10.3.0-1ubuntu1");
-
-        // Even an empty override (caller asked for "latest") wins over the pin.
-        let p = qemu_pkg_for("ubuntu:26.04", qemu_overrides(Some(""), None, None)).unwrap();
-        assert_eq!(p.version, "");
-    }
-
-    #[test]
-    fn qemu_pkg_for_honors_source_and_base_image_overrides() {
-        let p = qemu_pkg_for(
-            "ubuntu:26.04",
-            qemu_overrides(
-                Some("1:10.3.0-1ubuntu1"),
-                Some("ppa:my-team/my-ppa"),
-                Some("ubuntu:26.04@sha256:abc123"),
-            ),
-        )
-        .unwrap();
-        assert_eq!(p.source, "ppa:my-team/my-ppa");
-        assert_eq!(p.version, "1:10.3.0-1ubuntu1");
-        assert_eq!(p.base_image, "ubuntu:26.04@sha256:abc123");
-    }
-
-    #[test]
-    fn qemu_pkg_for_without_distribution_requires_source_and_base_image() {
-        // Missing both source and base_image
-        assert!(qemu_pkg_for("", qemu_overrides(None, None, None)).is_err());
-        // Missing base_image
-        assert!(qemu_pkg_for("", qemu_overrides(Some("1.0"), Some("main"), None)).is_err());
-        // Missing source
-        assert!(qemu_pkg_for(
-            "",
-            qemu_overrides(Some("1.0"), None, Some("img@sha256:abc"))
-        )
-        .is_err());
-        // All provided - should succeed
-        let p = qemu_pkg_for(
-            "",
-            qemu_overrides(Some("1.0"), Some("main"), Some("ubuntu:26.04@sha256:abc")),
-        )
-        .unwrap();
-        assert_eq!(p.source, "main");
-        assert_eq!(p.version, "1.0");
-        assert_eq!(p.base_image, "ubuntu:26.04@sha256:abc");
-    }
-
-    /// Archive-tip resolver stub for paths that must never run the Docker fetcher.
-    fn no_docker(_: &QemuPkg) -> Result<String> {
-        unreachable!("must not hit Docker")
+        prepare_measurement_inputs(&config, &image_config).map(|_| ())
     }
 
     /// A `Cli` with every flag unset, to be customised with struct-update syntax.
@@ -1774,8 +1477,6 @@ mod tests {
             transcript: None,
             distribution: None,
             qemu_version: None,
-            qemu_source: None,
-            qemu_base_image: None,
             ovmf_version: None,
             create_acpi_tables: false,
         }
@@ -1783,13 +1484,9 @@ mod tests {
 
     #[test]
     fn resolve_qemu_version_requires_distribution_or_version_for_direct_boot() {
-        let err = resolve_qemu_version_from_cli(
-            &base_cli(),
-            MeasurementSelection::ALL,
-            BootMode::Direct,
-            false,
-        )
-        .unwrap_err();
+        let err =
+            resolve_qemu_version_from_cli(&base_cli(), MeasurementSelection::ALL, BootMode::Direct)
+                .unwrap_err();
         assert!(err
             .to_string()
             .contains("required for direct boot measurement"));
@@ -1803,7 +1500,6 @@ mod tests {
             &config,
             MeasurementSelection::PLATFORM,
             BootMode::Direct,
-            false,
         )
         .unwrap();
         assert!(matches!(version, QemuVersionSelection::NotNeeded));
@@ -1813,13 +1509,9 @@ mod tests {
     fn resolve_qemu_version_direct_boot_requirement_bypassed_by_indirect_boot() {
         // Indirect boot does not require a QEMU version even with no flag or distribution.
         let config = base_cli();
-        let version = resolve_qemu_version_from_cli(
-            &config,
-            MeasurementSelection::ALL,
-            BootMode::Indirect,
-            false,
-        )
-        .unwrap();
+        let version =
+            resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, BootMode::Indirect)
+                .unwrap();
         assert!(matches!(version, QemuVersionSelection::NotNeeded));
     }
 
@@ -1827,21 +1519,17 @@ mod tests {
     fn resolve_qemu_version_explicit_version_always_wins() {
         // Pair an explicit QEMU 10 version with ubuntu:25.04 (pinned to QEMU 9) so both `version` and `release` prove the override won.
         let config = Cli {
-            qemu_version: Some("1:10.3.0-1ubuntu1".into()),
+            qemu_version: Some("10.3.0".into()),
             distribution: Some("ubuntu:25.04".into()),
             ..base_cli()
         };
-        let version = resolve_qemu_version_from_cli(
-            &config,
-            MeasurementSelection::ALL,
-            BootMode::Direct,
-            false,
-        )
-        .unwrap();
+        let version =
+            resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, BootMode::Direct)
+                .unwrap();
         assert!(matches!(
             version,
             QemuVersionSelection::Known {
-                version: "1:10.3.0-1ubuntu1",
+                version: "10.3.0",
                 release: (10, 3),
             }
         ));
@@ -1851,13 +1539,9 @@ mod tests {
             qemu_version: Some("1.2.3".into()),
             ..base_cli()
         };
-        let version = resolve_qemu_version_from_cli(
-            &config,
-            MeasurementSelection::ALL,
-            BootMode::Indirect,
-            false,
-        )
-        .unwrap();
+        let version =
+            resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, BootMode::Indirect)
+                .unwrap();
         assert!(matches!(
             version,
             QemuVersionSelection::Known {
@@ -1872,19 +1556,15 @@ mod tests {
         let expected = SUPPORTED_DISTRIBUTIONS
             .find("ubuntu:26.04")
             .unwrap()
-            .qemu_default_version;
+            .qemu_version;
         let expected_release = parse_qemu_version(expected).unwrap();
         let config = Cli {
             distribution: Some("ubuntu:26.04".into()),
             ..base_cli()
         };
-        let version = resolve_qemu_version_from_cli(
-            &config,
-            MeasurementSelection::ALL,
-            BootMode::Indirect,
-            false,
-        )
-        .unwrap();
+        let version =
+            resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, BootMode::Indirect)
+                .unwrap();
         assert!(matches!(
             version,
             QemuVersionSelection::Known { version, release } if version == expected && release == expected_release
@@ -1897,113 +1577,32 @@ mod tests {
             distribution: Some("debian:12".into()),
             ..base_cli()
         };
-        let version = resolve_qemu_version_from_cli(
-            &config,
-            MeasurementSelection::ALL,
-            BootMode::Indirect,
-            false,
-        )
-        .unwrap();
+        let version =
+            resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, BootMode::Indirect)
+                .unwrap();
         assert!(matches!(version, QemuVersionSelection::NotNeeded));
     }
 
     #[test]
-    fn resolve_qemu_version_empty_flag_skipped_outside_direct_boot_measurement() {
-        let config = Cli {
-            qemu_version: Some(String::new()),
-            ..base_cli()
-        };
-        let version = resolve_qemu_version_from_cli(
-            &config,
-            MeasurementSelection::PLATFORM,
-            BootMode::Direct,
-            false,
-        )
-        .unwrap();
-        assert!(matches!(version, QemuVersionSelection::NotNeeded));
-
-        let version = resolve_qemu_version_from_cli(
-            &config,
-            MeasurementSelection::ALL,
-            BootMode::Indirect,
-            false,
-        )
-        .unwrap();
-        assert!(matches!(version, QemuVersionSelection::NotNeeded));
+    fn resolve_qemu_version_rejects_empty_and_package_versions() {
+        for version in ["", "10", "1:10.2.1+ds-1ubuntu4"] {
+            let config = Cli {
+                qemu_version: Some(version.into()),
+                ..base_cli()
+            };
+            let error =
+                resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, BootMode::Direct)
+                    .unwrap_err();
+            assert!(
+                error.to_string().contains("is invalid"),
+                "{version}: {error}"
+            );
+        }
     }
 
     #[test]
-    fn resolve_qemu_version_acpi_requires_archive_tip_configuration() {
-        // Call the resolver directly to check that ACPI-only QEMU use still validates an archive-tip request even though CLI validation would reject the missing package configuration first.
-        let config = Cli {
-            qemu_version: Some(String::new()),
-            ..base_cli()
-        };
-        let selection = MeasurementSelection {
-            rtmr0: true,
-            ..MeasurementSelection::default()
-        };
-        let error =
-            resolve_qemu_version_from_cli(&config, selection, BootMode::Direct, true).unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("--qemu-source and --qemu-base-image"));
-    }
-
-    #[test]
-    fn resolve_qemu_version_empty_flag_requires_distribution_without_acpi_generation() {
-        let config = Cli {
-            qemu_version: Some(String::new()),
-            ..base_cli()
-        };
-        let err = resolve_qemu_version_from_cli(
-            &config,
-            MeasurementSelection::ALL,
-            BootMode::Direct,
-            false,
-        )
-        .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("--distribution is required when --qemu-version is empty"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn resolve_qemu_version_empty_flag_without_distribution_requires_both_source_and_base_image() {
-        let config = Cli {
-            qemu_version: Some(String::new()),
-            qemu_base_image: Some("ubuntu:26.04@sha256:abc".into()),
-            ..base_cli()
-        };
-        let err = resolve_qemu_version_from_cli(
-            &config,
-            MeasurementSelection::ALL,
-            BootMode::Direct,
-            false,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("--qemu-source"));
-
-        let config = Cli {
-            qemu_version: Some(String::new()),
-            qemu_source: Some("main".into()),
-            ..base_cli()
-        };
-        let err = resolve_qemu_version_from_cli(
-            &config,
-            MeasurementSelection::ALL,
-            BootMode::Direct,
-            false,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("--qemu-base-image"));
-    }
-
-    #[test]
-    fn known_qemu_version_reaches_prepared_inputs_without_archive_lookup() {
-        const VERSION: &str = "1:9.2.1+ds-1ubuntu4";
+    fn known_qemu_version_reaches_prepared_inputs() {
+        const VERSION: &str = "9.2.1";
         let config = parse_cli(&[
             "--create-acpi-tables",
             "--distribution",
@@ -2018,22 +1617,18 @@ mod tests {
         }))
         .unwrap();
 
-        let prepared = prepare_measurement_inputs(&config, &image_config, no_docker).unwrap();
+        let prepared = prepare_measurement_inputs(&config, &image_config).unwrap();
 
         assert_eq!(prepared.qemu_release, Some((9, 2)));
-        let pkg = prepared.qemu_pkg.expect("expected resolved ACPI QEMU pkg");
-        assert_eq!(pkg.version, VERSION);
+        assert_eq!(prepared.acpi_qemu_version.as_deref(), Some(VERSION));
     }
 
     #[test]
-    fn platform_only_acpi_build_receives_resolved_archive_tip() {
-        // The stubbed archive tip differs from the distribution pin so the test can detect an unintended fallback.
-        const STUB_TIP: &str = "1:99.0.0+ds-0ubuntu1";
+    fn platform_only_acpi_build_receives_the_qemu_version() {
         let pinned = SUPPORTED_DISTRIBUTIONS
             .find("ubuntu:26.04")
             .unwrap()
-            .qemu_default_version;
-        assert_ne!(STUB_TIP, pinned);
+            .qemu_version;
 
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
         let image_config: ImageConfig = serde_json::from_value(serde_json::json!({
@@ -2048,27 +1643,15 @@ mod tests {
                 .copied()
                 .chain(["--create-acpi-tables", "--distribution", "ubuntu:26.04"])
                 .collect();
-            let pinned_config = parse_cli(&flags);
-            let pinned_prepared =
-                prepare_measurement_inputs(&pinned_config, &image_config, no_docker).unwrap();
-            assert_eq!(pinned_prepared.qemu_pkg.unwrap().version, pinned);
+            let config = parse_cli(&flags);
+            let prepared = prepare_measurement_inputs(&config, &image_config).unwrap();
+            assert_eq!(prepared.acpi_qemu_version.as_deref(), Some(pinned));
 
-            flags.extend(["--qemu-version", ""]);
-            let tip_config = parse_cli(&flags);
-            let mut resolver_calls = 0;
-            let prepared = prepare_measurement_inputs(&tip_config, &image_config, |pkg| {
-                resolver_calls += 1;
-                assert_eq!(pkg.version, "", "tip resolution must not be pinned");
-                Ok(STUB_TIP.to_string())
-            })
-            .unwrap();
-            assert_eq!(resolver_calls, 1);
-            assert_eq!(prepared.qemu_release, Some((99, 0)));
-
-            let pkg = prepared
-                .qemu_pkg
-                .expect("ACPI build package missing for --create-acpi-tables");
-            assert_eq!(pkg.version, STUB_TIP);
+            flags.extend(["--qemu-version", "8.1.3"]);
+            let config = parse_cli(&flags);
+            let prepared = prepare_measurement_inputs(&config, &image_config).unwrap();
+            assert_eq!(prepared.qemu_release, Some((8, 1)));
+            assert_eq!(prepared.acpi_qemu_version.as_deref(), Some("8.1.3"));
         }
     }
 
@@ -2147,7 +1730,7 @@ mod tests {
             &[
                 "--runtime-only",
                 "--qemu-version",
-                "1:10.2.1+ds-1ubuntu4",
+                "10.2.1",
                 "--ovmf-version",
                 "edk2-stable202505",
             ],
@@ -2282,7 +1865,7 @@ mod tests {
                 );
 
                 let mut flags = selector;
-                flags.extend(["--qemu-version", "1:10.2.1+ds-1ubuntu4"]);
+                flags.extend(["--qemu-version", "10.2.1"]);
                 let error = validate_metadata(metadata.clone(), &flags)
                     .err()
                     .unwrap()
@@ -2301,10 +1884,7 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("src/missing-validation-input.bin");
         assert!(!missing.exists());
         for (version, expected) in [
-            (
-                "",
-                "--distribution is required when --qemu-version is empty",
-            ),
+            ("", "QEMU version '' is invalid"),
             ("invalid", "QEMU version 'invalid' is invalid"),
         ] {
             for selector in [
@@ -2342,7 +1922,7 @@ mod tests {
     fn direct_rtmr1_only_uses_ovmf_to_choose_the_measured_kernel() {
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
         let metadata = serde_json::json!({"direct": {"kernel": file, "initrd": file}});
-        let flags = ["--measurements", "rtmr1", "--qemu-version", "10.1"];
+        let flags = ["--measurements", "rtmr1", "--qemu-version", "10.1.0"];
         let error = validate_metadata(metadata.clone(), &flags).unwrap_err();
         assert!(error
             .to_string()
@@ -2366,33 +1946,12 @@ mod tests {
                 "--measurements",
                 "rtmr1",
                 "--qemu-version",
-                "10.2",
+                "10.2.0",
                 "--ovmf-version",
                 "edk2-stable202411",
             ],
         )
         .unwrap();
-    }
-
-    #[test]
-    fn direct_rtmr1_archive_tip_checks_the_resolved_minor_version() {
-        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
-        let metadata = serde_json::json!({"direct": {"kernel": file, "initrd": file}});
-        let flags = [
-            "--measurements",
-            "rtmr1",
-            "--distribution",
-            "ubuntu:26.04",
-            "--qemu-version",
-            "",
-            "--ovmf-version",
-            "edk2-stable202411",
-        ];
-        let error =
-            validate_metadata_with_tip_resolver(metadata.clone(), &flags, |_| Ok("10.1".into()))
-                .unwrap_err();
-        assert!(error.to_string().contains("boot_config.memory is required"));
-        validate_metadata_with_tip_resolver(metadata, &flags, |_| Ok("10.2".into())).unwrap();
     }
 
     #[test]
@@ -2475,13 +2034,11 @@ mod tests {
         )
         .is_ok());
 
-        let archive_tip_flags = [
+        let acpi_flags = [
             "--platform-only",
             "--create-acpi-tables",
             "--distribution",
             "ubuntu:26.04",
-            "--qemu-version",
-            "",
         ];
         let trailing_slash = Path::new(directory).join("src/missing-acpi-output-dir/");
         assert!(!trailing_slash.exists());
@@ -2506,7 +2063,7 @@ mod tests {
         ] {
             metadata["boot_config"]["acpi_tables"] = serde_json::json!(path);
             assert_eq!(
-                validate_metadata(metadata.clone(), &archive_tip_flags)
+                validate_metadata(metadata.clone(), &acpi_flags)
                     .unwrap_err()
                     .to_string(),
                 expected
@@ -2536,28 +2093,16 @@ mod tests {
     }
 
     #[test]
-    fn archive_tip_is_not_fetched_when_ovmf_version_is_missing() {
+    fn create_acpi_tables_with_only_a_qemu_version_still_requires_the_ovmf_version() {
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
-        let base_image =
-            "ubuntu:26.04@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let error = validate_metadata_with_tip_resolver(
+        let error = validate_metadata(
             serde_json::json!({
                 "boot_config": {"bios": file, "memory": "2G", "cpus": 1, "acpi_tables": file},
                 "direct": {"kernel": file, "initrd": file}
             }),
-            &[
-                "--create-acpi-tables",
-                "--qemu-source",
-                "main",
-                "--qemu-base-image",
-                base_image,
-                "--qemu-version",
-                "",
-            ],
-            no_docker,
+            &["--create-acpi-tables", "--qemu-version", "10.2.1"],
         )
-        .err()
-        .unwrap()
+        .unwrap_err()
         .to_string();
 
         assert!(
@@ -2567,18 +2112,17 @@ mod tests {
     }
 
     #[test]
-    fn archive_tip_is_not_fetched_when_metadata_inputs_are_missing() {
+    fn missing_metadata_inputs_are_all_reported() {
         let missing =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("src/missing-validation-input.bin");
         assert!(!missing.exists());
 
-        let error = validate_metadata_with_tip_resolver(
+        let error = validate_metadata(
             serde_json::json!({
                 "boot_config": {"bios": missing, "memory": "2G", "acpi_tables": missing},
                 "direct": {"kernel": missing, "initrd": missing}
             }),
-            &["--distribution", "ubuntu:26.04", "--qemu-version", ""],
-            no_docker,
+            &["--distribution", "ubuntu:26.04"],
         )
         .err()
         .unwrap()
@@ -2593,7 +2137,7 @@ mod tests {
             "{error}"
         );
 
-        let error = validate_metadata_with_tip_resolver(
+        let error = validate_metadata(
             serde_json::json!({
                 "boot_config": {"bios": missing, "memory": "2G", "acpi_tables": missing},
                 "direct": {}
@@ -2603,10 +2147,7 @@ mod tests {
                 "--create-acpi-tables",
                 "--distribution",
                 "ubuntu:26.04",
-                "--qemu-version",
-                "",
             ],
-            no_docker,
         )
         .err()
         .unwrap()
@@ -2620,46 +2161,6 @@ mod tests {
             error.contains("Error calculating MRTD: file does not exist"),
             "{error}"
         );
-    }
-
-    #[test]
-    fn archive_tip_is_fetched_after_cli_and_metadata_checks_pass() {
-        const STUB_TIP: &str = "1:99.0.0+ds-0ubuntu1";
-        let directory = env!("CARGO_MANIFEST_DIR");
-        let file = Path::new(directory).join("src/main.rs");
-        let acpi_file = Path::new(directory).join("src/missing-acpi-for-validation.bin");
-        assert!(!acpi_file.exists());
-
-        let config = parse_cli(&[
-            "--create-acpi-tables",
-            "--distribution",
-            "ubuntu:26.04",
-            "--qemu-version",
-            "",
-        ]);
-        let image_config = serde_json::from_value(serde_json::json!({
-            "boot_config": {
-                "bios": file,
-                "memory": "2G",
-                "cpus": 1,
-                "acpi_tables": acpi_file
-            },
-            "direct": {"kernel": file, "initrd": file}
-        }))
-        .unwrap();
-
-        let mut resolver_calls = 0;
-        let prepared = prepare_measurement_inputs(&config, &image_config, |pkg| {
-            resolver_calls += 1;
-            assert_eq!(pkg.version, "");
-            Ok(STUB_TIP.to_string())
-        })
-        .unwrap();
-
-        assert_eq!(resolver_calls, 1);
-        assert_eq!(prepared.qemu_release, Some((99, 0)));
-        let pkg = prepared.qemu_pkg.expect("expected resolved ACPI QEMU pkg");
-        assert_eq!(pkg.version, STUB_TIP);
     }
 
     #[test]
@@ -2692,11 +2193,9 @@ mod tests {
         let rtmr1_error =
             "Error calculating RTMR1 in direct boot: boot_config.memory (invalid) is invalid: Unknown memory size suffix";
         for (version, expected) in [
-            (
-                "1:9.2.1+ds-1ubuntu4",
-                format!("{rtmr0_error}\n{rtmr1_error}"),
-            ),
-            ("", rtmr0_error.to_owned()),
+            ("9.2.1", format!("{rtmr0_error}\n{rtmr1_error}")),
+            // QEMU 10.2 does not patch the kernel, so only RTMR0 needs the memory size.
+            ("10.2.1", rtmr0_error.to_owned()),
         ] {
             let flags = [
                 "--measurements",
@@ -2718,7 +2217,7 @@ mod tests {
         let qemu9_flags = [
             "--runtime-only",
             "--qemu-version",
-            "1:9.2.1+ds-1ubuntu4",
+            "9.2.1",
             "--ovmf-version",
             "edk2-stable202505",
         ];
@@ -2730,7 +2229,7 @@ mod tests {
             "direct": {"kernel": file, "initrd": file}
         }))
         .unwrap();
-        let prepared = prepare_measurement_inputs(&config, &valid_metadata, no_docker).unwrap();
+        let prepared = prepare_measurement_inputs(&config, &valid_metadata).unwrap();
         assert_eq!(prepared.memory_size, Some(2 << 30));
 
         // Omitted memory is rejected for QEMU < 10.
@@ -2787,7 +2286,7 @@ mod tests {
         let qemu10_config = parse_cli(&[
             "--runtime-only",
             "--qemu-version",
-            "1:10.2.1+ds-1ubuntu4",
+            "10.2.1",
             "--ovmf-version",
             "edk2-stable202505",
         ]);
@@ -2803,8 +2302,7 @@ mod tests {
             }),
         ] {
             let image_config: ImageConfig = serde_json::from_value(metadata).unwrap();
-            let prepared =
-                prepare_measurement_inputs(&qemu10_config, &image_config, no_docker).unwrap();
+            let prepared = prepare_measurement_inputs(&qemu10_config, &image_config).unwrap();
             assert_eq!(prepared.memory_size, None);
         }
 
@@ -2834,14 +2332,13 @@ mod tests {
             }),
         ] {
             let image_config: ImageConfig = serde_json::from_value(metadata).unwrap();
-            let prepared =
-                prepare_measurement_inputs(&indirect_config, &image_config, no_docker).unwrap();
+            let prepared = prepare_measurement_inputs(&indirect_config, &image_config).unwrap();
             assert_eq!(prepared.memory_size, None);
         }
     }
 
     #[test]
-    fn runtime_only_archive_tip_validates_memory_when_the_kernel_is_patched() {
+    fn runtime_only_validates_memory_when_the_kernel_is_patched() {
         let directory = env!("CARGO_MANIFEST_DIR");
         let file = Path::new(directory).join("src/main.rs");
         let missing_metadata: ImageConfig = serde_json::from_value(serde_json::json!({
@@ -2860,48 +2357,42 @@ mod tests {
         .unwrap();
 
         for selector in [&["--runtime-only"][..], &["--measurements", "rtmr1"][..]] {
-            let tip_flags: Vec<_> = selector
-                .iter()
-                .copied()
-                .chain(["--distribution", "ubuntu:26.04", "--qemu-version", ""])
-                .collect();
-            let tip_config = parse_cli(&tip_flags);
+            let config_for = |version| {
+                let flags: Vec<_> = selector
+                    .iter()
+                    .copied()
+                    .chain(["--distribution", "ubuntu:26.04", "--qemu-version", version])
+                    .collect();
+                parse_cli(&flags)
+            };
 
-            // When the archive tip resolves to QEMU < 10, memory is required and validated.
-            let error = prepare_measurement_inputs(&tip_config, &missing_metadata, |_| {
-                Ok("1:9.2.1+ds-1ubuntu4".to_string())
-            })
-            .err()
-            .unwrap()
-            .to_string();
+            // QEMU < 10 patches the kernel, so memory is required and validated.
+            let patched = config_for("9.2.1");
+            let error = prepare_measurement_inputs(&patched, &missing_metadata)
+                .err()
+                .unwrap()
+                .to_string();
             assert_eq!(
                 error,
                 "Error calculating RTMR1 in direct boot: boot_config.memory is required to patch the kernel header"
             );
 
-            let prepared = prepare_measurement_inputs(&tip_config, &valid_metadata, |_| {
-                Ok("1:9.2.1+ds-1ubuntu4".to_string())
-            })
-            .unwrap();
+            let prepared = prepare_measurement_inputs(&patched, &valid_metadata).unwrap();
             assert_eq!(prepared.memory_size, Some(2 << 30));
 
-            let error = prepare_measurement_inputs(&tip_config, &invalid_metadata, |_| {
-                Ok("1:9.2.1+ds-1ubuntu4".to_string())
-            })
-            .err()
-            .unwrap()
-            .to_string();
+            let error = prepare_measurement_inputs(&patched, &invalid_metadata)
+                .err()
+                .unwrap()
+                .to_string();
             assert_eq!(
                 error,
                 "Error calculating RTMR1 in direct boot: boot_config.memory (not-a-memory-size) is invalid: Unknown memory size suffix"
             );
 
-            // When the archive tip resolves to QEMU >= 10.2, omitted and invalid memory are ignored.
+            // With QEMU >= 10.2, omitted and invalid memory are ignored.
+            let unpatched = config_for("10.2.1");
             for metadata in [&missing_metadata, &invalid_metadata] {
-                let prepared = prepare_measurement_inputs(&tip_config, metadata, |_| {
-                    Ok("1:10.2.1+ds-1ubuntu4".to_string())
-                })
-                .unwrap();
+                let prepared = prepare_measurement_inputs(&unpatched, metadata).unwrap();
                 assert_eq!(prepared.memory_size, None);
             }
         }
@@ -3041,7 +2532,7 @@ mod tests {
     ) -> Result<R> {
         let config = parse_cli(flags);
         let image_config = serde_json::from_value(metadata).unwrap();
-        let inputs = prepare_measurement_inputs(&config, &image_config, no_docker)?;
+        let inputs = prepare_measurement_inputs(&config, &image_config)?;
         Ok(inspect(inputs))
     }
 
@@ -3199,7 +2690,7 @@ mod tests {
         ] {
             with_prepared_inputs(metadata, &flags, |inputs| {
                 assert_eq!(inputs.boot_mode, boot_mode);
-                assert!(inputs.qemu_pkg.is_none());
+                assert!(inputs.acpi_qemu_version.is_none());
                 if !inputs.selection.rtmr0 {
                     assert!(inputs.memory_size.is_none());
                     assert!(inputs.boot_inputs.acpi_tables.is_none());
@@ -3250,20 +2741,17 @@ mod tests {
                 }
             }
 
-            // An archive tip resolving to QEMU < 10 also skips boot_config.memory when initrd is omitted.
-            let tip_config = parse_cli(&[
+            // An explicit QEMU < 10 also skips boot_config.memory when initrd is omitted.
+            let config = parse_cli(&[
                 "--runtime-only",
                 "--distribution",
                 "ubuntu:26.04",
                 "--qemu-version",
-                "",
+                "9.2.1",
             ]);
             let image_config: ImageConfig =
                 serde_json::from_value(serde_json::json!({"direct": direct})).unwrap();
-            let prepared = prepare_measurement_inputs(&tip_config, &image_config, |_| {
-                Ok("1:9.2.1+ds-1ubuntu4".to_string())
-            })
-            .unwrap();
+            let prepared = prepare_measurement_inputs(&config, &image_config).unwrap();
             assert!(prepared.boot_inputs.initrd.is_none());
             assert_eq!(prepared.memory_size, None);
         }
@@ -3324,14 +2812,12 @@ mod tests {
             &[
                 "--measurements",
                 "rtmr2",
-                "--qemu-version",
-                "",
                 "--ovmf-version",
                 "edk2-stable202502",
             ],
             |inputs| {
                 assert_eq!(inputs.qemu_release, None);
-                assert!(inputs.qemu_pkg.is_none());
+                assert!(inputs.acpi_qemu_version.is_none());
             },
         )
         .unwrap();
@@ -3837,12 +3323,11 @@ mod tests {
             if expect_rtmr2 {
                 metadata["direct"] = serde_json::json!({"initrd": initrd});
                 config.ovmf_version = Some("edk2-stable202502".to_string());
-                config.qemu_version = Some(String::new());
             }
             config.json_file = Some(directory.path().join("measurements.json"));
             config.transcript = Some(directory.path().join("transcript.txt"));
             let image_config = serde_json::from_value(metadata).unwrap();
-            let inputs = prepare_measurement_inputs(&config, &image_config, no_docker).unwrap();
+            let inputs = prepare_measurement_inputs(&config, &image_config).unwrap();
             assert_eq!(
                 inputs.selection,
                 MeasurementSelection {
@@ -3945,8 +3430,8 @@ mod tests {
 
         for (qemu_version, ovmf_version, patched) in [
             ("9.2.4", "edk2-stable202505", true),
-            ("10.1", "edk2-stable202411", true),
-            ("10.1", "edk2-stable202502", false),
+            ("10.1.0", "edk2-stable202411", true),
+            ("10.1.0", "edk2-stable202502", false),
             ("10.2.1", "edk2-stable202411", false),
         ] {
             let config = Cli::parse_from([
@@ -3958,7 +3443,7 @@ mod tests {
                 "--ovmf-version",
                 ovmf_version,
             ]);
-            let inputs = prepare_measurement_inputs(&config, &absent_initrd, no_docker).unwrap();
+            let inputs = prepare_measurement_inputs(&config, &absent_initrd).unwrap();
             let measurements = compute_measurements(&inputs).unwrap();
             assert!(measurements.mrtd.is_empty());
             assert!(measurements.rtmr0.is_empty());
@@ -3967,7 +3452,7 @@ mod tests {
 
             if patched {
                 // Even a zero-byte initrd patches ramdisk_image and requires boot_config.memory.
-                let error = prepare_measurement_inputs(&config, &empty_initrd_no_memory, no_docker)
+                let error = prepare_measurement_inputs(&config, &empty_initrd_no_memory)
                     .err()
                     .unwrap()
                     .to_string();
@@ -3976,16 +3461,14 @@ mod tests {
                     "Error calculating RTMR1 in direct boot: boot_config.memory is required to patch the kernel header"
                 );
                 let empty_initrd_inputs =
-                    prepare_measurement_inputs(&config, &empty_initrd_with_memory, no_docker)
-                        .unwrap();
+                    prepare_measurement_inputs(&config, &empty_initrd_with_memory).unwrap();
                 let empty_initrd_measurements = compute_measurements(&empty_initrd_inputs).unwrap();
                 assert_eq!(empty_initrd_measurements.rtmr2, measurements.rtmr2);
                 assert_ne!(empty_initrd_measurements.rtmr1, measurements.rtmr1);
             } else {
                 // An unpatched kernel needs no memory with either initrd input.
                 let empty_initrd_inputs =
-                    prepare_measurement_inputs(&config, &empty_initrd_no_memory, no_docker)
-                        .unwrap();
+                    prepare_measurement_inputs(&config, &empty_initrd_no_memory).unwrap();
                 let empty_initrd_measurements = compute_measurements(&empty_initrd_inputs).unwrap();
                 assert_eq!(empty_initrd_measurements.rtmr2, measurements.rtmr2);
                 assert_eq!(empty_initrd_measurements.rtmr1, measurements.rtmr1);
@@ -4011,7 +3494,7 @@ mod tests {
             "2025.02-3ubuntu2.2",
         ]);
         let metadata = serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
-        let inputs = prepare_measurement_inputs(&config, &metadata, no_docker).unwrap();
+        let inputs = prepare_measurement_inputs(&config, &metadata).unwrap();
         let expected: serde_json::Value =
             serde_json::from_slice(&fs::read(fixture.join("expected.json")).unwrap()).unwrap();
 
@@ -4047,7 +3530,7 @@ mod tests {
                 boot_mode: BootMode::Direct,
                 create_acpi_table: false,
                 qemu_release: None,
-                qemu_pkg: None,
+                acpi_qemu_version: None,
                 ovmf_version: None,
                 output: OutputOptions {
                     transcript: None,
@@ -4091,7 +3574,7 @@ mod tests {
                 boot_mode,
                 create_acpi_table: false,
                 qemu_release: None,
-                qemu_pkg: None,
+                acpi_qemu_version: None,
                 ovmf_version: None,
                 output: OutputOptions {
                     transcript: None,

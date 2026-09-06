@@ -18,9 +18,6 @@ mod indirect_boot;
 #[path = "cli/ovmf_version_flag.rs"]
 mod ovmf_version_flag;
 
-#[path = "cli/qemu_flags.rs"]
-mod qemu_flags;
-
 #[path = "cli/qemu_version_flag.rs"]
 mod qemu_version_flag;
 #[path = "cli/runtime_only_memory.rs"]
