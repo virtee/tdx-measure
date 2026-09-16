@@ -86,7 +86,7 @@ pub const SUPPORTED_DISTRIBUTIONS: SupportedDistributions = SupportedDistributio
         qemu_default_version: "1:10.2.1+ds-1ubuntu4",
         qemu_base_image:
             "ubuntu:26.04@sha256:f3d28607ddd78734bb7f71f117f3c6706c666b8b76cbff7c9ff6e5718d46ff64",
-        ovmf_default_version: "2025.02-3ubuntu2.2",
+        ovmf_default_version: "edk2-stable202505",
     },
 ]);
 
