@@ -410,7 +410,50 @@ fn qemu_pkg_for_acpi_generation<'a>(
     .map(Some)
 }
 
-fn process_measurements(config: &Cli, image_config: &ImageConfig) -> Result<()> {
+/// Owned counterpart of `QemuPkg` holding resolved QEMU package parameters across CLI stages.
+struct ResolvedQemuPkg {
+    source: String,
+    version: String,
+    base_image: String,
+}
+
+impl ResolvedQemuPkg {
+    /// Borrows the owned QEMU package fields as a `QemuPkg` view for `Machine`.
+    fn as_qemu_pkg(&self) -> QemuPkg<'_> {
+        QemuPkg {
+            source: &self.source,
+            version: &self.version,
+            base_image: &self.base_image,
+        }
+    }
+}
+
+/// Output formatting and destination options extracted from CLI flags.
+struct OutputOptions<'a> {
+    transcript: Option<&'a Path>,
+    json: bool,
+    json_file: Option<&'a Path>,
+}
+
+/// Validated and resolved inputs prepared from CLI flags and image metadata for measurement, transcript generation, and output stages.
+struct PreparedInputs<'a> {
+    metadata_path: &'a Path,
+    path_resolver: PathResolver,
+    direct_boot: bool,
+    platform_only: bool,
+    runtime_only: bool,
+    create_acpi_table: bool,
+    qemu_release: Option<(u32, u32)>,
+    qemu_pkg: Option<ResolvedQemuPkg>,
+    ovmf_version: Option<(u16, u8)>,
+    output: OutputOptions<'a>,
+}
+
+/// Validates image metadata and CLI flags, resolves file paths, OVMF version, and QEMU package/version (invoking Docker for archive-tip resolution when requested), and packages the results into `PreparedInputs` for downstream stages.
+fn prepare_measurement_inputs<'a>(
+    config: &'a Cli,
+    image_config: &ImageConfig,
+) -> Result<PreparedInputs<'a>> {
     // Validate the configuration
     image_config
         .validate()
@@ -445,7 +488,7 @@ fn process_measurements(config: &Cli, image_config: &ImageConfig) -> Result<()> 
         }
     }
 
-    // Build machine
+    // Resolve file paths from metadata and extract CLI overrides
     let path_resolver = PathResolver::new(&config.metadata, image_config, !config.runtime_only)?;
     let create_acpi_table = config.create_acpi_tables;
     let qemu_source = config.qemu_source.as_deref();
@@ -574,52 +617,65 @@ fn process_measurements(config: &Cli, image_config: &ImageConfig) -> Result<()> 
         ));
     }
 
-    let machine = path_resolver.build_machine(
+    Ok(PreparedInputs {
+        metadata_path: &config.metadata,
+        path_resolver,
         direct_boot,
-        &config.metadata,
+        platform_only: config.platform_only,
+        runtime_only: config.runtime_only,
         create_acpi_table,
         qemu_release,
-        qemu_pkg,
+        qemu_pkg: qemu_pkg.map(|pkg| ResolvedQemuPkg {
+            source: pkg.source.to_owned(),
+            version: pkg.version.to_owned(),
+            base_image: pkg.base_image.to_owned(),
+        }),
         ovmf_version,
+        output: OutputOptions {
+            transcript: config.transcript.as_deref(),
+            json: config.json,
+            json_file: config.json_file.as_deref(),
+        },
+    })
+}
+
+/// Builds the `Machine` from prepared inputs and computes platform-only, runtime-only, or full TDX measurements.
+fn compute_measurements(inputs: &PreparedInputs<'_>) -> Result<tdx_measure::TdxMeasurements> {
+    // Build machine
+    let qemu_pkg = inputs.qemu_pkg.as_ref().map(ResolvedQemuPkg::as_qemu_pkg);
+    let machine = inputs.path_resolver.build_machine(
+        inputs.direct_boot,
+        inputs.metadata_path,
+        inputs.create_acpi_table,
+        inputs.qemu_release,
+        qemu_pkg,
+        inputs.ovmf_version,
     );
 
     // Measure
-    let measurements = if config.platform_only {
+    if inputs.platform_only {
         machine
             .measure_platform()
-            .context("Failed to measure platform")?
-    } else if config.runtime_only {
+            .context("Failed to measure platform")
+    } else if inputs.runtime_only {
         machine
             .measure_runtime()
-            .context("Failed to measure runtime")?
+            .context("Failed to measure runtime")
     } else {
         machine
             .measure()
-            .context("Failed to measure machine configuration")?
-    };
-
-    // Generate transcript (if requested).
-    if let Some(ref transcript_file) = config.transcript {
-        generate_transcript(
-            transcript_file,
-            &path_resolver,
-            direct_boot,
-            config.platform_only,
-            config.runtime_only,
-            ovmf_version,
-        )?;
+            .context("Failed to measure machine configuration")
     }
-
-    // Output results
-    output_measurements(config, &measurements)?;
-
-    Ok(())
 }
 
-fn output_measurements(config: &Cli, measurements: &tdx_measure::TdxMeasurements) -> Result<()> {
+/// Prints computed TDX measurements to stdout and optionally writes them as JSON to a file.
+fn output_measurements(
+    measurements: &tdx_measure::TdxMeasurements,
+    output: &OutputOptions<'_>,
+) -> Result<()> {
     let json_output = serde_json::to_string_pretty(measurements).unwrap();
 
-    if config.json {
+    if output.json {
         println!("{}", json_output);
     } else {
         println!("Machine measurements:");
@@ -629,7 +685,7 @@ fn output_measurements(config: &Cli, measurements: &tdx_measure::TdxMeasurements
         println!("RTMR2: {}", hex::encode(&measurements.rtmr2));
     }
 
-    if let Some(ref json_file) = config.json_file {
+    if let Some(json_file) = output.json_file {
         fs::write(json_file, json_output).context("Failed to write measurements to file")?;
     }
 
@@ -644,9 +700,16 @@ fn main() -> Result<()> {
     let image_config: ImageConfig =
         serde_json::from_str(&metadata).context("Failed to parse image metadata")?;
 
-    process_measurements(&cli, &image_config)?;
+    let inputs = prepare_measurement_inputs(&cli, &image_config)?;
+    let measurements = compute_measurements(&inputs)?;
 
-    Ok(())
+    // Generate transcript (if requested).
+    if let Some(transcript_path) = inputs.output.transcript {
+        generate_transcript(transcript_path, &inputs)?;
+    }
+
+    // Output results
+    output_measurements(&measurements, &inputs.output)
 }
 
 #[cfg(test)]
