@@ -141,8 +141,6 @@ fn direct_runtime_rtmr2_matches_expected_json() {
             )
             .maybe_kernel_cmdline(direct.cmdline.as_deref())
             .boot_mode(BootMode::Direct)
-            .metadata_path(&metadata_path)
-            .create_acpi_table(false)
             // The captured firmware predates the OVMF change from appending to prefixing the initrd argument.
             .ovmf_version((2025, 2))
             .build();
@@ -230,8 +228,6 @@ fn tdvf_before_202411_matches_live_td_capture() {
         .initrd(initrd.to_str().expect("UTF-8 initrd path"))
         .maybe_kernel_cmdline(direct.cmdline.as_deref())
         .boot_mode(BootMode::Direct)
-        .metadata_path(&metadata_path)
-        .create_acpi_table(false)
         // The capture ran QEMU 8.2.2, which writes the initrd size and load address into the kernel setup header before OVMF hashes the kernel.
         .qemu_release((8, 2))
         // An OVMF version before 2024.11 also selects the page order of the capture's host stack, which adds all pages of a TDVF section before extending them.
@@ -353,8 +349,6 @@ impl PlatformFixture {
             .maybe_table_loader(acpi_override)
             .maybe_smbios(self.smbios.as_deref())
             .boot_mode(BootMode::Direct)
-            .metadata_path(&self.metadata_path)
-            .create_acpi_table(false)
             .ovmf_version(self.ovmf_version)
             .build()
     }
@@ -465,7 +459,7 @@ fn measure_selected_matches_expected_registers_for_every_fixture() {
 #[test]
 fn platform_measurements_read_current_firmware() {
     let fixture = fixtures_dir().join("canonical-defaults");
-    let (config, metadata_path) = machine_for(&fixture);
+    let (config, _) = machine_for(&fixture);
     let boot_config = config.boot_config.as_ref().unwrap();
     let acpi = fixture.join(boot_config.acpi_tables.as_deref().unwrap());
     let firmware_a = ovmf_path();
@@ -482,8 +476,6 @@ fn platform_measurements_read_current_firmware() {
         .firmware(firmware.to_str().unwrap())
         .acpi_tables(acpi.to_str().unwrap())
         .boot_mode(BootMode::Direct)
-        .metadata_path(&metadata_path)
-        .create_acpi_table(false)
         .ovmf_version((2025, 2))
         .build();
 
@@ -535,7 +527,7 @@ fn measure_selected_mrtd_and_rtmr1_matches_individual_digests() {
         std::fs::File::open(fixture.join("expected.json")).expect("read expected.json"),
     )
     .expect("parse expected.json");
-    let (config, metadata_path) = machine_for(&fixture);
+    let (config, _) = machine_for(&fixture);
     let firmware = ovmf_path();
 
     let directory = tempfile::tempdir().expect("create temporary runtime directory");
@@ -552,8 +544,6 @@ fn measure_selected_mrtd_and_rtmr1_matches_individual_digests() {
         .kernel(kernel.to_str().unwrap())
         .initrd(initrd.to_str().unwrap())
         .boot_mode(BootMode::Direct)
-        .metadata_path(&metadata_path)
-        .create_acpi_table(false)
         .qemu_release((9, 2))
         .ovmf_version((2024, 11))
         .build();
@@ -606,8 +596,6 @@ fn direct_rtmr1_places_separator_at_ovmf_2024_11_cutoff() {
     let mut machine = Machine::builder()
         .kernel(kernel.to_str().unwrap())
         .boot_mode(BootMode::Direct)
-        .metadata_path(directory.path())
-        .create_acpi_table(false)
         .qemu_release((10, 2))
         .build();
     let selection = MeasurementSelection {

@@ -229,10 +229,7 @@ impl ResolvedBootInputs {
         &'a self,
         memory_size: Option<u64>,
         boot_mode: BootMode,
-        metadata_path: &'a Path,
-        create_acpi_table: bool,
         qemu_release: Option<(u32, u32)>,
-        acpi_qemu_version: Option<&'a str>,
         ovmf_version: Option<(u16, u8)>,
     ) -> Machine<'a> {
         Machine::builder()
@@ -258,10 +255,7 @@ impl ResolvedBootInputs {
             .maybe_sbat_level(self.sbat_level.as_deref())
             .maybe_shim_fallback(self.shim_fallback)
             .boot_mode(boot_mode)
-            .metadata_path(metadata_path)
-            .create_acpi_table(create_acpi_table)
             .maybe_qemu_release(qemu_release)
-            .maybe_qemu_version(acpi_qemu_version)
             .maybe_ovmf_version(ovmf_version)
             .build()
     }
@@ -338,7 +332,6 @@ struct PreparedInputs<'a> {
     boot_inputs: ResolvedBootInputs,
     memory_size: Option<u64>,
     boot_mode: BootMode,
-    create_acpi_table: bool,
     qemu_release: Option<(u32, u32)>,
     acpi_qemu_version: Option<String>,
     ovmf_version: Option<(u16, u8)>,
@@ -1086,7 +1079,7 @@ fn prepare_measurement_inputs<'a>(
         ),
     };
 
-    // Only hand the version to `Machine` for ACPI generation when the tables will actually be generated.
+    // Set only when the tables will actually be generated, which `main` does before measuring.
     let acpi_qemu_version = resolved_qemu_version.filter(|_| create_acpi_table);
 
     // Both validators parse the same configured guest memory size when they require it.
@@ -1102,7 +1095,6 @@ fn prepare_measurement_inputs<'a>(
         boot_inputs,
         memory_size,
         boot_mode,
-        create_acpi_table,
         qemu_release,
         acpi_qemu_version,
         ovmf_version,
@@ -1126,10 +1118,7 @@ fn prepared_machine<'a>(inputs: &'a PreparedInputs<'_>) -> Machine<'a> {
     inputs.boot_inputs.build_machine(
         inputs.memory_size,
         inputs.boot_mode,
-        inputs.metadata_path,
-        inputs.create_acpi_table,
         inputs.qemu_release,
-        inputs.acpi_qemu_version.as_deref(),
         inputs.ovmf_version,
     )
 }
@@ -1205,6 +1194,10 @@ fn main() -> Result<()> {
         serde_json::from_str(&metadata).context("Failed to parse image metadata")?;
 
     let inputs = prepare_measurement_inputs(&cli, &image_config)?;
+    if let Some(qemu_version) = inputs.acpi_qemu_version.as_deref() {
+        tdx_acpi_gen::generate_acpi_tables(inputs.metadata_path, qemu_version)
+            .context("Failed to generate ACPI tables")?;
+    }
     let machine = prepared_machine(&inputs);
     let measurements = machine.measure_selected(inputs.selection)?;
 
@@ -3255,10 +3248,7 @@ mod tests {
                     let machine = inputs.boot_inputs.build_machine(
                         inputs.memory_size,
                         BootMode::Direct,
-                        Path::new("metadata.json"),
-                        false,
                         inputs.qemu_release,
-                        None,
                         inputs.ovmf_version,
                     );
                     assert_eq!(machine.cpu_count, Some(0));
@@ -3528,7 +3518,6 @@ mod tests {
                 boot_inputs: ResolvedBootInputs::new(&config.metadata, &image_config).unwrap(),
                 memory_size: None,
                 boot_mode: BootMode::Direct,
-                create_acpi_table: false,
                 qemu_release: None,
                 acpi_qemu_version: None,
                 ovmf_version: None,
@@ -3572,7 +3561,6 @@ mod tests {
                 boot_inputs: ResolvedBootInputs::new(&config.metadata, &image_config).unwrap(),
                 memory_size: None,
                 boot_mode,
-                create_acpi_table: false,
                 qemu_release: None,
                 acpi_qemu_version: None,
                 ovmf_version: None,

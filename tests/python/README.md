@@ -53,5 +53,5 @@ Its golden test reads `tests/fixtures/runtime-capture/metadata.json`, which keep
 python3 -m pytest tests/python/test_qemu_to_metadata.py -q
 ```
 
-The Rust side of that contract is [`tests/qemu_to_metadata.rs`](../qemu_to_metadata.rs), part of `cargo test`.
-It runs the converter with `python3` and feeds its output back through `ImageConfig`, so it fails if the converter and `QemuShape` disagree on a key.
+The Rust side of that contract runs as part of `cargo test`.
+The converter's output is fed back through `ImageConfig` by [`tests/qemu_to_metadata.rs`](../qemu_to_metadata.rs), and through `QemuShape` by `qemu_to_metadata_output_is_read_field_for_field` in [`acpi-gen/src/lib.rs`](../../acpi-gen/src/lib.rs), so a key the two sides disagree on fails the build.

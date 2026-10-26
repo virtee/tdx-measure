@@ -666,6 +666,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tdx-acpi-gen"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fs-err",
+ "log",
+ "serde",
+ "serde_json",
+ "tdx-measure",
+ "tempfile",
+]
+
+[[package]]
 name = "tdx-measure"
 version = "0.1.0"
 dependencies = [
@@ -694,6 +707,7 @@ dependencies = [
  "fs-err",
  "hex",
  "serde_json",
+ "tdx-acpi-gen",
  "tdx-measure",
  "tempfile",
  "tracing-subscriber",

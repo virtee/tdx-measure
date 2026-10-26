@@ -93,7 +93,7 @@ LIST_FLAGS = {
 }
 
 # Flags the ACPI dumper supplies itself, so carrying them over would be noise.
-# `build_qemu_args` in src/acpi.rs emits each of these unconditionally.
+# `build_qemu_args` in acpi-gen/src/lib.rs emits each of these unconditionally.
 # It also emits `-nodefaults` and `-vga none`, but those are in `HANDLED_FLAGS`: their absence or another value does change the guest.
 DUMPER_SUPPLIED_FLAGS = frozenset(
     {
@@ -238,7 +238,7 @@ def split_props(spec):
     """Split a QEMU option string on its property separators.
 
     QEMU escapes a literal comma by doubling it, so ``a=1,,2,b=3`` is two properties and not three.
-    This mirrors ``split_props`` in ``src/acpi.rs``; the two must agree or a value that survives this script can still be misparsed by the dumper.
+    This mirrors ``split_props`` in ``acpi-gen/src/qemu_sanitize.rs``; the two must agree or a value that survives this script can still be misparsed by the dumper.
     """
     out = []
     current = []
