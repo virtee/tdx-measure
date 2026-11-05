@@ -179,19 +179,19 @@ Create `metadata.json` file with the below metadata:
 
   - `acpi_tables`: Path to a file containing ACPI tables, which describe the hardware configuration and device tree that the TD uses to discover and configure hardware.
     By using the `--create-acpi-tables` flag of the `tdx-measure` tool, the ACPI tables are generated automatically and stored to a file at the path provided by `acpi_tables`.
-    Alternatively, a file containing the ACPI tables can be extracted by running the [`extract_config_files.py`](extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
+    Alternatively, a file containing the ACPI tables can be extracted by running the [`extract_config_files.py`](scripts/extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
   - `rsdp`: Path to a file containing a Root System Description Pointer (RSDP), which is an ACPI data structure that provides the address of the RSDT/XSDT table.
     By using the `--create-acpi-tables` flag of the `tdx-measure` tool, the ACPI tables are generated automatically and the RSDP is derived from these tables automatically.
     In this case, this flag is not needed.
-    Alternatively, a file containing the RSDP can be extracted by running the [`extract_config_files.py`](extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
+    Alternatively, a file containing the RSDP can be extracted by running the [`extract_config_files.py`](scripts/extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
     In this case, the extracted file can be provided with this flag.
   - `table_loader`: Path to a file containing a ACPI table loader, which contains QEMU-specific commands for loading and patching ACPI tables.
     By using the `--create-acpi-tables` flag of the `tdx-measure` tool, the ACPI tables are generated automatically and the ACPI table loader is derived from these tables automatically.
     In this case, this flag is not needed.
-    Alternatively, a file containing the RSDP can be extracted by running the [`extract_config_files.py`](extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
+    Alternatively, `table_loader.bin` can be extracted by running the [`extract_config_files.py`](scripts/extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
     In this case, the extracted file can be provided with this flag.
   - `smbios` *(optional)*: Path to file (e.g., `smbios_tables.bin`) containing the SMBIOS table, which describes the platform's hardware and firmware inventory.
-    The file can be extracted by running the [`extract_config_files.py`](extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
+    The file can be extracted by running the [`extract_config_files.py`](scripts/extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
     Required from OVMF 2025.05 onwards, since that release measures the SMBIOS table into `RTMR[0]`; without it, the tool's `RTMR[0]` prediction will not match for those OVMF versions.
     With `-cpu host`, the SMBIOS processor information (type 4) contains the host CPU signature, which is measured. Extract the file on a host with the same CPU model as the target, or pin the value with QEMU's `-smbios type=4,processor-id=...` option on both.
   - `qemu` *(optional)*: Generic QEMU shape descriptor consumed by `--create-acpi-tables`.
@@ -227,7 +227,7 @@ Create `metadata.json` file with the below metadata:
         ```bash
         wget https://cloud-images.ubuntu.com/resolute/current/resolute-server-cloudimg-amd64.img
         sudo apt install python3-apt qemu-utils
-        sudo python3 extract_kernel_initrd.py resolute-server-cloudimg-amd64.img
+        sudo python3 scripts/extract_kernel_initrd.py resolute-server-cloudimg-amd64.img
         ```
         > **Note:** The extractor connects the image to an NBD device and mounts its partitions read-only, so it requires root privileges but does not use or need access to the host kernel image.
         > It automatically disconnects the NBD device and preserves ownership of extracted files for the user who invoked `sudo`.
@@ -235,7 +235,7 @@ Create `metadata.json` file with the below metadata:
   - `initrd` *(optional)*: Path to file (e.g., `initrd.img`) of initial RAM disk, which is a temporary root filesystem loaded into memory during boot, containing drivers and tools needed to mount the actual root filesystem.
     Omit it or set it to `null` when no initrd is supplied to QEMU.
     - **Ubuntu 25.04**: The file can be obtained by following [these instructions](https://github.com/canonical/tdx/tree/main/guest-tools/direct-boot#prerequisites).
-    - **Ubuntu 26.04**: Use the same guest image and [`extract_kernel_initrd.py`](extract_kernel_initrd.py) script as described for `kernel` above.
+    - **Ubuntu 26.04**: Use the same guest image and [`extract_kernel_initrd.py`](scripts/extract_kernel_initrd.py) script as described for `kernel` above.
   - `cmdline`: Kernel command line parameters.
     These parameters specify the kernel command line arguments that are passed to QEMU using the `-append` option.
 
@@ -308,16 +308,16 @@ Create `metadata.json` file with the below metadata:
   - `bios`: Path to file (e.g., `OVMF.fd`) containing a virtual BIOS, which is used to boot the TD image.
     The file can be obtained by setting up the host OS following [these instructions](https://github.com/canonical/tdx/tree/main?tab=readme-ov-file#4-setup-host-os) and retrieving it from `/usr/share/ovmf/OVMF.fd`.
   - `acpi_tables`: Path to file containing ACPI tables, which describe the hardware configuration and device tree that the TD uses to discover and configure hardware.
-    The file can be extracted by running the [`extract_config_files.py`](extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
+    The file can be extracted by running the [`extract_config_files.py`](scripts/extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
   - `rsdp`: Path to file containing a Root System Description Pointer (RSDP), which is an ACPI data structure that provides the address of the RSDT/XSDT table.
-    The file can be extracted by running the [`extract_config_files.py`](extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
+    The file can be extracted by running the [`extract_config_files.py`](scripts/extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
   - `table_loader`: Path to file containing a ACPI table loader, which contains QEMU-specific commands for loading and patching ACPI tables.
-    The file can be extracted by running the [`extract_config_files.py`](extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
+    The file can be extracted by running the [`extract_config_files.py`](scripts/extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
   - `boot_order`: Path to file containing a UEFI BootOrder variable, which specifies the order in which the firmware attempts to boot from different boot options.
-    The file can be extracted by running the [`extract_config_files.py`](extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
+    The file can be extracted by running the [`extract_config_files.py`](scripts/extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
   - `path_boot_xxxx`: Path to directory containing files (e.g., `Boot0000.bin`, `Boot0001.bin`, `Boot0002.bin`) for each Boot#### UEFI variables.
     Each variable defines a specific boot option with its device path and description.
-    These files can be extracted by running the [`extract_config_files.py`](extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
+    These files can be extracted by running the [`extract_config_files.py`](scripts/extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
 
 - `indirect`: Indirect boot specific configuration used to compute RTMR[1] and RTMR[2]
   - `qcow2`: Path to guest OS disk image in QCOW2 format.
@@ -327,16 +327,16 @@ Create `metadata.json` file with the below metadata:
     These parameters can be obtained by executing `cat /proc/cmdline` inside a TD, which is configured identically to the target configuration.
   - `mok_list`: Path to file containing a Machine Owner Key (MOK) list for Secure Boot.
     Contains user-enrolled keys that supplement the vendor-provided Secure Boot keys.
-    The file can be extracted by running the [`extract_config_files.py`](extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
+    The file can be extracted by running the [`extract_config_files.py`](scripts/extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
   - `mok_list_trusted`: Path to file containing a MOK trusted list.
     Contains additional trusted keys for Secure Boot verification.
-    The file can be extracted by running the [`extract_config_files.py`](extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
+    The file can be extracted by running the [`extract_config_files.py`](scripts/extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
   - `mok_list_x`: Path to file containing a MOK blacklist (forbidden keys).
     Contains keys that have been explicitly revoked and should not be trusted.
-    The file can be extracted by running the [`extract_config_files.py`](extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
+    The file can be extracted by running the [`extract_config_files.py`](scripts/extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
   - `sbat_level`: Path to file containing a SBAT (Secure Boot Advanced Targeting) revocation list.
     Used to revoke specific bootloader versions without revoking their signing keys.
-    The file can be extracted by running the [`extract_config_files.py`](extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
+    The file can be extracted by running the [`extract_config_files.py`](scripts/extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
 
 ### Transcript
 

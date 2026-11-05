@@ -23,8 +23,11 @@ from pathlib import Path
 import pytest
 
 # Import the module under test
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS_DIR))
 import extract_kernel_initrd as eki
+
+SCRIPT = Path(eki.__file__).resolve()
 
 
 # ---------------------------------------------------------------------------
@@ -679,7 +682,7 @@ class TestMainCli:
             [
                 sys.executable,
                 "-S",
-                str(Path(__file__).resolve().parent.parent / "extract_kernel_initrd.py"),
+                str(SCRIPT),
                 "--help",
             ],
             capture_output=True,
@@ -691,7 +694,7 @@ class TestMainCli:
 
     def test_help_exits_zero(self):
         result = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve().parent.parent / "extract_kernel_initrd.py"), "--help"],
+            [sys.executable, str(SCRIPT), "--help"],
             capture_output=True,
             text=True,
         )
@@ -700,7 +703,7 @@ class TestMainCli:
 
     def test_missing_image_exits_nonzero(self, tmp_path):
         result = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve().parent.parent / "extract_kernel_initrd.py"), str(tmp_path / "nonexistent.qcow2")],
+            [sys.executable, str(SCRIPT), str(tmp_path / "nonexistent.qcow2")],
             capture_output=True,
             text=True,
         )
