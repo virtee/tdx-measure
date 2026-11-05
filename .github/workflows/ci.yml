@@ -145,6 +145,25 @@ jobs:
     - name: Run unit + integration tests
       run: cargo test --release
 
+  python:
+    # Check syntax and run tests for the Python helper scripts.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4.3.1
+      with:
+        persist-credentials: false
+    - name: Install python3-apt and pytest
+      # Use Ubuntu's system Python so the extractor can import apt_pkg from python3-apt.
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-apt python3-pytest
+    - name: Check that the helper scripts compile
+      # Byte-compile every helper to catch syntax errors in scripts pytest does not import.
+      run: /usr/bin/python3 -m py_compile scripts/*.py
+    - name: Run Python tests
+      # Target the python directory so pytest discovers new test files automatically.
+      run: /usr/bin/python3 -m pytest tests/python -q
+
   regen:
     # Slow round-trip test: builds the patched-QEMU Docker image and runs
     # `--create-acpi-tables` against each fixture, asserting bytes match.
