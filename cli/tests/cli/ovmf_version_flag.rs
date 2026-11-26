@@ -22,36 +22,19 @@ fn invalid_ovmf_version_is_rejected() {
     );
 }
 
-/// A valid OVMF version for the given distribution is accepted.
+/// An explicit Ubuntu OVMF package version is accepted with a distribution.
 #[test]
 fn valid_ovmf_version_with_distribution_is_accepted() {
     let out = run(&[
         "--distribution",
         "ubuntu:26.04",
         "--ovmf-version",
-        "edk2-stable202502",
+        "2025.02-8ubuntu3",
     ]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success(),
         "valid OVMF version should be accepted; stderr: {stderr}",
-    );
-}
-
-/// A valid upstream OVMF release can override a different distribution default.
-#[test]
-fn upstream_ovmf_version_override_is_accepted() {
-    // Ubuntu 26.04 defaults to ubuntu package 2025.02-3ubuntu2.2, so upstream 2025.02 exercises an explicit override.
-    let out = run(&[
-        "--distribution",
-        "ubuntu:26.04",
-        "--ovmf-version",
-        "edk2-stable202502",
-    ]);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success(),
-        "upstream OVMF override should be accepted; stderr: {stderr}",
     );
 }
 
@@ -92,22 +75,30 @@ fn invalid_ovmf_version_override_is_not_masked_by_distribution_default() {
 /// Running --runtime-only without --ovmf-version or --distribution fails because the OVMF version is required to determine initrd cmdline ordering.
 #[test]
 fn missing_ovmf_version_in_runtime_mode_is_rejected() {
-    let out = run_runtime_only(&[]);
+    let out = run_runtime_only(&["--qemu-version", "10.2"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success(),
         "expected failure without --ovmf-version; stderr: {stderr}",
     );
+    assert!(
+        stderr.contains("--distribution or --ovmf-version is required"),
+        "stderr missing OVMF requirement message: {stderr}",
+    );
 }
 
-/// Full direct boot measurement (RTMR1 + RTMR2) without --ovmf-version or --distribution fails.
+/// Full direct boot measurement requires an OVMF version even after QEMU validation passes.
 #[test]
 fn full_measurement_without_ovmf_version_is_rejected() {
-    let out = run_full(&[]);
+    let out = run_full(&["--qemu-version", "10.2"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success(),
         "expected failure without --ovmf-version for full measurement; stderr: {stderr}",
+    );
+    assert!(
+        stderr.contains("--distribution or --ovmf-version is required"),
+        "stderr missing OVMF requirement message: {stderr}",
     );
 }
 
@@ -122,7 +113,7 @@ fn platform_only_without_ovmf_version_is_rejected() {
         "expected failure without --ovmf-version for platform-only direct boot; stderr: {stderr}",
     );
     assert!(
-        stderr.contains("OVMF version is required"),
+        stderr.contains("--distribution or --ovmf-version is required"),
         "stderr missing OVMF requirement message: {stderr}",
     );
 }

@@ -932,7 +932,7 @@ fn prepare_measurement_inputs<'a>(
     let qemu_version_selection = resolve_qemu_version_from_cli(config, direct_boot)?;
 
     // Direct boot measurement requires --distribution or --ovmf-version.
-    if direct_boot && !config.platform_only && distribution.is_none() && ovmf_version.is_none() {
+    if direct_boot && ovmf_version.is_none() {
         return Err(anyhow!(
             "--distribution or --ovmf-version is required for direct boot measurement. \
              Supported distributions: {}",
@@ -1741,7 +1741,7 @@ mod tests {
                 "boot_config": {"bios": directory, "memory": "2G", "acpi_tables": file},
                 "direct": {}
             }),
-            &["--platform-only"],
+            &["--platform-only", "--ovmf-version", "edk2-stable202502"],
         )
         .err()
         .unwrap()
@@ -1783,7 +1783,7 @@ mod tests {
                 "boot_config": {"memory": "not-a-memory-size", "acpi_tables": file},
                 "direct": {}
             }),
-            &["--platform-only"],
+            &["--platform-only", "--ovmf-version", "edk2-stable202502"],
         )
         .unwrap_err()
         .to_string();
@@ -1832,7 +1832,7 @@ mod tests {
                 "boot_config": {"bios": file, "memory": "2G", "acpi_tables": acpi_file},
                 "direct": {}
             }),
-            &["--platform-only"],
+            &["--platform-only", "--ovmf-version", "edk2-stable202502"],
         )
         .err()
         .unwrap()
@@ -1931,6 +1931,15 @@ mod tests {
             assert!(error.starts_with(expected), "{error}");
             assert!(!error.contains("does not exist"), "{error}");
         }
+    }
+
+    #[test]
+    fn direct_platform_only_requires_ovmf_version() {
+        let error = validate_metadata(serde_json::json!({}), &["--platform-only"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("--distribution or --ovmf-version is required"));
     }
 
     #[test]

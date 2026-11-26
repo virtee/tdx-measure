@@ -24,7 +24,7 @@ fn empty_qemu_version_without_distribution_is_rejected() {
 /// It may fail for unrelated reasons (missing OVMF fixture) but NOT on version validation.
 #[test]
 fn platform_only_does_not_require_qemu_version() {
-    let out = run(&[]);
+    let out = run(&["--ovmf-version", "edk2-stable202502"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !stderr.contains("--distribution or --qemu-version is required"),
@@ -51,7 +51,7 @@ fn full_measurement_without_qemu_version_or_distribution_is_rejected() {
 /// `--qemu-version ""` with `--platform-only` (no `--create-acpi-tables`) skips version resolution entirely.
 #[test]
 fn platform_only_with_explicit_empty_qemu_version_skips_validation() {
-    let out = run(&["--qemu-version", ""]);
+    let out = run(&["--qemu-version", "", "--ovmf-version", "edk2-stable202502"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !stderr.contains("--distribution is required when --qemu-version is empty"),
