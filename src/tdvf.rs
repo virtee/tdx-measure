@@ -189,7 +189,7 @@ fn parse_boot_order(machine: &Machine) -> Result<(Vec<u8>, Vec<u16>)> {
     }
 }
 
-/// Loads boot variable data if the corresponding file exists
+/// Loads the data for an indirect-boot variable from its corresponding file.
 fn load_boot_variable_if_exists(boot_entry_num: u16, machine: &Machine) -> Result<Option<Vec<u8>>> {
     let path_boot_xxxx = machine
         .path_boot_xxxx
@@ -200,11 +200,12 @@ fn load_boot_variable_if_exists(boot_entry_num: u16, machine: &Machine) -> Resul
             )
         })?;
     let filename = format!("{}/Boot{:04X}.bin", path_boot_xxxx, boot_entry_num);
-    // Try to read the file, return None if it doesn't exist
+    // Return None for any file read error, but preserve successfully read empty data.
     match read_file_data(&filename) {
         Ok(data) => Ok(Some(data)),
-        Err(_) => {
-            // File doesn't exist or can't be read, skip this boot entry
+        Err(err) => {
+            // File doesn't exist or can't be read, so skip this boot entry.
+            log::warn!("Skipping boot variable measurement: {err}");
             Ok(None)
         }
     }
@@ -596,6 +597,22 @@ mod tests {
         assert!(
             err.to_string().contains("OVMF version is required"),
             "expected OVMF-version-required error, got: {err}",
+        );
+    }
+
+    #[test]
+    fn indirect_boot_variable_loads_if_exists() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut machine = dummy_machine(None);
+        machine.direct_boot = false;
+        machine.path_boot_xxxx = Some(directory.path().to_str().unwrap());
+
+        assert_eq!(load_boot_variable_if_exists(0, &machine).unwrap(), None);
+
+        std::fs::write(directory.path().join("Boot0000.bin"), []).unwrap();
+        assert_eq!(
+            load_boot_variable_if_exists(0, &machine).unwrap(),
+            Some(Vec::<u8>::new())
         );
     }
 
