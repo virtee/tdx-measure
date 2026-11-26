@@ -168,9 +168,9 @@ fn parse_boot_order(machine: &Machine) -> Result<(Vec<u8>, Vec<u16>)> {
             anyhow!("OVMF version is required for direct boot boot-order measurement")
         })?;
         Ok((direct_boot_boot_order_bytes(Some(ovmf_version)), Vec::new()))
-    } else if !machine.boot_order.is_empty() {
+    } else if let Some(boot_order) = machine.boot_order.filter(|path| !path.is_empty()) {
         // Indirect boot: read and parse the boot order file
-        let boot_order_data = read_file_data(machine.boot_order)?;
+        let boot_order_data = read_file_data(boot_order)?;
 
         // Validate and parse boot order data
         if boot_order_data.len() % 2 != 0 {
@@ -191,7 +191,15 @@ fn parse_boot_order(machine: &Machine) -> Result<(Vec<u8>, Vec<u16>)> {
 
 /// Loads boot variable data if the corresponding file exists
 fn load_boot_variable_if_exists(boot_entry_num: u16, machine: &Machine) -> Result<Option<Vec<u8>>> {
-    let filename = format!("{}/Boot{:04X}.bin", machine.path_boot_xxxx, boot_entry_num);
+    let path_boot_xxxx = machine
+        .path_boot_xxxx
+        .filter(|path| !path.is_empty())
+        .with_context(|| {
+            format!(
+                "A nonempty Boot variable directory is required to load Boot{boot_entry_num:04X}.bin"
+            )
+        })?;
+    let filename = format!("{}/Boot{:04X}.bin", path_boot_xxxx, boot_entry_num);
     // Try to read the file, return None if it doesn't exist
     match read_file_data(&filename) {
         Ok(data) => Ok(Some(data)),
@@ -339,7 +347,10 @@ impl<'a> Tdvf<'a> {
 
     pub fn rtmr0(&self, machine: &Machine) -> Result<Vec<u8>> {
         // Calculate measurement of the TD Hand-Off Block (TD-HOB)
-        let td_hob_hash = self.measure_td_hob(machine.memory_size)?;
+        let memory_size = machine
+            .memory_size
+            .context("Memory size is required to build the TD hand-off block")?;
+        let td_hob_hash = self.measure_td_hob(memory_size)?;
 
         // Calculate measurement of the Configuration Firmware Volume (CFV)
         let cfv_hash = self.measure_cfv().context("Failed to find CFV section")?;
@@ -585,6 +596,32 @@ mod tests {
         assert!(
             err.to_string().contains("OVMF version is required"),
             "expected OVMF-version-required error, got: {err}",
+        );
+    }
+
+    #[test]
+    fn indirect_boot_variable_rejects_empty_directory() {
+        let mut machine = dummy_machine(None);
+        machine.direct_boot = false;
+        machine.path_boot_xxxx = Some("");
+
+        let error = load_boot_variable_if_exists(1, &machine).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "A nonempty Boot variable directory is required to load Boot0001.bin"
+        );
+    }
+
+    #[test]
+    fn parse_boot_order_rejects_empty_path_for_indirect_boot() {
+        let mut machine = dummy_machine(None);
+        machine.direct_boot = false;
+        machine.boot_order = Some("");
+
+        let error = parse_boot_order(&machine).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Boot order file is required for indirect boot"
         );
     }
 

@@ -10,8 +10,8 @@ use clap::Parser;
 use fs_err as fs;
 use std::path::{Path, PathBuf};
 use tdx_measure::{
-    parse_ovmf_version, parse_qemu_version, resolve_qemu_archive_version, ImageConfig, Machine,
-    QemuPkg, SUPPORTED_DISTRIBUTIONS,
+    parse_memory_size, parse_ovmf_version, parse_qemu_version, resolve_qemu_archive_version,
+    ImageConfig, Machine, QemuPkg, SUPPORTED_DISTRIBUTIONS,
 };
 
 mod transcript;
@@ -87,17 +87,13 @@ struct Cli {
     create_acpi_tables: bool,
 }
 
-/// Helper struct to resolve and store file paths
-struct PathResolver {
-    paths: PathStorage,
-}
-
-struct PathStorage {
-    cpu_count: u8,
-    memory_size: u64,
-    firmware: String,
-    cmdline: String,
-    acpi_tables: String,
+/// Metadata values and metadata-relative paths resolved from `metadata.json`.
+struct ResolvedBootInputs {
+    cpu_count: Option<u8>,
+    memory: Option<String>,
+    firmware: Option<String>,
+    cmdline: Option<String>,
+    acpi_tables: Option<String>,
     rsdp: Option<String>,
     table_loader: Option<String>,
     boot_order: Option<String>,
@@ -114,114 +110,73 @@ struct PathStorage {
     sbat_level: Option<String>,
 }
 
-impl PathResolver {
+impl ResolvedBootInputs {
+    /// Extracts optional boot settings and resolves relative paths against `metadata_path`'s directory.
+    /// Empty path strings are preserved so downstream validation can distinguish them from omitted fields.
     fn new(
         metadata_path: &Path,
         image_config: &ImageConfig,
         require_boot_config: bool,
     ) -> Result<Self> {
-        let parent_dir = metadata_path.parent().unwrap_or(".".as_ref());
+        // Reject a missing `boot_config` only if the caller requires it.
+        let boot_config = image_config.boot_config.as_ref();
+        if require_boot_config && boot_config.is_none() {
+            return Err(anyhow!(
+                "Boot info is required but not provided in the configuration"
+            ));
+        }
 
-        // Handle optional boot_config
-        let paths = if let Some(boot_config) = &image_config.boot_config {
-            PathStorage {
-                cpu_count: boot_config.cpus,
-                memory_size: image_config.memory_size()?,
-                firmware: parent_dir.join(&boot_config.bios).display().to_string(),
-                cmdline: image_config.cmdline().to_string(),
-                acpi_tables: parent_dir
-                    .join(&boot_config.acpi_tables)
-                    .display()
-                    .to_string(),
-                rsdp: boot_config
-                    .rsdp
-                    .as_ref()
-                    .map(|p| parent_dir.join(p).display().to_string()),
-                table_loader: boot_config
-                    .table_loader
-                    .as_ref()
-                    .map(|p| parent_dir.join(p).display().to_string()),
-                boot_order: boot_config
-                    .boot_order
-                    .as_ref()
-                    .map(|p| parent_dir.join(p).display().to_string()),
-                path_boot_xxxx: boot_config
-                    .path_boot_xxxx
-                    .as_ref()
-                    .map(|p| parent_dir.join(p).display().to_string()),
-                smbios: boot_config
-                    .smbios
-                    .as_ref()
-                    .map(|p| parent_dir.join(p).display().to_string()),
-                kernel: image_config
-                    .direct_boot()
-                    .map(|d| parent_dir.join(&d.kernel).display().to_string()),
-                initrd: image_config
-                    .direct_boot()
-                    .map(|d| parent_dir.join(&d.initrd).display().to_string()),
-                qcow2: image_config
-                    .indirect_boot()
-                    .map(|i| parent_dir.join(&i.qcow2).display().to_string()),
-                mok_list: image_config
-                    .indirect_boot()
-                    .map(|i| parent_dir.join(&i.mok_list).display().to_string()),
-                mok_list_trusted: image_config
-                    .indirect_boot()
-                    .map(|i| parent_dir.join(&i.mok_list_trusted).display().to_string()),
-                mok_list_x: image_config
-                    .indirect_boot()
-                    .map(|i| parent_dir.join(&i.mok_list_x).display().to_string()),
-                sbat_level: image_config
-                    .indirect_boot()
-                    .map(|i| parent_dir.join(&i.sbat_level).display().to_string()),
-            }
-        } else {
-            // When boot_config is None (runtime-only mode), provide empty strings for platform fields
-            if require_boot_config {
-                return Err(anyhow!(
-                    "Boot info is required but not provided in the configuration"
-                ));
-            }
-            PathStorage {
-                cpu_count: 0,
-                memory_size: 0,
-                firmware: String::new(),
-                cmdline: image_config.cmdline().to_string(),
-                acpi_tables: String::new(),
-                rsdp: None,
-                table_loader: None,
-                boot_order: None,
-                path_boot_xxxx: None,
-                smbios: None,
-                kernel: image_config
-                    .direct_boot()
-                    .map(|d| parent_dir.join(&d.kernel).display().to_string()),
-                initrd: image_config
-                    .direct_boot()
-                    .map(|d| parent_dir.join(&d.initrd).display().to_string()),
-                qcow2: image_config
-                    .indirect_boot()
-                    .map(|i| parent_dir.join(&i.qcow2).display().to_string()),
-                mok_list: image_config
-                    .indirect_boot()
-                    .map(|i| parent_dir.join(&i.mok_list).display().to_string()),
-                mok_list_trusted: image_config
-                    .indirect_boot()
-                    .map(|i| parent_dir.join(&i.mok_list_trusted).display().to_string()),
-                mok_list_x: image_config
-                    .indirect_boot()
-                    .map(|i| parent_dir.join(&i.mok_list_x).display().to_string()),
-                sbat_level: image_config
-                    .indirect_boot()
-                    .map(|i| parent_dir.join(&i.sbat_level).display().to_string()),
-            }
+        // Resolve relative paths against the metadata directory without turning empty paths into directory paths.
+        let parent_dir = metadata_path.parent().unwrap_or(".".as_ref());
+        let resolve_path = |path: Option<&str>| {
+            path.map(|path| {
+                if path.is_empty() {
+                    String::new()
+                } else {
+                    parent_dir.join(path).display().to_string()
+                }
+            })
         };
 
-        Ok(Self { paths })
+        // Look up the optional configuration for each boot mode.
+        let direct_boot = image_config.direct_boot();
+        let indirect_boot = image_config.indirect_boot();
+
+        // Collect shared and mode-specific settings without choosing a boot mode here.
+        Ok(Self {
+            cpu_count: boot_config.and_then(|boot| boot.cpus),
+            memory: boot_config.and_then(|boot| boot.memory.clone()),
+            firmware: resolve_path(boot_config.and_then(|boot| boot.bios.as_deref())),
+            cmdline: image_config.cmdline()?.map(str::to_string),
+            acpi_tables: resolve_path(boot_config.and_then(|boot| boot.acpi_tables.as_deref())),
+            rsdp: resolve_path(boot_config.and_then(|boot| boot.rsdp.as_deref())),
+            table_loader: resolve_path(boot_config.and_then(|boot| boot.table_loader.as_deref())),
+            boot_order: resolve_path(boot_config.and_then(|boot| boot.boot_order.as_deref())),
+            path_boot_xxxx: resolve_path(
+                boot_config.and_then(|boot| boot.path_boot_xxxx.as_deref()),
+            ),
+            smbios: resolve_path(boot_config.and_then(|boot| boot.smbios.as_deref())),
+            kernel: resolve_path(direct_boot.and_then(|direct| direct.kernel.as_deref())),
+            initrd: resolve_path(direct_boot.and_then(|direct| direct.initrd.as_deref())),
+            qcow2: resolve_path(indirect_boot.and_then(|indirect| indirect.qcow2.as_deref())),
+            mok_list: resolve_path(indirect_boot.and_then(|indirect| indirect.mok_list.as_deref())),
+            mok_list_trusted: resolve_path(
+                indirect_boot.and_then(|indirect| indirect.mok_list_trusted.as_deref()),
+            ),
+            mok_list_x: resolve_path(
+                indirect_boot.and_then(|indirect| indirect.mok_list_x.as_deref()),
+            ),
+            sbat_level: resolve_path(
+                indirect_boot.and_then(|indirect| indirect.sbat_level.as_deref()),
+            ),
+        })
     }
 
+    /// Constructs a `Machine` borrowing the resolved paths and prepared version settings.
+    #[allow(clippy::too_many_arguments)]
     fn build_machine<'a>(
         &'a self,
+        memory_size: Option<u64>,
         direct_boot: bool,
         metadata_path: &'a Path,
         create_acpi_table: bool,
@@ -230,23 +185,23 @@ impl PathResolver {
         ovmf_version: Option<(u16, u8)>,
     ) -> Machine<'a> {
         Machine::builder()
-            .cpu_count(self.paths.cpu_count)
-            .memory_size(self.paths.memory_size)
-            .firmware(&self.paths.firmware)
-            .kernel_cmdline(&self.paths.cmdline)
-            .acpi_tables(&self.paths.acpi_tables)
-            .rsdp(self.paths.rsdp.as_deref().unwrap_or(""))
-            .table_loader(self.paths.table_loader.as_deref().unwrap_or(""))
-            .boot_order(self.paths.boot_order.as_deref().unwrap_or(""))
-            .path_boot_xxxx(self.paths.path_boot_xxxx.as_deref().unwrap_or(""))
-            .maybe_smbios(self.paths.smbios.as_deref())
-            .kernel(self.paths.kernel.as_deref().unwrap_or(""))
-            .initrd(self.paths.initrd.as_deref().unwrap_or(""))
-            .qcow2(self.paths.qcow2.as_deref().unwrap_or(""))
-            .mok_list(self.paths.mok_list.as_deref().unwrap_or(""))
-            .mok_list_trusted(self.paths.mok_list_trusted.as_deref().unwrap_or(""))
-            .mok_list_x(self.paths.mok_list_x.as_deref().unwrap_or(""))
-            .sbat_level(self.paths.sbat_level.as_deref().unwrap_or(""))
+            .maybe_cpu_count(self.cpu_count)
+            .maybe_memory_size(memory_size)
+            .maybe_firmware(self.firmware.as_deref())
+            .maybe_kernel_cmdline(self.cmdline.as_deref())
+            .maybe_acpi_tables(self.acpi_tables.as_deref())
+            .maybe_rsdp(self.rsdp.as_deref())
+            .maybe_table_loader(self.table_loader.as_deref())
+            .maybe_boot_order(self.boot_order.as_deref())
+            .maybe_path_boot_xxxx(self.path_boot_xxxx.as_deref())
+            .maybe_smbios(self.smbios.as_deref())
+            .maybe_kernel(self.kernel.as_deref())
+            .maybe_initrd(self.initrd.as_deref())
+            .maybe_qcow2(self.qcow2.as_deref())
+            .maybe_mok_list(self.mok_list.as_deref())
+            .maybe_mok_list_trusted(self.mok_list_trusted.as_deref())
+            .maybe_mok_list_x(self.mok_list_x.as_deref())
+            .maybe_sbat_level(self.sbat_level.as_deref())
             .direct_boot(direct_boot)
             .metadata_path(metadata_path)
             .create_acpi_table(create_acpi_table)
@@ -438,7 +393,8 @@ struct OutputOptions<'a> {
 /// Validated and resolved inputs prepared from CLI flags and image metadata for measurement, transcript generation, and output stages.
 struct PreparedInputs<'a> {
     metadata_path: &'a Path,
-    path_resolver: PathResolver,
+    boot_inputs: ResolvedBootInputs,
+    memory_size: Option<u64>,
     direct_boot: bool,
     platform_only: bool,
     runtime_only: bool,
@@ -489,7 +445,17 @@ fn prepare_measurement_inputs<'a>(
     }
 
     // Resolve file paths from metadata and extract CLI overrides
-    let path_resolver = PathResolver::new(&config.metadata, image_config, !config.runtime_only)?;
+    let boot_inputs =
+        ResolvedBootInputs::new(&config.metadata, image_config, !config.runtime_only)?;
+    let memory_size = if !config.runtime_only {
+        boot_inputs
+            .memory
+            .as_deref()
+            .map(parse_memory_size)
+            .transpose()?
+    } else {
+        None
+    };
     let create_acpi_table = config.create_acpi_tables;
     let qemu_source = config.qemu_source.as_deref();
     let qemu_base_image = config.qemu_base_image.as_deref();
@@ -575,7 +541,7 @@ fn prepare_measurement_inputs<'a>(
 
     // Check usage of ACPI table path
     if !config.runtime_only {
-        let acpi_tables_path = Path::new(&path_resolver.paths.acpi_tables);
+        let acpi_tables_path = Path::new(boot_inputs.acpi_tables.as_deref().unwrap_or(""));
         let acpi_tables_path_missing = !acpi_tables_path.exists();
         if acpi_tables_path_missing {
             if !direct_boot {
@@ -619,7 +585,8 @@ fn prepare_measurement_inputs<'a>(
 
     Ok(PreparedInputs {
         metadata_path: &config.metadata,
-        path_resolver,
+        boot_inputs,
+        memory_size,
         direct_boot,
         platform_only: config.platform_only,
         runtime_only: config.runtime_only,
@@ -643,7 +610,8 @@ fn prepare_measurement_inputs<'a>(
 fn compute_measurements(inputs: &PreparedInputs<'_>) -> Result<tdx_measure::TdxMeasurements> {
     // Build machine
     let qemu_pkg = inputs.qemu_pkg.as_ref().map(ResolvedQemuPkg::as_qemu_pkg);
-    let machine = inputs.path_resolver.build_machine(
+    let machine = inputs.boot_inputs.build_machine(
+        inputs.memory_size,
         inputs.direct_boot,
         inputs.metadata_path,
         inputs.create_acpi_table,

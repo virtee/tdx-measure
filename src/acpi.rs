@@ -36,10 +36,13 @@ impl Machine<'_> {
             generate_acpi_tables(self.metadata_path, pkg)?;
         }
 
-        let tables = read_file_data(self.acpi_tables)?;
+        let acpi_tables = self
+            .acpi_tables
+            .context("ACPI tables path is required to load ACPI tables")?;
+        let tables = read_file_data(acpi_tables)?;
 
-        let rsdp: Vec<u8> = if !self.rsdp.is_empty() {
-            read_file_data(self.rsdp)?
+        let rsdp: Vec<u8> = if let Some(rsdp) = self.rsdp.filter(|path| !path.is_empty()) {
+            read_file_data(rsdp)?
         } else {
             let (rsdt_offset, _rsdt_csum, _rsdt_len) = find_acpi_table(&tables, "RSDT")?;
 
@@ -53,11 +56,12 @@ impl Machine<'_> {
             rsdp
         };
 
-        let loader: Vec<u8> = if !self.table_loader.is_empty() {
-            read_file_data(self.table_loader)?
-        } else {
-            derive_table_loader(&tables)?
-        };
+        let loader: Vec<u8> =
+            if let Some(table_loader) = self.table_loader.filter(|path| !path.is_empty()) {
+                read_file_data(table_loader)?
+            } else {
+                derive_table_loader(&tables)?
+            };
 
         Ok(Tables {
             tables,
@@ -435,10 +439,26 @@ pub fn generate_acpi_tables(metadata_path: &Path, pkg: &QemuPkg) -> Result<()> {
         .boot_config
         .as_ref()
         .context("boot_config is required to generate ACPI tables")?;
-    let bios = resolve_metadata_path(metadata_path, &boot_config.bios)
+    let cpus = image_config.cpu_count()?;
+    let memory = boot_config
+        .memory
+        .as_deref()
+        .filter(|memory| !memory.is_empty())
+        .context("boot_config.memory is required to generate ACPI tables")?;
+    let bios_path = boot_config
+        .bios
+        .as_deref()
+        .filter(|path| !path.is_empty())
+        .context("boot_config.bios is required to generate ACPI tables")?;
+    let acpi_tables = boot_config
+        .acpi_tables
+        .as_deref()
+        .filter(|path| !path.is_empty())
+        .context("boot_config.acpi_tables is required to generate ACPI tables")?;
+    let bios = resolve_metadata_path(metadata_path, bios_path)
         .canonicalize()
-        .with_context(|| format!("BIOS file not found: {}", boot_config.bios))?;
-    let acpi_tables_target = resolve_metadata_path(metadata_path, &boot_config.acpi_tables);
+        .with_context(|| format!("Failed to resolve BIOS path: {bios_path}"))?;
+    let acpi_tables_target = resolve_metadata_path(metadata_path, acpi_tables);
     let acpi_tables_dir = acpi_tables_target.parent().with_context(|| {
         format!(
             "acpi_tables has no parent dir: {}",
@@ -452,8 +472,8 @@ pub fn generate_acpi_tables(metadata_path: &Path, pkg: &QemuPkg) -> Result<()> {
         .context("acpi_tables path must end with a filename")?;
     info!(
         "ACPI gen config: cpus={}, memory={}, bios={}, target={}",
-        boot_config.cpus,
-        boot_config.memory,
+        cpus,
+        memory,
         bios.display(),
         acpi_tables_target.display()
     );
@@ -468,11 +488,7 @@ pub fn generate_acpi_tables(metadata_path: &Path, pkg: &QemuPkg) -> Result<()> {
     let output_dir = tempfile::tempdir().context("Failed to create ACPI output dir")?;
     fs_err::set_permissions(output_dir.path(), std::fs::Permissions::from_mode(0o777))?;
 
-    let qemu_args = build_qemu_args(
-        boot_config.qemu.as_ref(),
-        boot_config.cpus,
-        &boot_config.memory,
-    )?;
+    let qemu_args = build_qemu_args(boot_config.qemu.as_ref(), cpus, memory)?;
     if let Some(q) = &boot_config.qemu {
         // The effective value is what QEMU actually receives.
         // It determines the ACPI tables used for measurement.

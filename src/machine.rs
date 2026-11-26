@@ -14,18 +14,18 @@ use std::path::Path;
 
 #[derive(Debug, bon::Builder)]
 pub struct Machine<'a> {
-    pub cpu_count: u8,
-    pub memory_size: u64,
+    pub cpu_count: Option<u8>,
+    pub memory_size: Option<u64>,
     pub qcow2: Option<&'a str>,
-    pub firmware: &'a str,
+    pub firmware: Option<&'a str>,
     pub kernel: Option<&'a str>,
     pub initrd: Option<&'a str>,
-    pub kernel_cmdline: &'a str,
-    pub acpi_tables: &'a str,
-    pub rsdp: &'a str,
-    pub table_loader: &'a str,
-    pub boot_order: &'a str,
-    pub path_boot_xxxx: &'a str,
+    pub kernel_cmdline: Option<&'a str>,
+    pub acpi_tables: Option<&'a str>,
+    pub rsdp: Option<&'a str>,
+    pub table_loader: Option<&'a str>,
+    pub boot_order: Option<&'a str>,
+    pub path_boot_xxxx: Option<&'a str>,
     pub smbios: Option<&'a str>,
     pub mok_list: Option<&'a str>,
     pub mok_list_trusted: Option<&'a str>,
@@ -44,7 +44,10 @@ impl Machine<'_> {
         debug!("measuring machine: {self:#?}");
 
         // Measure platform
-        let fw_data = fs::read(self.firmware)?;
+        let firmware = self
+            .firmware
+            .context("Firmware path is required for MRTD and RTMR0")?;
+        let fw_data = fs::read(firmware)?;
         let tdvf = Tdvf::parse(&fw_data).context("Failed to parse TDVF metadata")?;
         let mrtd = tdvf.mrtd().context("Failed to compute MR TD")?;
         let rtmr0 = tdvf.rtmr0(self).context("Failed to compute RTMR0")?;
@@ -81,6 +84,9 @@ impl Machine<'_> {
             let qcow2_path = self
                 .qcow2
                 .ok_or_else(|| anyhow::anyhow!("Qcow2 path required for indirect boot"))?;
+            let kernel_cmdline = self
+                .kernel_cmdline
+                .context("Kernel command line required for indirect boot")?;
             let mok_list_path = self
                 .mok_list
                 .ok_or_else(|| anyhow::anyhow!("MOK list path required for indirect boot"))?;
@@ -95,7 +101,7 @@ impl Machine<'_> {
                 image::measure_rtmr1_from_qcow2(qcow2_path)?,
                 image::measure_rtmr2_from_qcow2(
                     qcow2_path,
-                    self.kernel_cmdline,
+                    kernel_cmdline,
                     mok_list_path,
                     mok_list_trusted_path,
                     mok_list_x_path,
@@ -112,7 +118,10 @@ impl Machine<'_> {
     }
 
     pub fn measure_platform(&self) -> Result<TdxMeasurements> {
-        let fw_data = fs::read(self.firmware)?;
+        let firmware = self
+            .firmware
+            .context("Firmware path is required for MRTD and RTMR0")?;
+        let fw_data = fs::read(firmware)?;
         let tdvf = Tdvf::parse(&fw_data).context("Failed to parse TDVF metadata")?;
         let mrtd = tdvf.mrtd().context("Failed to compute MR TD")?;
         let rtmr0 = tdvf.rtmr0(self).context("Failed to compute RTMR0")?;
@@ -147,7 +156,7 @@ impl Machine<'_> {
                 kernel::measure_rtmr1_direct(
                     kernel_path,
                     initrd_path,
-                    0xb0000000,
+                    Some(0xb0000000),
                     0x28000,
                     qemu_release,
                     ovmf_version,
@@ -159,6 +168,9 @@ impl Machine<'_> {
             let qcow2_path = self
                 .qcow2
                 .ok_or_else(|| anyhow::anyhow!("Qcow2 path required for indirect boot"))?;
+            let kernel_cmdline = self
+                .kernel_cmdline
+                .context("Kernel command line required for indirect boot")?;
             let mok_list_path = self
                 .mok_list
                 .ok_or_else(|| anyhow::anyhow!("MOK list path required for indirect boot"))?;
@@ -173,7 +185,7 @@ impl Machine<'_> {
                 image::measure_rtmr1_from_qcow2(qcow2_path)?,
                 image::measure_rtmr2_from_qcow2(
                     qcow2_path,
-                    self.kernel_cmdline,
+                    kernel_cmdline,
                     mok_list_path,
                     mok_list_trusted_path,
                     mok_list_x_path,

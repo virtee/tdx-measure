@@ -111,7 +111,7 @@ fn measured_kernel_is_patched(qemu_release: (u32, u32), ovmf_version: (u16, u8))
 fn maybe_patch_kernel(
     kernel_data: Vec<u8>,
     initrd_path: &str,
-    mem_size: u64,
+    mem_size: Option<u64>,
     acpi_data_size: u32,
     qemu_release: (u32, u32),
     ovmf_version: (u16, u8),
@@ -120,6 +120,8 @@ fn maybe_patch_kernel(
     if !measured_kernel_is_patched(qemu_release, ovmf_version) {
         return Ok(kernel_data);
     }
+
+    let mem_size = mem_size.context("Memory size is required to patch the kernel header")?;
 
     // Determine the size of the initrd file.
     let initrd_size = u32::try_from(
@@ -137,7 +139,7 @@ fn maybe_patch_kernel(
 pub(crate) fn measure_rtmr1_direct(
     kernel_path: &str,
     initrd_path: &str,
-    mem_size: u64,
+    mem_size: Option<u64>,
     acpi_data_size: u32,
     qemu_release: (u32, u32),
     ovmf_version: (u16, u8),
@@ -176,11 +178,12 @@ fn ovmf_appends_initrd_cmdline(ovmf_version: (u16, u8)) -> bool {
 /// Measures RTMR2 for direct boot from file paths.
 pub(crate) fn measure_rtmr2_direct(
     initrd_path: &str,
-    kernel_cmdline: &str,
+    kernel_cmdline: Option<&str>,
     ovmf_version: (u16, u8),
 ) -> Result<Vec<u8>> {
     // Reads our initrd file
     let initrd_data = fs::read(initrd_path).context("Failed to read initrd file")?;
+    let kernel_cmdline = kernel_cmdline.unwrap_or("");
 
     let cmdline: String = if ovmf_appends_initrd_cmdline(ovmf_version) {
         format!("{} initrd=initrd", kernel_cmdline)
@@ -235,15 +238,16 @@ mod tests {
         let cmdline: &str = "root=/dev/sda1 console=ttyS0";
 
         // The upstream stable 2025.08 release prepends "initrd=initrd".
-        let result_prefix_upstream = measure_rtmr2_direct(initrd_path, cmdline, (2025, 8)).unwrap();
+        let result_prefix_upstream =
+            measure_rtmr2_direct(initrd_path, Some(cmdline), (2025, 8)).unwrap();
 
         // Later upstream releases have the same behavior.
         let result_prefix_later_upstream =
-            measure_rtmr2_direct(initrd_path, cmdline, (2025, 11)).unwrap();
+            measure_rtmr2_direct(initrd_path, Some(cmdline), (2025, 11)).unwrap();
 
         // Earlier upstream release appends "initrd=initrd".
         let result_append_earlier_upstream =
-            measure_rtmr2_direct(initrd_path, cmdline, (2025, 2)).unwrap();
+            measure_rtmr2_direct(initrd_path, Some(cmdline), (2025, 2)).unwrap();
 
         let expected_log = vec![
             crate::util::measure_cmdline("initrd=initrd root=/dev/sda1 console=ttyS0"),
@@ -270,11 +274,15 @@ mod tests {
             "append path produced unexpected RTMR2"
         );
 
-        // Prefix-path OVMF with empty cmdline produces "initrd=initrd ".
-        let result_prefix_empty_cmdline = measure_rtmr2_direct(initrd_path, "", (2025, 8)).unwrap();
+        // Prefix-path OVMF with empty or omitted cmdline produces "initrd=initrd ".
+        let result_prefix_empty_cmdline =
+            measure_rtmr2_direct(initrd_path, Some(""), (2025, 8)).unwrap();
+        let result_prefix_omitted_cmdline =
+            measure_rtmr2_direct(initrd_path, None, (2025, 8)).unwrap();
 
-        // Append-path OVMF with empty cmdline produces " initrd=initrd".
-        let result_append_empty = measure_rtmr2_direct(initrd_path, "", (2025, 2)).unwrap();
+        // Append-path OVMF with empty or omitted cmdline produces " initrd=initrd".
+        let result_append_empty = measure_rtmr2_direct(initrd_path, Some(""), (2025, 2)).unwrap();
+        let result_append_omitted = measure_rtmr2_direct(initrd_path, None, (2025, 2)).unwrap();
 
         let expected_prefix_empty = vec![
             crate::util::measure_cmdline("initrd=initrd "),
@@ -290,9 +298,17 @@ mod tests {
             "prefix path with empty cmdline produced unexpected RTMR2"
         );
         assert_eq!(
+            result_prefix_omitted_cmdline, result_prefix_empty_cmdline,
+            "omitted cmdline should match empty cmdline for prefix path"
+        );
+        assert_eq!(
             result_append_empty,
             measure_log(&expected_append_empty),
             "append path with empty cmdline produced unexpected RTMR2"
+        );
+        assert_eq!(
+            result_append_omitted, result_append_empty,
+            "omitted cmdline should match empty cmdline for append path"
         );
     }
 
@@ -331,10 +347,18 @@ mod tests {
     #[test]
     fn maybe_patch_kernel_skips_patch_for_qemu_10_and_ovmf_2025_02_and_later() {
         let kernel = vec![1u8, 2, 3, 4];
-        // With QEMU 10.0 and OVMF 2025.02, the kernel is returned unchanged without touching the initrd path.
-        let out =
-            maybe_patch_kernel(kernel.clone(), "/nonexistent", 0, 0, (10, 0), (2025, 2)).unwrap();
+        // The unpatched path needs neither a readable initrd nor a memory size.
+        let out = maybe_patch_kernel(kernel.clone(), "/nonexistent", None, 0, (10, 0), (2025, 2))
+            .unwrap();
         assert_eq!(out, kernel);
+
+        // The same QEMU release needs memory with an older OVMF.
+        let err =
+            maybe_patch_kernel(kernel, "/nonexistent", None, 0, (10, 0), (2024, 11)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Memory size is required to patch the kernel header"
+        );
     }
 
     #[test]
@@ -347,7 +371,7 @@ mod tests {
         let on_10_1 = maybe_patch_kernel(
             kernel.clone(),
             initrd_path,
-            0x8000_0000,
+            Some(0x8000_0000),
             0x28000,
             (10, 1),
             ovmf,
@@ -356,7 +380,7 @@ mod tests {
         let on_10_2 = maybe_patch_kernel(
             kernel.clone(),
             initrd_path,
-            0x8000_0000,
+            Some(0x8000_0000),
             0x28000,
             (10, 2),
             ovmf,

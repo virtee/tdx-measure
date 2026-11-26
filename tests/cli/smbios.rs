@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
-//! CLI-level test that `boot_config.smbios` in metadata.json is resolved relative to the metadata file's directory (`PathResolver::new` in cli/src/main.rs), not the process CWD.
+//! CLI-level test that `boot_config.smbios` in metadata.json is resolved relative to the metadata file's directory (`ResolvedBootInputs::new` in cli/src/main.rs), not the process CWD.
 
 use std::path::Path;
 use std::process::Command;
