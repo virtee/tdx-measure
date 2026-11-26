@@ -1,47 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Direct-boot RTMR1 regression test against independently verified digests.
-//!
-//! The kernel is Ubuntu's signed `vmlinuz-6.17.0-40-generic` (sha256 `745a5057...`), fetched by `tests/fetch_kernel.sh`.
-//! The expected RTMR1 values were not computed by this crate:
-//!
-//! - `UNPATCHED` is RTMR[1] read from a real TD (its quote and its CCEL agree) that booted this kernel directly with QEMU `1:10.1.0+ds-5ubuntu2.6` and `ovmf 2025.02-8ubuntu3`, on a Xeon Gold 6542Y.
-//! - `PATCHED` is RTMR[1] for the same kernel with QEMU's setup-header patch for a 3200000-byte initrd and 0xb0000000 bytes of memory, measured by an independent Python implementation (its own Authenticode hash and its own port of `x86_load_linux` in QEMU's `hw/i386/x86-common.c`), which also gives `UNPATCHED` for the unpatched file.
-//!
-//! The patch depends on the initrd's size, not its contents, so the initrd here is a file of zeros of that size; RTMR1 does not hash it.
 
-use std::io::Write;
-use std::path::{Path, PathBuf};
+#[path = "support/direct_boot_kernel.rs"]
+mod fixture;
 
+use fixture::{PATCHED, UNPATCHED};
+use std::path::Path;
 use tdx_measure::Machine;
-
-const UNPATCHED: &str = "861958e9209f9198d7cfed7dda80e173836890777c79a8016cdbb3ec283891e1f2ed9b2ec78db7fc2e7dbe1a280e8748";
-const PATCHED: &str = "db706408460758382bbd342aefeb73c99dc919562b698809b45e74c5fd51bd14924fd5429dc7c8488438336787aa67f1";
-const INITRD_SIZE: usize = 3_200_000;
-
-fn kernel() -> PathBuf {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("direct-boot-kernel")
-        .join("vmlinuz");
-    assert!(
-        path.is_file(),
-        "{} is missing: run tests/fetch_kernel.sh",
-        path.display()
-    );
-    path
-}
 
 /// Measure only RTMR1 for a direct boot of the fixture kernel.
 fn rtmr1(qemu_release: (u32, u32), ovmf_version: (u16, u8)) -> String {
-    let kernel = kernel();
-    let mut initrd = tempfile::NamedTempFile::new().expect("create initrd");
-    initrd
-        .write_all(&vec![0u8; INITRD_SIZE])
-        .expect("write initrd");
+    let kernel = fixture::kernel(Path::new(env!("CARGO_MANIFEST_DIR")));
+    let initrd = fixture::initrd();
     let machine = Machine::builder()
-        .memory_size(0xb000_0000)
+        .memory_size(fixture::MEMORY_SIZE)
         .direct_boot(true)
         .metadata_path(Path::new(""))
         .create_acpi_table(false)

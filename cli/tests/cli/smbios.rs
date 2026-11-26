@@ -32,7 +32,8 @@ fn relative_smbios_path_is_resolved_against_metadata_dir() {
         .current_dir(std::env::temp_dir())
         .arg(&metadata)
         .args([
-            "--platform-only",
+            "--measurements",
+            "rtmr0",
             "--direct-boot",
             "true",
             "--ovmf-version",
@@ -51,7 +52,8 @@ fn relative_smbios_path_is_resolved_against_metadata_dir() {
     let actual: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("parse tdx-measure JSON output");
     assert_eq!(
-        actual["rtmr0"], expected["rtmr0"],
+        actual,
+        serde_json::json!({"rtmr0": expected["rtmr0"]}),
         "rtmr0 mismatch; smbios path was likely not resolved relative to metadata.json"
     );
 }

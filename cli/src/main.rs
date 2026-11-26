@@ -6,13 +6,13 @@
  */
 
 use anyhow::{anyhow, Context, Result};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use fs_err as fs;
 use std::path::{Path, PathBuf};
 use tdx_measure::{
     measured_kernel_is_patched, parse_memory_size, parse_ovmf_version, parse_qemu_version,
     resolve_qemu_archive_version, ImageConfig, Machine, MeasurementSelection, QemuPkg,
-    SUPPORTED_DISTRIBUTIONS,
+    TdxMeasurements, SUPPORTED_DISTRIBUTIONS,
 };
 
 mod transcript;
@@ -36,15 +36,19 @@ struct Cli {
     #[arg(long)]
     json_file: Option<PathBuf>,
 
+    /// Comma-separated measurements to calculate (default: all).
+    #[arg(long, value_enum, value_delimiter = ',', conflicts_with_all = ["platform_only", "runtime_only"])]
+    measurements: Option<Vec<Measurement>>,
+
     /// Compute MRTD and RTMR0 only
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["measurements", "runtime_only"])]
     platform_only: bool,
 
     /// Compute RTMR1 and RTMR2 only
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["measurements", "platform_only"])]
     runtime_only: bool,
 
-    /// Generate a human-readable transcript of all metadata files and write to the specified file
+    /// Write a human-readable transcript of metadata for the selected measurements to a file
     #[arg(long)]
     transcript: Option<PathBuf>,
 
@@ -57,7 +61,7 @@ struct Cli {
     /// Must name the major and minor version (e.g. "10.2" or "1:10.2.1+ds-1ubuntu4");
     /// a major version alone, such as "10", is rejected.
     /// Pins the version fetched and compiled in Docker for --create-acpi-tables.
-    /// Pass "" to fetch the current main-archive tip.
+    /// Pass "" to fetch the latest package version for the base image's release.
     /// During direct boot, QEMU may modify the kernel's setup header before OVMF measures the kernel into RTMR[1].
     /// For Intel TDX guests, QEMU versions before 10.0 modify the measured kernel, while 10.2 and later leave it unchanged.
     /// With QEMU 10.0 or 10.1, the result depends on --ovmf-version.
@@ -82,10 +86,42 @@ struct Cli {
     #[arg(long)]
     ovmf_version: Option<String>,
 
-    /// Generate ACPI tables for direct boot.
+    /// Generate ACPI tables for direct boot when RTMR0 is selected.
     /// Requires --distribution or both --qemu-source and --qemu-base-image.
     #[arg(long)]
     create_acpi_tables: bool,
+}
+
+/// Individual TDX measurement registers accepted by `--measurements`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum Measurement {
+    Mrtd,
+    Rtmr0,
+    Rtmr1,
+    Rtmr2,
+}
+
+/// Converts CLI selector flags into the active set of measurement registers.
+impl From<&Cli> for MeasurementSelection {
+    fn from(cli: &Cli) -> Self {
+        // Clap rejects combining an explicit list with either preset flag, so select exactly the listed registers.
+        if let Some(measurements) = &cli.measurements {
+            return Self {
+                mrtd: measurements.contains(&Measurement::Mrtd),
+                rtmr0: measurements.contains(&Measurement::Rtmr0),
+                rtmr1: measurements.contains(&Measurement::Rtmr1),
+                rtmr2: measurements.contains(&Measurement::Rtmr2),
+            };
+        }
+
+        // Without an explicit list, each preset flag excludes the other pair, and neither flag means all four registers.
+        Self {
+            mrtd: !cli.runtime_only,
+            rtmr0: !cli.runtime_only,
+            rtmr1: !cli.platform_only,
+            rtmr2: !cli.platform_only,
+        }
+    }
 }
 
 /// Metadata values and metadata-relative paths resolved from `metadata.json`.
@@ -269,20 +305,22 @@ fn parse_qemu_release(version: &str) -> Result<(u32, u32)> {
 
 /// Selects and parses a QEMU version or prepares a package for a deferred archive-tip lookup.
 /// A non-empty `--qemu-version` overrides the distribution's pinned default.
-/// An empty `--qemu-version` requests the archive tip, but is ignored for indirect boot and for platform-only runs that do not generate ACPI tables.
+/// An empty `--qemu-version` requests the archive tip for direct-boot RTMR1 or ACPI generation; other selections skip this lookup.
 /// Returns `NotNeeded` when neither a known version nor an archive-tip lookup applies.
+/// The caller validates `create_acpi_table` before calling, so `true` implies direct boot with RTMR0 selected.
 fn resolve_qemu_version_from_cli(
     config: &Cli,
+    selection: MeasurementSelection,
     direct_boot: bool,
+    create_acpi_table: bool,
 ) -> Result<QemuVersionSelection<'_>> {
     let qemu_version_flag = config.qemu_version.as_deref();
     let distribution = config.distribution.as_deref();
     let qemu_source = config.qemu_source.as_deref();
     let qemu_base_image = config.qemu_base_image.as_deref();
-    let platform_only = config.platform_only;
 
-    // Direct boot measurement requires either a version or a distribution.
-    if direct_boot && !platform_only && qemu_version_flag.is_none() && distribution.is_none() {
+    // Direct-boot RTMR1 measurement requires either a version or a distribution.
+    if direct_boot && selection.rtmr1 && qemu_version_flag.is_none() && distribution.is_none() {
         return Err(anyhow!(
             "--distribution or --qemu-version is required for direct boot measurement. \
              Supported distributions: {}",
@@ -292,16 +330,19 @@ fn resolve_qemu_version_from_cli(
 
     // An explicit empty string means "resolve the current archive tip" rather than "no version".
     if qemu_version_flag == Some("") {
-        if !direct_boot || (platform_only && !acpi_generation_enabled(config)) {
+        if !(create_acpi_table || (direct_boot && selection.rtmr1)) {
             return Ok(QemuVersionSelection::NotNeeded);
         }
 
-        // Resolving the archive tip requires a way to fetch/build QEMU: either a distribution or an explicit source/base-image pair.
+        // Clap only allows source and base image overrides with ACPI generation.
         if distribution.is_none() && qemu_source.is_none() && qemu_base_image.is_none() {
+            let hint = if create_acpi_table {
+                "Provide --distribution or both --qemu-source and --qemu-base-image to resolve the QEMU archive tip."
+            } else {
+                "--distribution is required when --qemu-version is empty (archive tip). Alternatively, pass an explicit version such as --qemu-version 10.2."
+            };
             return Err(anyhow!(
-                "--distribution is required when --qemu-version is empty (archive tip), \
-                 or provide both --qemu-source and --qemu-base-image. \
-                 Supported distributions: {}",
+                "{hint} Supported distributions: {}",
                 SUPPORTED_DISTRIBUTIONS.join(", ")
             ));
         }
@@ -346,19 +387,14 @@ fn resolve_qemu_version_from_cli(
     }
 }
 
-/// Whether this run will generate ACPI tables (runtime-only runs ignore `--create-acpi-tables`).
-fn acpi_generation_enabled(config: &Cli) -> bool {
-    config.create_acpi_tables && !config.runtime_only
-}
-
 /// Builds the QEMU package handed to the ACPI table build, pinned to `resolved_version`.
-/// Returns `None` when this run does not generate ACPI tables.
+/// Returns `None` when `create_acpi_table` is false and relies on the caller to validate that flag.
 fn qemu_pkg_for_acpi_generation<'a>(
     config: &'a Cli,
-    direct_boot: bool,
+    create_acpi_table: bool,
     resolved_version: Option<&'a str>,
 ) -> Result<Option<QemuPkg<'a>>> {
-    if !(acpi_generation_enabled(config) && direct_boot) {
+    if !create_acpi_table {
         return Ok(None);
     }
     qemu_pkg_for(
@@ -400,11 +436,10 @@ struct OutputOptions<'a> {
 /// Validated and resolved inputs prepared from CLI flags and image metadata for measurement, transcript generation, and output stages.
 struct PreparedInputs<'a> {
     metadata_path: &'a Path,
+    selection: MeasurementSelection,
     boot_inputs: ResolvedBootInputs,
     memory_size: Option<u64>,
     direct_boot: bool,
-    platform_only: bool,
-    runtime_only: bool,
     create_acpi_table: bool,
     qemu_release: Option<(u32, u32)>,
     qemu_pkg: Option<ResolvedQemuPkg>,
@@ -693,14 +728,14 @@ fn validate_rtmr0_inputs(
 }
 
 /// Validate guest RAM only when direct-boot RTMR1 needs to place the ramdisk in a patched kernel header.
-fn validate_runtime_only_rtmr1_memory(
-    runtime_only: bool,
+fn validate_rtmr1_memory(
+    selection: MeasurementSelection,
     direct_boot: bool,
     qemu_release: (u32, u32),
     ovmf_version: Option<(u16, u8)>,
     memory: Option<&str>,
 ) -> Result<Option<u64>> {
-    if !runtime_only || !direct_boot {
+    if !selection.rtmr1 || !direct_boot {
         return Ok(None);
     }
     if !measured_kernel_is_patched(qemu_release, ovmf_version)? {
@@ -811,6 +846,7 @@ fn prepare_measurement_inputs<'a>(
     image_config: &ImageConfig,
     resolve_tip: impl FnOnce(&QemuPkg) -> Result<String>,
 ) -> Result<PreparedInputs<'a>> {
+    let selection = MeasurementSelection::from(config);
     // Validate the configuration
     image_config
         .validate()
@@ -824,8 +860,8 @@ fn prepare_measurement_inputs<'a>(
         None => !has_indirect_boot,
     };
 
-    // Validate boot mode configuration (skip validation for platform-only mode)
-    if !config.platform_only {
+    // Validate boot mode configuration for runtime measurements.
+    if selection.rtmr1 || selection.rtmr2 {
         match (
             direct_boot,
             image_config.direct_boot(),
@@ -909,31 +945,31 @@ fn prepare_measurement_inputs<'a>(
 
     // Check usage of --create-acpi-tables flag
     if create_acpi_table {
-        if config.runtime_only {
-            // Runtime-only measurements do not use platform configuration or generate ACPI tables.
-            eprintln!(
-                "--create-acpi-tables is not required with --runtime-only and will be ignored"
-            );
-        } else {
-            // Validate that --create-acpi-tables is only used with direct boot.
-            if !direct_boot {
-                return Err(anyhow!(
-                    "--create-acpi-tables is not valid with indirect boot"
-                ));
-            }
+        // Only RTMR0 uses the generated ACPI tables.
+        if !selection.rtmr0 {
+            return Err(anyhow!(
+                "--create-acpi-tables has no effect unless RTMR0 is computed"
+            ));
+        }
 
-            // Validate that --create-acpi-tables is only used with a supported distribution or both --qemu-source and --qemu-base-image.
-            if distribution.is_none() && (qemu_source.is_none() || qemu_base_image.is_none()) {
-                return Err(anyhow!("--create-acpi-tables requires --distribution or both --qemu-source and --qemu-base-image"));
-            }
+        // Validate that --create-acpi-tables is only used with direct boot.
+        if !direct_boot {
+            return Err(anyhow!(
+                "--create-acpi-tables is not valid with indirect boot"
+            ));
+        }
+        // Validate that --create-acpi-tables is only used with a supported distribution or both --qemu-source and --qemu-base-image.
+        if distribution.is_none() && (qemu_source.is_none() || qemu_base_image.is_none()) {
+            return Err(anyhow!("--create-acpi-tables requires --distribution or both --qemu-source and --qemu-base-image"));
         }
     }
 
     // Select the QEMU version before checking metadata files so CLI errors are reported first.
-    let qemu_version_selection = resolve_qemu_version_from_cli(config, direct_boot)?;
+    let qemu_version_selection =
+        resolve_qemu_version_from_cli(config, selection, direct_boot, create_acpi_table)?;
 
     // Direct boot measurement requires --distribution or --ovmf-version.
-    if direct_boot && ovmf_version.is_none() {
+    if direct_boot && (selection.rtmr0 || selection.rtmr2) && ovmf_version.is_none() {
         return Err(anyhow!(
             "--distribution or --ovmf-version is required for direct boot measurement. \
              Supported distributions: {}",
@@ -946,8 +982,10 @@ fn prepare_measurement_inputs<'a>(
     let mut error_msgs = String::new();
 
     // Check platform measurement inputs.
-    let rtmr0_validated_memory_size = if !config.runtime_only {
+    if selection.mrtd {
         validate_mrtd_inputs(&boot_inputs, &mut error_msgs);
+    }
+    let rtmr0_validated_memory_size = if selection.rtmr0 {
         validate_rtmr0_inputs(
             &boot_inputs,
             direct_boot,
@@ -959,14 +997,14 @@ fn prepare_measurement_inputs<'a>(
     };
 
     // Check runtime measurement inputs.
-    let known_version_runtime_only_memory_size = if !config.platform_only {
+    let known_version_rtmr1_memory_size = if selection.rtmr1 {
         validate_rtmr1_inputs(&boot_inputs, direct_boot, &mut error_msgs);
 
         // A known QEMU release lets us report memory errors alongside the other metadata errors.
-        let memory_size = match qemu_version_selection {
+        match qemu_version_selection {
             QemuVersionSelection::Known { release, .. } => {
-                match validate_runtime_only_rtmr1_memory(
-                    config.runtime_only,
+                match validate_rtmr1_memory(
+                    selection,
                     direct_boot,
                     release,
                     ovmf_version,
@@ -980,62 +1018,60 @@ fn prepare_measurement_inputs<'a>(
                 }
             }
             _ => None,
-        };
-        validate_rtmr2_inputs(&boot_inputs, direct_boot, &mut error_msgs);
-        memory_size
+        }
     } else {
         None
     };
+    if selection.rtmr2 {
+        validate_rtmr2_inputs(&boot_inputs, direct_boot, &mut error_msgs);
+    }
 
     if !error_msgs.is_empty() {
         return Err(anyhow!(error_msgs.trim_end().to_owned()));
     }
 
     // Keep the full version for pinning the ACPI build and its release for the kernel-patching decision.
-    let (resolved_qemu_version, qemu_release, runtime_only_memory_size) =
-        match qemu_version_selection {
-            QemuVersionSelection::NotNeeded => (None, None, None),
-            QemuVersionSelection::Known { version, release } => (
-                Some(version.to_owned()),
-                Some(release),
-                known_version_runtime_only_memory_size,
-            ),
-            QemuVersionSelection::ArchiveTip(pkg) => {
-                // Run the Docker archive-tip lookup only after all CLI and metadata checks pass.
-                let version =
-                    resolve_tip(&pkg).context("Failed to resolve QEMU archive tip version")?;
-                let release = parse_qemu_release(&version)?;
-                // Validate runtime-only memory now that the archive tip's QEMU release is known.
-                let memory_size = validate_runtime_only_rtmr1_memory(
-                    config.runtime_only,
-                    direct_boot,
-                    release,
-                    ovmf_version,
-                    boot_inputs.memory.as_deref(),
-                )?;
-                (Some(version), Some(release), memory_size)
-            }
-        };
+    let (resolved_qemu_version, qemu_release, rtmr1_memory_size) = match qemu_version_selection {
+        QemuVersionSelection::NotNeeded => (None, None, None),
+        QemuVersionSelection::Known { version, release } => (
+            Some(version.to_owned()),
+            Some(release),
+            known_version_rtmr1_memory_size,
+        ),
+        QemuVersionSelection::ArchiveTip(pkg) => {
+            // Run the Docker archive-tip lookup only after all CLI and metadata checks pass.
+            let version =
+                resolve_tip(&pkg).context("Failed to resolve QEMU archive tip version")?;
+            let release = parse_qemu_release(&version)?;
+            // Validate RTMR1 memory now that the archive tip's QEMU release is known.
+            let memory_size = validate_rtmr1_memory(
+                selection,
+                direct_boot,
+                release,
+                ovmf_version,
+                boot_inputs.memory.as_deref(),
+            )?;
+            (Some(version), Some(release), memory_size)
+        }
+    };
 
     // When ACPI tables will actually be generated, resolve the full QEMU package (applying distribution defaults) up front so `Machine` receives concrete values instead of raw overrides.
     let qemu_pkg =
-        qemu_pkg_for_acpi_generation(config, direct_boot, resolved_qemu_version.as_deref())?;
+        qemu_pkg_for_acpi_generation(config, create_acpi_table, resolved_qemu_version.as_deref())?;
 
-    // Full and platform-only runs require boot_config.memory during RTMR0 validation.
-    // Runtime-only runs skip RTMR0 and validate the same field only when RTMR1 needs it.
-    let memory_size = if config.runtime_only {
-        runtime_only_memory_size
-    } else {
+    // Both validators parse the same configured guest memory size when they require it.
+    let memory_size = if selection.rtmr0 {
         rtmr0_validated_memory_size
+    } else {
+        rtmr1_memory_size
     };
 
     Ok(PreparedInputs {
         metadata_path: &config.metadata,
+        selection,
         boot_inputs,
         memory_size,
         direct_boot,
-        platform_only: config.platform_only,
-        runtime_only: config.runtime_only,
         create_acpi_table,
         qemu_release,
         qemu_pkg: qemu_pkg.map(|pkg| ResolvedQemuPkg {
@@ -1052,8 +1088,8 @@ fn prepare_measurement_inputs<'a>(
     })
 }
 
-/// Builds the `Machine` from prepared inputs and computes platform-only, runtime-only, or full TDX measurements.
-fn compute_measurements(inputs: &PreparedInputs<'_>) -> Result<tdx_measure::TdxMeasurements> {
+/// Builds the `Machine` from prepared inputs and computes the selected TDX measurements.
+fn compute_measurements(inputs: &PreparedInputs<'_>) -> Result<TdxMeasurements> {
     // Build machine
     let qemu_pkg = inputs.qemu_pkg.as_ref().map(ResolvedQemuPkg::as_qemu_pkg);
     let machine = inputs.boot_inputs.build_machine(
@@ -1066,37 +1102,48 @@ fn compute_measurements(inputs: &PreparedInputs<'_>) -> Result<tdx_measure::TdxM
         inputs.ovmf_version,
     );
 
-    // Measure
-    if inputs.platform_only {
-        machine
-            .measure_selected(MeasurementSelection::PLATFORM)
-            .context("Failed to measure platform")
-    } else if inputs.runtime_only {
-        machine
-            .measure_selected(MeasurementSelection::RUNTIME)
-            .context("Failed to measure runtime")
-    } else {
-        machine
-            .measure()
-            .context("Failed to measure machine configuration")
-    }
+    // Calculate selected measurements.
+    machine.measure_selected(inputs.selection)
 }
 
-/// Prints computed TDX measurements to stdout and optionally writes them as JSON to a file.
-fn output_measurements(
-    measurements: &tdx_measure::TdxMeasurements,
+/// Formats selected measurements for plain-text CLI output.
+fn format_measurements_text(
+    measurements: &TdxMeasurements,
+    selection: MeasurementSelection,
+) -> String {
+    let mut output = String::from("Machine measurements:");
+    if selection.mrtd {
+        output.push_str(&format!("\nMRTD: {}", hex::encode(&measurements.mrtd)));
+    }
+    if selection.rtmr0 {
+        output.push_str(&format!("\nRTMR0: {}", hex::encode(&measurements.rtmr0)));
+    }
+    if selection.rtmr1 {
+        output.push_str(&format!("\nRTMR1: {}", hex::encode(&measurements.rtmr1)));
+    }
+    if selection.rtmr2 {
+        output.push_str(&format!("\nRTMR2: {}", hex::encode(&measurements.rtmr2)));
+    }
+    output
+}
+
+/// Writes computed TDX measurements to `writer` and optionally writes them as JSON to a file.
+fn write_measurements_output(
+    measurements: &TdxMeasurements,
+    selection: MeasurementSelection,
     output: &OutputOptions<'_>,
+    writer: &mut impl std::io::Write,
 ) -> Result<()> {
-    let json_output = serde_json::to_string_pretty(measurements).unwrap();
+    let json_output = serde_json::to_string_pretty(measurements)?;
 
     if output.json {
-        println!("{}", json_output);
+        writeln!(writer, "{json_output}")?;
     } else {
-        println!("Machine measurements:");
-        println!("MRTD: {}", hex::encode(&measurements.mrtd));
-        println!("RTMR0: {}", hex::encode(&measurements.rtmr0));
-        println!("RTMR1: {}", hex::encode(&measurements.rtmr1));
-        println!("RTMR2: {}", hex::encode(&measurements.rtmr2));
+        writeln!(
+            writer,
+            "{}",
+            format_measurements_text(measurements, selection)
+        )?;
     }
 
     if let Some(json_file) = output.json_file {
@@ -1106,8 +1153,23 @@ fn output_measurements(
     Ok(())
 }
 
+/// Keep stdout available for measurement output while honoring RUST_LOG target filters.
+fn init_logging() {
+    use tracing_subscriber::{filter::Targets, prelude::*};
+
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_owned());
+    let targets = filter.parse::<Targets>().unwrap_or_else(|error| {
+        eprintln!("Ignoring invalid RUST_LOG filter: {error}");
+        Targets::default()
+    });
+    tracing_subscriber::registry()
+        .with(targets)
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .init();
+}
+
 fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
+    init_logging();
 
     let cli = Cli::parse();
     let metadata = fs::read_to_string(&cli.metadata).context("Failed to read image metadata")?;
@@ -1123,7 +1185,12 @@ fn main() -> Result<()> {
     }
 
     // Output results
-    output_measurements(&measurements, &inputs.output)
+    write_measurements_output(
+        &measurements,
+        inputs.selection,
+        &inputs.output,
+        &mut std::io::stdout().lock(),
+    )
 }
 
 #[cfg(test)]
@@ -1469,6 +1536,7 @@ mod tests {
             direct_boot: None,
             json: false,
             json_file: None,
+            measurements: None,
             platform_only: false,
             runtime_only: false,
             transcript: None,
@@ -1483,7 +1551,9 @@ mod tests {
 
     #[test]
     fn resolve_qemu_version_requires_distribution_or_version_for_direct_boot() {
-        let err = resolve_qemu_version_from_cli(&base_cli(), true).unwrap_err();
+        let err =
+            resolve_qemu_version_from_cli(&base_cli(), MeasurementSelection::ALL, true, false)
+                .unwrap_err();
         assert!(err
             .to_string()
             .contains("required for direct boot measurement"));
@@ -1491,12 +1561,11 @@ mod tests {
 
     #[test]
     fn resolve_qemu_version_direct_boot_requirement_bypassed_by_platform_only() {
-        // platform_only=true negates the guard's `!platform_only` term, so no error is raised even with no flag or distribution.
-        let config = Cli {
-            platform_only: true,
-            ..base_cli()
-        };
-        let version = resolve_qemu_version_from_cli(&config, true).unwrap();
+        // Platform-only leaves RTMR1 unselected, so no error is raised even with no flag or distribution.
+        let config = base_cli();
+        let version =
+            resolve_qemu_version_from_cli(&config, MeasurementSelection::PLATFORM, true, false)
+                .unwrap();
         assert!(matches!(version, QemuVersionSelection::NotNeeded));
     }
 
@@ -1504,7 +1573,9 @@ mod tests {
     fn resolve_qemu_version_direct_boot_requirement_bypassed_by_indirect_boot() {
         // direct_boot=false negates the guard's `direct_boot` term, so no error is raised even with no flag or distribution.
         let config = base_cli();
-        let version = resolve_qemu_version_from_cli(&config, false).unwrap();
+        let version =
+            resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, false, false)
+                .unwrap();
         assert!(matches!(version, QemuVersionSelection::NotNeeded));
     }
 
@@ -1516,7 +1587,8 @@ mod tests {
             distribution: Some("ubuntu:25.04".into()),
             ..base_cli()
         };
-        let version = resolve_qemu_version_from_cli(&config, true).unwrap();
+        let version =
+            resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, true, false).unwrap();
         assert!(matches!(
             version,
             QemuVersionSelection::Known {
@@ -1530,7 +1602,9 @@ mod tests {
             qemu_version: Some("1.2.3".into()),
             ..base_cli()
         };
-        let version = resolve_qemu_version_from_cli(&config, false).unwrap();
+        let version =
+            resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, false, false)
+                .unwrap();
         assert!(matches!(
             version,
             QemuVersionSelection::Known {
@@ -1551,7 +1625,9 @@ mod tests {
             distribution: Some("ubuntu:26.04".into()),
             ..base_cli()
         };
-        let version = resolve_qemu_version_from_cli(&config, false).unwrap();
+        let version =
+            resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, false, false)
+                .unwrap();
         assert!(matches!(
             version,
             QemuVersionSelection::Known { version, release } if version == expected && release == expected_release
@@ -1564,7 +1640,9 @@ mod tests {
             distribution: Some("debian:12".into()),
             ..base_cli()
         };
-        let version = resolve_qemu_version_from_cli(&config, false).unwrap();
+        let version =
+            resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, false, false)
+                .unwrap();
         assert!(matches!(version, QemuVersionSelection::NotNeeded));
     }
 
@@ -1572,41 +1650,49 @@ mod tests {
     fn resolve_qemu_version_empty_flag_skipped_outside_direct_boot_measurement() {
         let config = Cli {
             qemu_version: Some(String::new()),
-            platform_only: true,
             ..base_cli()
         };
-        let version = resolve_qemu_version_from_cli(&config, true).unwrap();
+        let version =
+            resolve_qemu_version_from_cli(&config, MeasurementSelection::PLATFORM, true, false)
+                .unwrap();
         assert!(matches!(version, QemuVersionSelection::NotNeeded));
 
-        let config = Cli {
-            qemu_version: Some(String::new()),
-            ..base_cli()
-        };
-        let version = resolve_qemu_version_from_cli(&config, false).unwrap();
+        let version =
+            resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, false, false)
+                .unwrap();
         assert!(matches!(version, QemuVersionSelection::NotNeeded));
     }
 
     #[test]
-    fn platform_only_acpi_requires_archive_tip_configuration() {
-        // Platform-only runs that generate ACPI tables must validate an explicit archive-tip request rather than return `NotNeeded` and allow a fallback to the distribution pin.
+    fn resolve_qemu_version_acpi_requires_archive_tip_configuration() {
+        // Call the resolver directly to check that ACPI-only QEMU use still validates an archive-tip request even though CLI validation would reject the missing package configuration first.
         let config = Cli {
             qemu_version: Some(String::new()),
-            platform_only: true,
-            create_acpi_tables: true,
             ..base_cli()
         };
-        let err = resolve_qemu_version_from_cli(&config, true).unwrap_err();
-        assert!(err.to_string().contains("archive tip"));
+        let selection = MeasurementSelection {
+            rtmr0: true,
+            ..MeasurementSelection::default()
+        };
+        let error = resolve_qemu_version_from_cli(&config, selection, true, true).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("--qemu-source and --qemu-base-image"));
     }
 
     #[test]
-    fn resolve_qemu_version_empty_flag_requires_distribution_or_source_and_base_image() {
+    fn resolve_qemu_version_empty_flag_requires_distribution_without_acpi_generation() {
         let config = Cli {
             qemu_version: Some(String::new()),
             ..base_cli()
         };
-        let err = resolve_qemu_version_from_cli(&config, true).unwrap_err();
-        assert!(err.to_string().contains("archive tip"));
+        let err = resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, true, false)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--distribution is required when --qemu-version is empty"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1616,7 +1702,8 @@ mod tests {
             qemu_base_image: Some("ubuntu:26.04@sha256:abc".into()),
             ..base_cli()
         };
-        let err = resolve_qemu_version_from_cli(&config, true).unwrap_err();
+        let err = resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, true, false)
+            .unwrap_err();
         assert!(err.to_string().contains("--qemu-source"));
 
         let config = Cli {
@@ -1624,7 +1711,8 @@ mod tests {
             qemu_source: Some("main".into()),
             ..base_cli()
         };
-        let err = resolve_qemu_version_from_cli(&config, true).unwrap_err();
+        let err = resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, true, false)
+            .unwrap_err();
         assert!(err.to_string().contains("--qemu-base-image"));
     }
 
@@ -1662,38 +1750,41 @@ mod tests {
             .qemu_default_version;
         assert_ne!(STUB_TIP, pinned);
 
-        let config = Cli::parse_from([
-            "tdx-measure",
-            "metadata.json",
-            "--platform-only",
-            "--create-acpi-tables",
-            "--distribution",
-            "ubuntu:26.04",
-            "--qemu-version",
-            "",
-        ]);
-
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
-        let image_config = serde_json::from_value(serde_json::json!({
+        let image_config: ImageConfig = serde_json::from_value(serde_json::json!({
             "boot_config": {"bios": file, "memory": "2G", "cpus": 1, "acpi_tables": file},
             "direct": {}
         }))
         .unwrap();
 
-        let mut resolver_calls = 0;
-        let prepared = prepare_measurement_inputs(&config, &image_config, |pkg| {
-            resolver_calls += 1;
-            assert_eq!(pkg.version, "", "tip resolution must not be pinned");
-            Ok(STUB_TIP.to_string())
-        })
-        .unwrap();
-        assert_eq!(resolver_calls, 1);
-        assert_eq!(prepared.qemu_release, Some((99, 0)));
+        for selector in [&["--platform-only"][..], &["--measurements", "rtmr0"][..]] {
+            let mut flags: Vec<_> = selector
+                .iter()
+                .copied()
+                .chain(["--create-acpi-tables", "--distribution", "ubuntu:26.04"])
+                .collect();
+            let pinned_config = parse_cli(&flags);
+            let pinned_prepared =
+                prepare_measurement_inputs(&pinned_config, &image_config, no_docker).unwrap();
+            assert_eq!(pinned_prepared.qemu_pkg.unwrap().version, pinned);
 
-        let pkg = prepared
-            .qemu_pkg
-            .expect("ACPI build package missing for platform-only --create-acpi-tables");
-        assert_eq!(pkg.version, STUB_TIP);
+            flags.extend(["--qemu-version", ""]);
+            let tip_config = parse_cli(&flags);
+            let mut resolver_calls = 0;
+            let prepared = prepare_measurement_inputs(&tip_config, &image_config, |pkg| {
+                resolver_calls += 1;
+                assert_eq!(pkg.version, "", "tip resolution must not be pinned");
+                Ok(STUB_TIP.to_string())
+            })
+            .unwrap();
+            assert_eq!(resolver_calls, 1);
+            assert_eq!(prepared.qemu_release, Some((99, 0)));
+
+            let pkg = prepared
+                .qemu_pkg
+                .expect("ACPI build package missing for --create-acpi-tables");
+            assert_eq!(pkg.version, STUB_TIP);
+        }
     }
 
     #[test]
@@ -1886,20 +1977,37 @@ mod tests {
 
     #[test]
     fn direct_runtime_reports_version_requirements_before_missing_inputs() {
-        let error = validate_metadata(serde_json::json!({"direct": {}}), &["--runtime-only"])
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(error.starts_with("--distribution or --qemu-version is required"));
-
-        let error = validate_metadata(
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
+        for metadata in [
             serde_json::json!({"direct": {}}),
-            &["--runtime-only", "--qemu-version", "1:10.2.1+ds-1ubuntu4"],
-        )
-        .err()
-        .unwrap()
-        .to_string();
-        assert!(error.contains("--distribution or --ovmf-version is required"));
+            serde_json::json!({"direct": {"kernel": file, "initrd": file}}),
+        ] {
+            for selector in [
+                vec![],
+                vec!["--runtime-only"],
+                vec!["--measurements", "rtmr1,rtmr2"],
+            ] {
+                let error = validate_metadata(metadata.clone(), &selector)
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(
+                    error.starts_with("--distribution or --qemu-version is required"),
+                    "{selector:?}: {error}"
+                );
+
+                let mut flags = selector;
+                flags.extend(["--qemu-version", "1:10.2.1+ds-1ubuntu4"]);
+                let error = validate_metadata(metadata.clone(), &flags)
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(
+                    error.contains("--distribution or --ovmf-version is required"),
+                    "{flags:?}: {error}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1914,29 +2022,84 @@ mod tests {
             ),
             ("invalid", "QEMU version 'invalid' is invalid"),
         ] {
-            let error = validate_metadata(
-                serde_json::json!({
-                    "boot_config": {"bios": missing},
-                    "direct": {"kernel": missing, "initrd": missing}
-                }),
-                &[
-                    "--qemu-version",
-                    version,
-                    "--ovmf-version",
-                    "edk2-stable202505",
-                ],
-            )
-            .err()
-            .unwrap()
-            .to_string();
-            assert!(error.starts_with(expected), "{error}");
-            assert!(!error.contains("does not exist"), "{error}");
+            for selector in [
+                vec!["--ovmf-version", "edk2-stable202505"],
+                vec!["--measurements", "rtmr1"],
+            ] {
+                let mut flags = selector;
+                flags.extend(["--qemu-version", version]);
+                let error = validate_metadata(
+                    serde_json::json!({
+                        "boot_config": {"bios": missing},
+                        "direct": {"kernel": missing, "initrd": missing}
+                    }),
+                    &flags,
+                )
+                .err()
+                .unwrap()
+                .to_string();
+                assert!(error.starts_with(expected), "{error}");
+                assert!(!error.contains("does not exist"), "{error}");
+            }
         }
     }
 
     #[test]
     fn direct_platform_only_requires_ovmf_version() {
         let error = validate_metadata(serde_json::json!({}), &["--platform-only"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("--distribution or --ovmf-version is required"));
+    }
+
+    #[test]
+    fn direct_rtmr1_only_uses_ovmf_to_choose_the_measured_kernel() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
+        let metadata = serde_json::json!({"direct": {"kernel": file, "initrd": file}});
+        let flags = ["--measurements", "rtmr1", "--qemu-version", "10.1"];
+        let error = validate_metadata(metadata.clone(), &flags).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("OVMF version required for direct boot RTMR1"));
+
+        let mut flags = flags.to_vec();
+        flags.extend(["--ovmf-version", "edk2-stable202411"]);
+        let error = validate_metadata(metadata.clone(), &flags).unwrap_err();
+        assert!(error.to_string().contains("boot_config.memory is required"));
+        flags[5] = "edk2-stable202502";
+        validate_metadata(metadata.clone(), &flags).unwrap();
+        validate_metadata(
+            metadata,
+            &["--measurements", "rtmr1", "--qemu-version", "10.2"],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn direct_rtmr1_archive_tip_checks_the_resolved_minor_version() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
+        let metadata = serde_json::json!({"direct": {"kernel": file, "initrd": file}});
+        let flags = [
+            "--measurements",
+            "rtmr1",
+            "--distribution",
+            "ubuntu:26.04",
+            "--qemu-version",
+            "",
+            "--ovmf-version",
+            "edk2-stable202411",
+        ];
+        let error =
+            validate_metadata_with_tip_resolver(metadata.clone(), &flags, |_| Ok("10.1".into()))
+                .unwrap_err();
+        assert!(error.to_string().contains("boot_config.memory is required"));
+        validate_metadata_with_tip_resolver(metadata, &flags, |_| Ok("10.2".into())).unwrap();
+    }
+
+    #[test]
+    fn direct_rtmr0_requires_ovmf_version() {
+        let error = validate_metadata(serde_json::json!({}), &["--measurements", "rtmr0"])
             .err()
             .unwrap()
             .to_string();
@@ -2220,6 +2383,37 @@ mod tests {
     }
 
     #[test]
+    fn rtmr0_and_rtmr1_report_memory_errors_independently() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
+        let metadata = serde_json::json!({
+            "boot_config": {"bios": file, "memory": "invalid", "acpi_tables": file},
+            "direct": {"kernel": file, "initrd": file}
+        });
+        let rtmr0_error =
+            "Error calculating RTMR0: boot_config.memory (invalid) is invalid: Unknown memory size suffix";
+        let rtmr1_error =
+            "Error calculating RTMR1 in direct boot: boot_config.memory (invalid) is invalid: Unknown memory size suffix";
+        for (version, expected) in [
+            (
+                "1:9.2.1+ds-1ubuntu4",
+                format!("{rtmr0_error}\n{rtmr1_error}"),
+            ),
+            ("", rtmr0_error.to_owned()),
+        ] {
+            let flags = [
+                "--measurements",
+                "rtmr0,rtmr1",
+                "--distribution",
+                "ubuntu:26.04",
+                "--qemu-version",
+                version,
+            ];
+            let error = validate_metadata(metadata.clone(), &flags).unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[test]
     fn runtime_only_direct_boot_qemu_under_10_validates_and_parses_memory() {
         let directory = env!("CARGO_MANIFEST_DIR");
         let file = Path::new(directory).join("src/main.rs");
@@ -2350,13 +2544,6 @@ mod tests {
     fn runtime_only_archive_tip_validates_memory_when_the_kernel_is_patched() {
         let directory = env!("CARGO_MANIFEST_DIR");
         let file = Path::new(directory).join("src/main.rs");
-        let tip_config = parse_cli(&[
-            "--runtime-only",
-            "--distribution",
-            "ubuntu:26.04",
-            "--qemu-version",
-            "",
-        ]);
         let missing_metadata: ImageConfig = serde_json::from_value(serde_json::json!({
             "direct": {"kernel": file, "initrd": file}
         }))
@@ -2372,42 +2559,899 @@ mod tests {
         }))
         .unwrap();
 
-        // When the archive tip resolves to QEMU < 10, memory is required and validated.
-        let error = prepare_measurement_inputs(&tip_config, &missing_metadata, |_| {
-            Ok("1:9.2.1+ds-1ubuntu4".to_string())
-        })
-        .err()
-        .unwrap()
-        .to_string();
-        assert_eq!(
-            error,
-            "Error calculating RTMR1 in direct boot: boot_config.memory is required to patch the kernel header"
-        );
+        for selector in [&["--runtime-only"][..], &["--measurements", "rtmr1"][..]] {
+            let tip_flags: Vec<_> = selector
+                .iter()
+                .copied()
+                .chain(["--distribution", "ubuntu:26.04", "--qemu-version", ""])
+                .collect();
+            let tip_config = parse_cli(&tip_flags);
 
-        let prepared = prepare_measurement_inputs(&tip_config, &valid_metadata, |_| {
-            Ok("1:9.2.1+ds-1ubuntu4".to_string())
-        })
-        .unwrap();
-        assert_eq!(prepared.memory_size, Some(2 << 30));
+            // When the archive tip resolves to QEMU < 10, memory is required and validated.
+            let error = prepare_measurement_inputs(&tip_config, &missing_metadata, |_| {
+                Ok("1:9.2.1+ds-1ubuntu4".to_string())
+            })
+            .err()
+            .unwrap()
+            .to_string();
+            assert_eq!(
+                error,
+                "Error calculating RTMR1 in direct boot: boot_config.memory is required to patch the kernel header"
+            );
 
-        let error = prepare_measurement_inputs(&tip_config, &invalid_metadata, |_| {
-            Ok("1:9.2.1+ds-1ubuntu4".to_string())
-        })
-        .err()
-        .unwrap()
-        .to_string();
-        assert_eq!(
-            error,
-            "Error calculating RTMR1 in direct boot: boot_config.memory (not-a-memory-size) is invalid: Unknown memory size suffix"
-        );
-
-        // When the archive tip resolves to QEMU >= 10.2, omitted and invalid memory are ignored.
-        for metadata in [&missing_metadata, &invalid_metadata] {
-            let prepared = prepare_measurement_inputs(&tip_config, metadata, |_| {
-                Ok("1:10.2.1+ds-1ubuntu4".to_string())
+            let prepared = prepare_measurement_inputs(&tip_config, &valid_metadata, |_| {
+                Ok("1:9.2.1+ds-1ubuntu4".to_string())
             })
             .unwrap();
-            assert_eq!(prepared.memory_size, None);
+            assert_eq!(prepared.memory_size, Some(2 << 30));
+
+            let error = prepare_measurement_inputs(&tip_config, &invalid_metadata, |_| {
+                Ok("1:9.2.1+ds-1ubuntu4".to_string())
+            })
+            .err()
+            .unwrap()
+            .to_string();
+            assert_eq!(
+                error,
+                "Error calculating RTMR1 in direct boot: boot_config.memory (not-a-memory-size) is invalid: Unknown memory size suffix"
+            );
+
+            // When the archive tip resolves to QEMU >= 10.2, omitted and invalid memory are ignored.
+            for metadata in [&missing_metadata, &invalid_metadata] {
+                let prepared = prepare_measurement_inputs(&tip_config, metadata, |_| {
+                    Ok("1:10.2.1+ds-1ubuntu4".to_string())
+                })
+                .unwrap();
+                assert_eq!(prepared.memory_size, None);
+            }
+        }
+    }
+
+    #[test]
+    fn measurements_selectors_are_mutually_exclusive() {
+        for flags in [
+            vec!["--measurements", "mrtd", "--platform-only"],
+            vec!["--measurements", "rtmr2", "--runtime-only"],
+            vec!["--platform-only", "--runtime-only"],
+        ] {
+            let error =
+                Cli::try_parse_from(["tdx-measure", "metadata.json"].into_iter().chain(flags))
+                    .err()
+                    .expect("conflicting selectors must be rejected");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn measurements_reject_invalid_and_empty_values() {
+        for value in ["foo", "mrtd,foo", "", "mrtd,", ",rtmr0", "MRTD"] {
+            let error =
+                Cli::try_parse_from(["tdx-measure", "metadata.json", "--measurements", value])
+                    .err()
+                    .expect("invalid measurement must be rejected");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::InvalidValue,
+                "{value:?}"
+            );
+        }
+        assert!(Cli::try_parse_from(["tdx-measure", "metadata.json", "--measurements"]).is_err());
+    }
+
+    #[test]
+    fn measurements_defaults_aliases_and_explicit_selections() {
+        for (flags, expected) in [
+            (
+                vec![],
+                MeasurementSelection {
+                    mrtd: true,
+                    rtmr0: true,
+                    rtmr1: true,
+                    rtmr2: true,
+                },
+            ),
+            (
+                vec!["--platform-only"],
+                MeasurementSelection {
+                    mrtd: true,
+                    rtmr0: true,
+                    rtmr1: false,
+                    rtmr2: false,
+                },
+            ),
+            (
+                vec!["--runtime-only"],
+                MeasurementSelection {
+                    mrtd: false,
+                    rtmr0: false,
+                    rtmr1: true,
+                    rtmr2: true,
+                },
+            ),
+            (
+                vec!["--measurements", "mrtd"],
+                MeasurementSelection {
+                    mrtd: true,
+                    rtmr0: false,
+                    rtmr1: false,
+                    rtmr2: false,
+                },
+            ),
+            (
+                vec!["--measurements", "rtmr0"],
+                MeasurementSelection {
+                    mrtd: false,
+                    rtmr0: true,
+                    rtmr1: false,
+                    rtmr2: false,
+                },
+            ),
+            (
+                vec!["--measurements", "rtmr1"],
+                MeasurementSelection {
+                    mrtd: false,
+                    rtmr0: false,
+                    rtmr1: true,
+                    rtmr2: false,
+                },
+            ),
+            (
+                vec!["--measurements", "rtmr2"],
+                MeasurementSelection {
+                    mrtd: false,
+                    rtmr0: false,
+                    rtmr1: false,
+                    rtmr2: true,
+                },
+            ),
+            (
+                vec!["--measurements", "rtmr2,mrtd,rtmr2"],
+                MeasurementSelection {
+                    mrtd: true,
+                    rtmr0: false,
+                    rtmr1: false,
+                    rtmr2: true,
+                },
+            ),
+            (
+                vec!["--measurements", "rtmr2,rtmr1,rtmr0,mrtd"],
+                MeasurementSelection {
+                    mrtd: true,
+                    rtmr0: true,
+                    rtmr1: true,
+                    rtmr2: true,
+                },
+            ),
+        ] {
+            let cli = Cli::try_parse_from(
+                ["tdx-measure", "metadata.json"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )
+            .unwrap();
+            let selection = MeasurementSelection::from(&cli);
+            assert_eq!(selection, expected, "{flags:?}");
+        }
+    }
+
+    fn with_prepared_inputs<R>(
+        metadata: serde_json::Value,
+        flags: &[&str],
+        inspect: impl FnOnce(PreparedInputs<'_>) -> R,
+    ) -> Result<R> {
+        let config = parse_cli(flags);
+        let image_config = serde_json::from_value(metadata).unwrap();
+        let inputs = prepare_measurement_inputs(&config, &image_config, no_docker)?;
+        Ok(inspect(inputs))
+    }
+
+    #[test]
+    fn measurements_report_only_selected_missing_inputs() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
+        for (measurement, metadata, expected) in [
+            (
+                "mrtd",
+                serde_json::json!({}),
+                "Error calculating MRTD: provide in metadata.json: boot_config.bios",
+            ),
+            (
+                "rtmr0",
+                serde_json::json!({"boot_config": {"bios": file}}),
+                "Error calculating RTMR0: provide in metadata.json: boot_config.memory, boot_config.acpi_tables",
+            ),
+            (
+                "rtmr1",
+                serde_json::json!({"direct": {}}),
+                "Error calculating RTMR1 in direct boot: provide in metadata.json: direct.kernel, direct.initrd",
+            ),
+            (
+                "rtmr2",
+                serde_json::json!({"direct": {}}),
+                "Error calculating RTMR2 in direct boot: provide in metadata.json: direct.initrd",
+            ),
+            (
+                "rtmr0",
+                serde_json::json!({
+                    "boot_config": {"bios": file, "memory": "2G", "acpi_tables": file},
+                    "indirect": {}
+                }),
+                "Error calculating RTMR0: provide in metadata.json: boot_config.boot_order, boot_config.path_boot_xxxx",
+            ),
+            (
+                "rtmr1",
+                serde_json::json!({"indirect": {}}),
+                "Error calculating RTMR1 in indirect boot: provide in metadata.json: indirect.qcow2",
+            ),
+            (
+                "rtmr2",
+                serde_json::json!({"indirect": {
+                    "qcow2": file, "mok_list": file, "mok_list_trusted": file, "mok_list_x": file
+                }}),
+                "Error calculating RTMR2 in indirect boot: provide in metadata.json: indirect.cmdline",
+            ),
+        ] {
+            let error = validate_metadata(
+                metadata,
+                &[
+                    "--measurements",
+                    measurement,
+                    "--ovmf-version",
+                    "edk2-stable202502",
+                    "--qemu-version",
+                    "10.2.1",
+                ],
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert_eq!(error, expected, "{measurement}");
+        }
+    }
+
+    #[test]
+    fn measurements_indirect_runtime_errors_match_inferred_and_explicit_boot_mode() {
+        for flags in [
+            vec!["--runtime-only"],
+            vec!["--runtime-only", "--direct-boot", "false"],
+            vec!["--measurements", "rtmr1,rtmr2"],
+        ] {
+            let error = validate_metadata(serde_json::json!({"indirect": {}}), &flags)
+                .err()
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                error,
+                "Error calculating RTMR1 in indirect boot: provide in metadata.json: indirect.qcow2\n\
+                 Error calculating RTMR2 in indirect boot: provide in metadata.json: indirect.cmdline, indirect.qcow2, indirect.mok_list, indirect.mok_list_trusted, indirect.mok_list_x"
+            );
+        }
+    }
+
+    #[test]
+    fn measurements_accept_minimal_inputs_for_each_register() {
+        let directory = env!("CARGO_MANIFEST_DIR");
+        let file = Path::new(directory).join("src/main.rs");
+        for (metadata, flags, direct_boot) in [
+            (
+                serde_json::json!({"boot_config": {"bios": file}}),
+                vec!["--measurements", "mrtd"],
+                true,
+            ),
+            (
+                serde_json::json!({"boot_config": {"bios": file, "memory": "2G", "acpi_tables": file}}),
+                vec![
+                    "--measurements",
+                    "rtmr0",
+                    "--ovmf-version",
+                    "edk2-stable202502",
+                ],
+                true,
+            ),
+            (
+                serde_json::json!({"direct": {"kernel": file, "initrd": file}}),
+                vec!["--measurements", "rtmr1", "--qemu-version", "10.2.1"],
+                true,
+            ),
+            (
+                serde_json::json!({"direct": {"initrd": file}}),
+                vec![
+                    "--measurements",
+                    "rtmr2",
+                    "--ovmf-version",
+                    "edk2-stable202502",
+                ],
+                true,
+            ),
+            (
+                serde_json::json!({"boot_config": {
+                "bios": file, "memory": "2G", "acpi_tables": file,
+                "boot_order": file, "path_boot_xxxx": directory
+            }, "indirect": {}}),
+                vec!["--measurements", "rtmr0"],
+                false,
+            ),
+            (
+                serde_json::json!({"indirect": {"qcow2": file}}),
+                vec!["--measurements", "rtmr1"],
+                false,
+            ),
+            (
+                serde_json::json!({"indirect": {
+                    "qcow2": file, "cmdline": "console=ttyS0",
+                    "mok_list": file, "mok_list_trusted": file, "mok_list_x": file
+                }}),
+                vec!["--measurements", "rtmr2"],
+                false,
+            ),
+        ] {
+            with_prepared_inputs(metadata, &flags, |inputs| {
+                assert_eq!(inputs.direct_boot, direct_boot);
+                assert!(inputs.qemu_pkg.is_none());
+                if !inputs.selection.rtmr0 {
+                    assert!(inputs.memory_size.is_none());
+                    assert!(inputs.boot_inputs.acpi_tables.is_none());
+                }
+            })
+            .unwrap_or_else(|error| panic!("{flags:?}: {error:#}"));
+        }
+    }
+
+    #[test]
+    fn measurements_runtime_versions_are_required_only_when_consumed() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
+        for (measurement, metadata, required_flag) in [
+            (
+                "rtmr1",
+                serde_json::json!({"direct": {"kernel": file, "initrd": file}}),
+                "--qemu-version",
+            ),
+            (
+                "rtmr2",
+                serde_json::json!({"direct": {"initrd": file}}),
+                "--ovmf-version",
+            ),
+        ] {
+            let error = validate_metadata(metadata, &["--measurements", measurement])
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                error.contains(&format!("--distribution or {required_flag} is required")),
+                "{error}"
+            );
+        }
+
+        with_prepared_inputs(
+            serde_json::json!({"direct": {"initrd": file}}),
+            &[
+                "--measurements",
+                "rtmr2",
+                "--qemu-version",
+                "",
+                "--ovmf-version",
+                "edk2-stable202502",
+            ],
+            |inputs| {
+                assert_eq!(inputs.qemu_release, None);
+                assert!(inputs.qemu_pkg.is_none());
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn measurements_validate_boot_mode_and_cli_overrides() {
+        for (metadata, flags, message) in [
+            (
+                serde_json::json!({"direct": {}, "indirect": {}}),
+                vec!["--measurements", "mrtd"],
+                "Cannot specify both direct and indirect boot",
+            ),
+            (
+                serde_json::json!({}),
+                vec!["--measurements", "rtmr2"],
+                "Direct boot mode specified but no direct boot configuration found",
+            ),
+            (
+                serde_json::json!({"indirect": {}}),
+                vec!["--measurements", "rtmr1", "--direct-boot", "true"],
+                "Direct boot mode specified but no direct boot configuration found",
+            ),
+            (
+                serde_json::json!({"direct": {}}),
+                vec!["--measurements", "rtmr2", "--direct-boot", "false"],
+                "Indirect boot mode specified but no indirect boot configuration found",
+            ),
+        ] {
+            let error = validate_metadata(metadata, &flags)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains(message), "{error}");
+        }
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
+        with_prepared_inputs(
+            serde_json::json!({"boot_config": {"bios": file}, "indirect": {}}),
+            &["--measurements", "mrtd", "--direct-boot", "true"],
+            |inputs| assert!(inputs.direct_boot),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn measurements_acpi_generation_requires_direct_boot_and_rtmr0() {
+        let error = validate_metadata(
+            serde_json::json!({"indirect": {}}),
+            &[
+                "--measurements",
+                "rtmr0",
+                "--create-acpi-tables",
+                "--distribution",
+                "ubuntu:26.04",
+            ],
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert_eq!(
+            error,
+            "--create-acpi-tables is not valid with indirect boot"
+        );
+
+        for selector in [
+            vec!["--measurements", "mrtd"],
+            vec!["--measurements", "rtmr1"],
+            vec!["--measurements", "rtmr2"],
+            vec!["--runtime-only"],
+        ] {
+            let flags: Vec<_> = selector
+                .into_iter()
+                .chain(["--create-acpi-tables", "--distribution", "ubuntu:26.04"])
+                .collect();
+            for metadata in [
+                serde_json::json!({"direct": {}}),
+                serde_json::json!({"indirect": {}}),
+            ] {
+                let error = validate_metadata(metadata, &flags)
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert_eq!(
+                    error,
+                    "--create-acpi-tables has no effect unless RTMR0 is computed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn measurements_acpi_generation_reports_all_missing_platform_fields() {
+        let error = validate_metadata(
+            serde_json::json!({}),
+            &[
+                "--measurements",
+                "rtmr0",
+                "--create-acpi-tables",
+                "--distribution",
+                "ubuntu:26.04",
+            ],
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert_eq!(
+            error,
+            "Error calculating RTMR0: provide in metadata.json: boot_config.bios, boot_config.memory, boot_config.acpi_tables, boot_config.cpus (when using --create-acpi-tables)"
+        );
+    }
+
+    #[test]
+    fn measurements_reject_missing_acpi_file_for_either_boot_mode() {
+        let directory = env!("CARGO_MANIFEST_DIR");
+        let file = Path::new(directory).join("src/main.rs");
+        let missing = Path::new(directory).join("src/missing-acpi-for-validation.bin");
+        assert!(!missing.exists());
+        let metadata = serde_json::json!({"boot_config": {
+            "bios": file, "memory": "2G", "acpi_tables": missing,
+            "boot_order": file, "path_boot_xxxx": directory
+        }});
+        for (direct_boot, expected) in [
+            (
+                "true",
+                format!(
+                    "Error calculating RTMR0: file does not exist: boot_config.acpi_tables ({})\n\
+                     Hint: use --create-acpi-tables to generate boot_config.acpi_tables",
+                    missing.display()
+                ),
+            ),
+            (
+                "false",
+                format!(
+                    "Error calculating RTMR0: file does not exist: boot_config.acpi_tables ({})",
+                    missing.display()
+                ),
+            ),
+        ] {
+            let error = validate_metadata(
+                metadata.clone(),
+                &[
+                    "--measurements",
+                    "rtmr0",
+                    "--direct-boot",
+                    direct_boot,
+                    "--ovmf-version",
+                    "edk2-stable202502",
+                ],
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert_eq!(error, expected);
+        }
+    }
+
+    #[test]
+    fn measurements_reject_empty_missing_and_directory_file_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.bin");
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
+        for (direct_boot, measurement, section, field) in [
+            (true, "mrtd", "boot_config", "bios"),
+            (true, "rtmr0", "boot_config", "bios"),
+            (true, "rtmr0", "boot_config", "acpi_tables"),
+            (false, "rtmr0", "boot_config", "acpi_tables"),
+            (false, "rtmr0", "boot_config", "boot_order"),
+            (true, "rtmr1", "direct", "kernel"),
+            (true, "rtmr1", "direct", "initrd"),
+            (true, "rtmr2", "direct", "initrd"),
+            (false, "rtmr1", "indirect", "qcow2"),
+            (false, "rtmr2", "indirect", "qcow2"),
+            (false, "rtmr2", "indirect", "mok_list"),
+            (false, "rtmr2", "indirect", "mok_list_trusted"),
+            (false, "rtmr2", "indirect", "mok_list_x"),
+        ] {
+            for (invalid, expected_reason) in [
+                (serde_json::json!(""), "must not be empty"),
+                (serde_json::json!(missing), "file does not exist"),
+                (
+                    serde_json::json!(directory.path()),
+                    "must be a regular file, not a directory",
+                ),
+            ] {
+                let mut metadata = serde_json::json!({"boot_config": {
+                    "bios": file, "memory": "2G", "acpi_tables": file,
+                    "boot_order": file, "path_boot_xxxx": directory.path()
+                }});
+                if direct_boot {
+                    metadata["direct"] = serde_json::json!({"kernel": file, "initrd": file});
+                } else {
+                    metadata["indirect"] = serde_json::json!({
+                        "qcow2": file, "cmdline": "console=ttyS0",
+                        "mok_list": file, "mok_list_trusted": file, "mok_list_x": file
+                    });
+                }
+                metadata[section][field] = invalid.clone();
+                let error = validate_metadata(
+                    metadata,
+                    &[
+                        "--measurements",
+                        measurement,
+                        "--ovmf-version",
+                        "edk2-stable202502",
+                        "--qemu-version",
+                        "10.2.1",
+                    ],
+                )
+                .err()
+                .unwrap()
+                .to_string();
+                assert!(
+                    error.contains(&format!("{section}.{field}")),
+                    "{measurement}, {invalid}: {error}"
+                );
+                assert!(error.contains(expected_reason), "{error}");
+                assert!(!error.contains("provide in metadata.json"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn measurements_reject_empty_boot_variable_directory() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
+        let error = validate_metadata(
+            serde_json::json!({
+                "boot_config": {"bios": file, "memory": "2G", "acpi_tables": file,
+                    "boot_order": file, "path_boot_xxxx": ""},
+                "indirect": {}
+            }),
+            &["--measurements", "rtmr0"],
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert_eq!(
+            error,
+            "Error calculating RTMR0: boot_config.path_boot_xxxx must not be empty"
+        );
+    }
+
+    #[test]
+    fn measurements_preserve_explicit_memory_and_empty_direct_cmdline() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
+        for (memory, expected) in [("0B", 0), ("2G", 0x80000000), ("0xb0000000", 0xb0000000)] {
+            with_prepared_inputs(
+                serde_json::json!({
+                    "boot_config": {"cpus": 0, "memory": memory},
+                    "direct": {"kernel": file, "initrd": file, "cmdline": ""}
+                }),
+                &[
+                    "--measurements",
+                    "rtmr1,rtmr2",
+                    "--distribution",
+                    "ubuntu:25.04",
+                ],
+                |inputs| {
+                    let machine = inputs.boot_inputs.build_machine(
+                        inputs.memory_size,
+                        true,
+                        Path::new("metadata.json"),
+                        false,
+                        inputs.qemu_release,
+                        None,
+                        inputs.ovmf_version,
+                    );
+                    assert_eq!(machine.cpu_count, Some(0));
+                    assert_eq!(machine.memory_size, Some(expected));
+                    assert_eq!(machine.kernel_cmdline, Some(""));
+                },
+            )
+            .unwrap();
+        }
+        // RTMR2 alone does not consume boot_config.memory, so invalid memory values are ignored.
+        for memory in ["", "0", "invalid"] {
+            assert!(validate_metadata(
+                serde_json::json!({
+                    "boot_config": {"memory": memory},
+                    "direct": {"initrd": file}
+                }),
+                &[
+                    "--measurements",
+                    "rtmr2",
+                    "--ovmf-version",
+                    "edk2-stable202502"
+                ]
+            )
+            .is_ok());
+            // Direct-boot RTMR1 with QEMU < 10 rejects explicit empty or invalid boot_config.memory.
+            assert!(validate_metadata(
+                serde_json::json!({
+                    "boot_config": {"memory": memory},
+                    "direct": {"kernel": file, "initrd": file}
+                }),
+                &["--measurements", "rtmr1", "--distribution", "ubuntu:25.04"]
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn measurements_run_selected_registers_and_filter_json_and_transcripts() {
+        let directory = tempfile::tempdir().unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures");
+        let firmware = fixtures.join("OVMF.fd");
+        let expected_platform: serde_json::Value = serde_json::from_slice(
+            &fs::read(fixtures.join("canonical-defaults/expected.json")).unwrap(),
+        )
+        .unwrap();
+        let initrd = directory.path().join("initrd.bin");
+        fs::write(&initrd, b"inline test initrd").unwrap();
+        let mut standalone_rtmr2 = Vec::new();
+
+        for (selector, expect_mrtd, expect_rtmr2) in [
+            ("mrtd", true, false),
+            ("rtmr2", false, true),
+            ("rtmr2,mrtd,rtmr2", true, true),
+        ] {
+            let mut config =
+                Cli::parse_from(["tdx-measure", "metadata.json", "--measurements", selector]);
+            let mut metadata = serde_json::json!({});
+            if expect_mrtd {
+                metadata["boot_config"] = serde_json::json!({"bios": firmware});
+            }
+            if expect_rtmr2 {
+                metadata["direct"] = serde_json::json!({"initrd": initrd});
+                config.ovmf_version = Some("edk2-stable202502".to_string());
+                config.qemu_version = Some(String::new());
+            }
+            config.json_file = Some(directory.path().join("measurements.json"));
+            config.transcript = Some(directory.path().join("transcript.txt"));
+            let image_config = serde_json::from_value(metadata).unwrap();
+            let inputs = prepare_measurement_inputs(&config, &image_config, no_docker).unwrap();
+            assert_eq!(
+                inputs.selection,
+                MeasurementSelection {
+                    mrtd: expect_mrtd,
+                    rtmr0: false,
+                    rtmr1: false,
+                    rtmr2: expect_rtmr2,
+                }
+            );
+            let measurements = compute_measurements(&inputs).unwrap();
+            assert!(measurements.rtmr0.is_empty());
+            assert!(measurements.rtmr1.is_empty());
+            let mut expected = serde_json::Map::new();
+            if expect_mrtd {
+                assert_eq!(
+                    hex::encode(&measurements.mrtd),
+                    expected_platform["mrtd"].as_str().unwrap()
+                );
+                expected.insert(
+                    "mrtd".to_string(),
+                    serde_json::json!(hex::encode(&measurements.mrtd)),
+                );
+            } else {
+                assert!(measurements.mrtd.is_empty());
+            }
+            if expect_rtmr2 {
+                assert_eq!(measurements.rtmr2.len(), 48);
+                if standalone_rtmr2.is_empty() {
+                    standalone_rtmr2 = measurements.rtmr2.clone();
+                } else {
+                    assert_eq!(measurements.rtmr2, standalone_rtmr2);
+                }
+                expected.insert(
+                    "rtmr2".to_string(),
+                    serde_json::json!(hex::encode(&measurements.rtmr2)),
+                );
+            } else {
+                assert!(measurements.rtmr2.is_empty());
+            }
+            let transcript_path = inputs.output.transcript.unwrap();
+            generate_transcript(transcript_path, &inputs).unwrap();
+            let transcript = fs::read_to_string(transcript_path).unwrap();
+            assert!(!transcript.contains("=== ACPI Tables ==="));
+            assert!(!transcript.contains("=== Boot Variables ==="));
+            assert_eq!(
+                transcript.contains("=== Kernel Command Line ==="),
+                expect_rtmr2
+            );
+            for json in [false, true] {
+                let output = OutputOptions {
+                    transcript: inputs.output.transcript,
+                    json,
+                    json_file: inputs.output.json_file,
+                };
+                let mut stdout = Vec::new();
+                write_measurements_output(&measurements, inputs.selection, &output, &mut stdout)
+                    .unwrap();
+                if json {
+                    let stdout_json: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+                    assert_eq!(stdout_json, serde_json::Value::Object(expected.clone()));
+                } else {
+                    let stdout_text = String::from_utf8(stdout).unwrap();
+                    assert!(stdout_text.starts_with("Machine measurements:"));
+                    assert_eq!(stdout_text.contains("\nMRTD: "), expect_mrtd);
+                    assert!(!stdout_text.contains("\nRTMR0: "));
+                    assert!(!stdout_text.contains("\nRTMR1: "));
+                    assert_eq!(stdout_text.contains("\nRTMR2: "), expect_rtmr2);
+                }
+                let file_json: serde_json::Value =
+                    serde_json::from_slice(&fs::read(output.json_file.unwrap()).unwrap()).unwrap();
+                assert_eq!(file_json, serde_json::Value::Object(expected.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn platform_selection_measures_both_registers() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/canonical-defaults");
+        let metadata_path = fixture.join("metadata.json");
+        let config = Cli::parse_from([
+            "tdx-measure",
+            metadata_path.to_str().unwrap(),
+            "--platform-only",
+            "--ovmf-version",
+            "2025.02-3ubuntu2.2",
+        ]);
+        let metadata = serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
+        let inputs = prepare_measurement_inputs(&config, &metadata, no_docker).unwrap();
+        let expected: serde_json::Value =
+            serde_json::from_slice(&fs::read(fixture.join("expected.json")).unwrap()).unwrap();
+
+        let measurements = compute_measurements(&inputs).unwrap();
+        assert_eq!(
+            hex::encode(&measurements.mrtd),
+            expected["mrtd"].as_str().unwrap()
+        );
+        assert_eq!(
+            hex::encode(&measurements.rtmr0),
+            expected["rtmr0"].as_str().unwrap()
+        );
+        assert!(measurements.rtmr1.is_empty());
+        assert!(measurements.rtmr2.is_empty());
+    }
+
+    #[test]
+    fn measurements_dispatch_errors_identify_the_selected_register() {
+        for (selector, expected) in [
+            ("mrtd", "MRTD"),
+            ("rtmr0", "RTMR0"),
+            ("rtmr1", "RTMR1"),
+            ("rtmr2", "RTMR2"),
+        ] {
+            let config =
+                Cli::parse_from(["tdx-measure", "metadata.json", "--measurements", selector]);
+            let image_config = serde_json::from_value(serde_json::json!({})).unwrap();
+            let inputs = PreparedInputs {
+                metadata_path: &config.metadata,
+                selection: MeasurementSelection::from(&config),
+                boot_inputs: ResolvedBootInputs::new(&config.metadata, &image_config).unwrap(),
+                memory_size: None,
+                direct_boot: true,
+                create_acpi_table: false,
+                qemu_release: None,
+                qemu_pkg: None,
+                ovmf_version: None,
+                output: OutputOptions {
+                    transcript: None,
+                    json: false,
+                    json_file: None,
+                },
+            };
+            assert_eq!(
+                compute_measurements(&inputs).unwrap_err().to_string(),
+                format!("Failed to measure {expected}")
+            );
+        }
+    }
+
+    #[test]
+    fn measurements_transcript_requires_only_selected_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        for (selector, direct_boot, expected_error) in [
+            ("mrtd", true, None),
+            ("rtmr1", true, None),
+            ("rtmr2", true, None),
+            ("rtmr0", true, Some("boot_config.acpi_tables is required")),
+            ("rtmr2", false, Some("indirect.cmdline is required")),
+        ] {
+            let config =
+                Cli::parse_from(["tdx-measure", "metadata.json", "--measurements", selector]);
+            let image_config = serde_json::from_value(serde_json::json!({})).unwrap();
+            let inputs = PreparedInputs {
+                metadata_path: &config.metadata,
+                selection: MeasurementSelection::from(&config),
+                boot_inputs: ResolvedBootInputs::new(&config.metadata, &image_config).unwrap(),
+                memory_size: None,
+                direct_boot,
+                create_acpi_table: false,
+                qemu_release: None,
+                qemu_pkg: None,
+                ovmf_version: None,
+                output: OutputOptions {
+                    transcript: None,
+                    json: false,
+                    json_file: None,
+                },
+            };
+            let transcript = directory
+                .path()
+                .join(format!("{selector}-{direct_boot}.txt"));
+            let result = generate_transcript(&transcript, &inputs);
+            if let Some(message) = expected_error {
+                assert!(result.unwrap_err().to_string().contains(message));
+                assert!(!transcript.exists());
+            } else {
+                result.unwrap();
+                let text = fs::read_to_string(transcript).unwrap();
+                assert!(text.contains("=== TDX Metadata Transcript ==="));
+                assert!(!text.contains("=== ACPI Tables ==="));
+                assert_eq!(
+                    text.contains("=== Kernel Command Line ==="),
+                    selector == "rtmr2"
+                );
+            }
         }
     }
 }

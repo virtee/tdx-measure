@@ -81,6 +81,7 @@ fn docker_build_cmd(
     let (qemu_source, qemu_ppa_arg) = resolve_docker_source(pkg.source);
 
     let mut cmd = Command::new("docker");
+    cmd.stdout(std::io::stderr());
     cmd.arg("build").args(["--progress", "plain", "--tag", tag]);
     if let Some(target) = target {
         cmd.args(["--target", target]);
@@ -156,7 +157,11 @@ fn build_version_resolver_image(dockerfile_dir: &Path, pkg: &QemuPkg, tag: &str)
 
 /// Best-effort removal of a docker image by tag; logs a warning on failure.
 fn remove_docker_image(tag: &str) {
-    match Command::new("docker").args(["rmi", "-f", tag]).status() {
+    match Command::new("docker")
+        .args(["rmi", "-f", tag])
+        .stdout(std::io::stderr())
+        .status()
+    {
         Ok(s) if s.success() => {}
         Ok(s) => warn!("docker rmi {tag} failed (exit {s})"),
         Err(e) => warn!("Failed to invoke `docker rmi` for {tag}: {e}"),
@@ -216,6 +221,7 @@ pub(crate) fn run_docker_container(
     );
 
     let mut cmd = Command::new("docker");
+    cmd.stdout(std::io::stderr());
     cmd.args(["run", "--rm", "--name", CONTAINER_NAME]);
 
     // The `kvm` group also owns `/dev/vhost-vsock` on Linux, so add it whenever either device matters.

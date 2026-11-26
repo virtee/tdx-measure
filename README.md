@@ -24,9 +24,10 @@ This project is a fork of dstack-mr from the [Dstack-TEE/dstack](https://github.
       --direct-boot <DIRECT_BOOT>           Enable direct boot (overrides JSON configuration) [possible values: true, false]
       --json                                Output JSON
       --json-file <JSON_FILE>               Output JSON to file
+      --measurements <MEASUREMENTS>         Calculate only the listed measurements (comma-separated: mrtd,rtmr0,rtmr1,rtmr2)
       --platform-only                       Compute MRTD and RTMR0 only
       --runtime-only                        Compute RTMR1 and RTMR2 only
-      --transcript <TRANSCRIPT>             Generate a human-readable transcript of all metadata files and write to the specified file
+      --transcript <TRANSCRIPT>             Write a human-readable transcript of metadata for the selected measurements to a file
       --distribution <DISTRIBUTION>         Set distribution, which brings default QEMU version, QEMU source, QEMU base image, and OVMF versions.
       --qemu-version <QEMU_VERSION>         If provided with --distribution, overwrite distribution default.
                                             Without --distribution, set the QEMU version.
@@ -40,34 +41,46 @@ This project is a fork of dstack-mr from the [Dstack-TEE/dstack](https://github.
                                             Must be paired with --qemu-source
       --ovmf-version <OVMF_VERSION>         Select or override the OVMF version (accepted: edk2-stableYYYYMM or YYYY.MM-NubuntuN[.N])
       --create-acpi-tables                  Dynamically generate ACPI tables.
-                                            Only valid with direct boot
+                                            Only valid with direct boot and RTMR0 selected
                                             Requires --distribution or both --qemu-source and --qemu-base-image.
   -h, --help                                Print help
   -V, --version                             Print version
 ```
 
-By default, the tool computes both platform and runtime measurements.
-With `--platform-only` or `--runtime-only`, follow the corresponding metadata requirements below:
+`--measurements`, `--platform-only`, and `--runtime-only` are mutually exclusive.
+With no selector, all four measurements are calculated.
+`--platform-only` is equivalent to `--measurements mrtd,rtmr0`, and `--runtime-only` is equivalent to `--measurements rtmr1,rtmr2`.
+Text and JSON output contain only the selected measurements.
+The CLI writes diagnostics and transcript notices to stderr so that `--json` produces a single JSON object on stdout.
 
-- **Platform measurements (MRTD and RTMR0):**
-  - **Required for direct and indirect boot:** Provide `boot_config.bios`, `boot_config.memory`, and `boot_config.acpi_tables`.
-  - **Required for indirect boot only:** Provide `boot_config.boot_order` and `boot_config.path_boot_xxxx`.
-  - **Required for RTMR0 with OVMF 2025.05 or later:** Provide `boot_config.smbios` for direct and indirect boot.
-  - **Optional ACPI fields:** If you omit `boot_config.rsdp` or `boot_config.table_loader`, the tool derives them from the ACPI tables, whether prebuilt or generated.
-- **Runtime measurements (RTMR1 and RTMR2):**
-  - **Direct boot:**
-    - **Required boot files:** Provide `direct.kernel` and `direct.initrd`.
-    - **Optional kernel command line:** If you omit `direct.cmdline`, it defaults to an empty command line.
-    - **RTMR1 memory** — Set `boot_config.memory` to the guest RAM size when OVMF measures a patched kernel, even with `--runtime-only`.
-      This applies to QEMU before 10.0 and to QEMU 10.0 or 10.1 with OVMF before upstream 2025.02.
-  - **Indirect boot:**
-    - **Required boot files:** Provide `indirect.qcow2`, `indirect.mok_list`, `indirect.mok_list_trusted`, and `indirect.mok_list_x`.
-    - **Required kernel command line:** Set `indirect.cmdline` to the target guest's kernel command line, including a `BOOT_IMAGE` entry that identifies the kernel version.
-    - **Optional transcript file:** `indirect.sbat_level` is used only for the transcript, not for measurement.
+```sh
+tdx-measure metadata.json --measurements mrtd --json
+tdx-measure metadata.json --measurements rtmr2 --ovmf-version edk2-stable202505
+tdx-measure metadata.json --measurements mrtd,rtmr2 --distribution ubuntu:25.04
+```
 
-Omit an optional path instead of setting it to an empty string.
-Input paths must point to the required existing files or directories.
-With `--create-acpi-tables`, `boot_config.acpi_tables` is instead a nonempty output file path that need not exist yet, and `boot_config.cpus` is required.
+### Required Inputs
+
+For each selected measurement, provide the metadata and version options listed below.
+Metadata fields that none of the selected measurements use may be omitted.
+
+| Measurement | Required metadata | Version requirements |
+| --- | --- | --- |
+| MRTD | <ul><li>Direct and indirect boot: <code>boot_config.bios</code></li></ul> | <ul><li>Direct and indirect boot: no version flag required</li></ul> |
+| RTMR0 | <ul><li>Direct and indirect boot: <code>boot_config.bios</code>, <code>boot_config.memory</code>, <code>boot_config.acpi_tables</code>, plus <code>boot_config.smbios</code> for OVMF 2025.05 or later</li><li>Indirect boot also needs: <code>boot_config.boot_order</code>, <code>boot_config.path_boot_xxxx</code></li></ul> | <ul><li>Direct boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li><li>Indirect boot: no version flag required</li></ul> |
+| RTMR1 | <ul><li>Direct boot: <code>direct.kernel</code>, <code>direct.initrd</code>; when OVMF measures a patched kernel, also set <code>boot_config.memory</code> to the guest's configured RAM size</li><li>Indirect boot: <code>indirect.qcow2</code></li></ul> | <ul><li>Direct boot: QEMU version (via <code>--distribution</code> or <code>--qemu-version</code>), plus the OVMF version for QEMU 10.0 or 10.1</li><li>Indirect boot: no version flag required</li></ul> |
+| RTMR2 | <ul><li>Direct boot: <code>direct.initrd</code>; optional <code>direct.cmdline</code> (defaults to an empty command line)</li><li>Indirect boot: <code>indirect.qcow2</code>, nonempty <code>indirect.cmdline</code> (including a <code>BOOT_IMAGE</code> entry that identifies the kernel version), <code>indirect.mok_list</code>, <code>indirect.mok_list_trusted</code>, <code>indirect.mok_list_x</code></li></ul> | <ul><li>Direct boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li><li>Indirect boot: no version flag required</li></ul> |
+
+Once you know which inputs your measurements require, use the following rules to set file paths and determine what the tool can derive or look up for you:
+
+- Direct-boot RTMR1 requires a QEMU version with both major and minor components.
+  For QEMU 10.0 or 10.1, provide the OVMF version via `--distribution` or `--ovmf-version`.
+  OVMF measures a patched kernel with QEMU before 10.0, or with QEMU 10.0 or 10.1 and OVMF before upstream 2025.02.
+- QEMU version lookup: An empty `--qemu-version` resolves the archive tip only when calculating direct-boot RTMR1 or [generating ACPI tables](#generating-acpi-tables).
+- File paths: Input paths must point to existing files or directories.
+  Omit optional paths instead of setting them to empty strings.
+  When [generating ACPI tables](#generating-acpi-tables) (direct boot with RTMR0 selected), `boot_config.acpi_tables` is a nonempty output path instead of an input path and `boot_config.cpus` is required.
+- ACPI defaults: If you omit `boot_config.rsdp` or `boot_config.table_loader`, the tool derives the missing data from the ACPI tables, whether prebuilt or generated.
 
 ### Direct Boot
 
@@ -305,6 +318,9 @@ Create `metadata.json` file with the below metadata:
 ### Transcript
 
 The transcript flag makes it possible to generate a human-readable transcript from the different binary configuration files. The command line tool `iasl` needs to be installed in order to disassembled the ACPI tables and include its representation in the transcript.
+Transcripts include ACPI and boot-variable details only when RTMR0 is selected, and the command line and indirect-boot MOK/SBAT details only when RTMR2 is selected.
+`indirect.sbat_level` is optional and is used only for the transcript, not for measurement.
+MRTD-only and RTMR1-only transcripts contain the transcript header without unrelated metadata sections.
 
 ## Prerequisite
 
