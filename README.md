@@ -48,6 +48,26 @@ This project is a fork of dstack-mr from the [Dstack-TEE/dstack](https://github.
 
 WARNING: when running with `--runtime-only`, the tool will assume a VM memory size higher that 2.75GB.
 
+By default, the tool computes both platform and runtime measurements.
+With `--platform-only`, you can omit runtime fields.
+With `--runtime-only`, you can omit platform fields.
+Provide the following metadata for each type of measurement you run:
+
+- **Platform measurements (MRTD and RTMR0):**
+  - **Required for direct and indirect boot:** Provide `boot_config.bios`, `boot_config.memory`, and `boot_config.acpi_tables`.
+  - **Indirect boot only:** Also provide `boot_config.boot_order` and `boot_config.path_boot_xxxx`.
+  - **OVMF 2025.05 or later:** Provide `boot_config.smbios` for RTMR0 in either boot mode.
+  - **Optional ACPI fields:** If you omit `boot_config.rsdp` or `boot_config.table_loader`, the tool derives them from the ACPI tables, whether prebuilt or generated.
+- **Runtime measurements (RTMR1 and RTMR2):**
+  - **Direct boot:** Provide `direct.kernel` and `direct.initrd`.
+    An omitted `direct.cmdline` defaults to an empty command line.
+  - **Indirect boot:** Provide `indirect.qcow2`, `indirect.mok_list`, `indirect.mok_list_trusted`, `indirect.mok_list_x`, and the target guest's `indirect.cmdline`, including a `BOOT_IMAGE` entry that identifies the kernel version.
+    The optional `indirect.sbat_level` file is used only for the transcript, not for measurement.
+
+Omit an optional path instead of setting it to an empty string.
+Input paths must point to the required existing files or directories.
+With `--create-acpi-tables`, `boot_config.acpi_tables` is instead a nonempty output file path that need not exist yet, and `boot_config.cpus` is required.
+
 ### Direct Boot
 
 > **Supported distributions:** Ubuntu 25.04, Ubuntu 26.04

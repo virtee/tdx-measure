@@ -68,6 +68,10 @@ fn empty_qemu_version_with_distribution_is_accepted() {
         !stderr.contains("--distribution is required when --qemu-version is empty"),
         "--distribution alone should satisfy the archive-tip requirement; stderr: {stderr}",
     );
+    assert!(
+        !stderr.contains("Error calculating "),
+        "placeholder metadata should pass CLI file validation; stderr: {stderr}",
+    );
 }
 
 /// The error for `--qemu-version ""` without `--distribution` mentions `--qemu-source`/`--qemu-base-image`.
@@ -85,7 +89,12 @@ fn empty_qemu_version_error_mentions_source_and_base_image() {
 /// An explicit non-empty `--qemu-version` does not require `--distribution`.
 #[test]
 fn explicit_qemu_version_does_not_require_distribution() {
-    let out = run_full(&["--qemu-version", "1:10.2.1+ds-1ubuntu4"]);
+    let out = run_full(&[
+        "--qemu-version",
+        "1:10.2.1+ds-1ubuntu4",
+        "--ovmf-version",
+        "edk2-stable202502",
+    ]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !stderr.contains("--distribution is required"),
@@ -94,6 +103,10 @@ fn explicit_qemu_version_does_not_require_distribution() {
     assert!(
         !stderr.contains("--distribution or --qemu-version is required"),
         "explicit version should satisfy the requirement: {stderr}",
+    );
+    assert!(
+        !stderr.contains("Error calculating "),
+        "placeholder metadata should pass CLI file validation; stderr: {stderr}",
     );
 }
 

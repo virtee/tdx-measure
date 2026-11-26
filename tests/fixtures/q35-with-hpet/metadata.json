@@ -22,10 +22,5 @@
             ],
             "fw_cfg": []
         }
-    },
-    "direct": {
-        "kernel": "/dev/null",
-        "initrd": "/dev/null",
-        "cmdline": ""
     }
 }

@@ -11,10 +11,5 @@
             "devices": ["virtio-rng-pci"],
             "serial": "stdio"
         }
-    },
-    "direct": {
-        "kernel": "/dev/null",
-        "initrd": "/dev/null",
-        "cmdline": ""
     }
 }
