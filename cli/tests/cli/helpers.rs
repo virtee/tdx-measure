@@ -4,34 +4,21 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// Path to the `tdx-measure` CLI binary.
+/// Path to the `tdx-measure` CLI binary built by Cargo for this test run.
 pub fn cli() -> PathBuf {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    PathBuf::from(env!("CARGO_BIN_EXE_tdx-measure"))
+}
 
-    let mut targets: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
-        targets.push(PathBuf::from(dir));
-    }
-    // Default workspace target dir.
-    targets.push(manifest.join("target"));
-    // Fallback for setups that build from within the cli/ crate.
-    targets.push(manifest.join("cli").join("target"));
-
-    for target in targets {
-        for profile in ["debug", "release"] {
-            let candidate = target.join(profile).join("tdx-measure");
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-    }
-
-    PathBuf::from("tdx-measure")
+/// Workspace root containing shared test fixtures.
+pub fn workspace_root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("cli crate lives under workspace root")
 }
 
 /// A direct-boot fixture that ships a captured `acpi_tables.bin` and `smbios_tables.bin`, letting a `--platform-only` measurement run without having to generate the ACPI tables or extract the SMBIOS tables from inside a TD.
 pub fn direct_boot_metadata() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    workspace_root()
         .join("tests")
         .join("fixtures")
         .join("upstream-edk2-202505")

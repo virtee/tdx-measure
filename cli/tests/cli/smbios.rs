@@ -3,14 +3,13 @@
 
 //! CLI-level test that `boot_config.smbios` in metadata.json is resolved relative to the metadata file's directory (`ResolvedBootInputs::new` in cli/src/main.rs), not the process CWD.
 
-use std::path::Path;
 use std::process::Command;
 
-use super::helpers::cli;
+use super::helpers::{cli, workspace_root};
 
 #[test]
 fn relative_smbios_path_is_resolved_against_metadata_dir() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let fixture = workspace_root()
         .join("tests")
         .join("fixtures")
         .join("upstream-edk2-202505");
