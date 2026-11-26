@@ -124,18 +124,16 @@ pub fn measured_kernel_is_patched(
     Ok(ovmf < OVMF_NAMED_BLOBS_VERSION)
 }
 
-/// Measures a QEMU-patched TDX kernel image from file paths (for direct boot).
-/// Optionally patches the kernel image based on the QEMU release and the OVMF version.
+/// Apply the setup-header patch only when OVMF measures the patched image.
 fn maybe_patch_kernel(
     kernel_data: Vec<u8>,
     initrd_path: &str,
     mem_size: Option<u64>,
     acpi_data_size: u32,
-    qemu_release: (u32, u32),
-    ovmf_version: (u16, u8),
+    patch_header: bool,
 ) -> Result<Vec<u8>> {
     // Leave the kernel unchanged when OVMF would measure an image without QEMU's setup-header patch.
-    if !measured_kernel_is_patched(qemu_release, Some(ovmf_version))? {
+    if !patch_header {
         return Ok(kernel_data);
     }
 
@@ -159,8 +157,7 @@ pub(crate) fn measure_rtmr1_direct(
     initrd_path: &str,
     mem_size: Option<u64>,
     acpi_data_size: u32,
-    qemu_release: (u32, u32),
-    ovmf_version: (u16, u8),
+    patch_header: bool,
 ) -> Result<Vec<u8>> {
     let kernel_data = fs::read(kernel_path).context("Failed to read kernel file")?;
 
@@ -169,8 +166,7 @@ pub(crate) fn measure_rtmr1_direct(
         initrd_path,
         mem_size,
         acpi_data_size,
-        qemu_release,
-        ovmf_version,
+        patch_header,
     )?;
     let kernel_hash = authenticode_sha384_hash(&kd).context("Failed to compute kernel hash")?;
 
@@ -397,8 +393,7 @@ mod tests {
                 initrd_path,
                 Some(u64::from(memory_size)),
                 acpi_size,
-                (9, 2),
-                (2025, 2),
+                true,
             )
         };
 
@@ -445,13 +440,25 @@ mod tests {
     fn maybe_patch_kernel_respects_ovmf_version_for_qemu_10_0() {
         let kernel = vec![1u8, 2, 3, 4];
         // The unpatched path needs neither a readable initrd nor a memory size.
-        let out = maybe_patch_kernel(kernel.clone(), "/nonexistent", None, 0, (10, 0), (2025, 2))
-            .unwrap();
+        let out = maybe_patch_kernel(
+            kernel.clone(),
+            "/nonexistent",
+            None,
+            0,
+            measured_kernel_is_patched((10, 0), Some((2025, 2))).unwrap(),
+        )
+        .unwrap();
         assert_eq!(out, kernel);
 
         // The same QEMU release needs memory with an older OVMF.
-        let err =
-            maybe_patch_kernel(kernel, "/nonexistent", None, 0, (10, 0), (2024, 11)).unwrap_err();
+        let err = maybe_patch_kernel(
+            kernel,
+            "/nonexistent",
+            None,
+            0,
+            measured_kernel_is_patched((10, 0), Some((2024, 11))).unwrap(),
+        )
+        .unwrap_err();
         assert_eq!(
             err.to_string(),
             "Memory size is required to patch the kernel header"
@@ -470,8 +477,7 @@ mod tests {
             initrd_path,
             Some(0x8000_0000),
             0x28000,
-            (10, 1),
-            ovmf,
+            measured_kernel_is_patched((10, 1), Some(ovmf)).unwrap(),
         )
         .unwrap();
         let on_10_2 = maybe_patch_kernel(
@@ -479,8 +485,7 @@ mod tests {
             initrd_path,
             Some(0x8000_0000),
             0x28000,
-            (10, 2),
-            ovmf,
+            measured_kernel_is_patched((10, 2), Some(ovmf)).unwrap(),
         )
         .unwrap();
 

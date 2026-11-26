@@ -33,7 +33,7 @@ fn kernel() -> PathBuf {
     path
 }
 
-/// RTMR1 of a direct boot of the fixture kernel, as `--runtime-only` measures it.
+/// Measure only RTMR1 for a direct boot of the fixture kernel.
 fn rtmr1(qemu_release: (u32, u32), ovmf_version: (u16, u8)) -> String {
     let kernel = kernel();
     let mut initrd = tempfile::NamedTempFile::new().expect("create initrd");
@@ -42,7 +42,6 @@ fn rtmr1(qemu_release: (u32, u32), ovmf_version: (u16, u8)) -> String {
         .expect("write initrd");
     let machine = Machine::builder()
         .memory_size(0xb000_0000)
-        .kernel_cmdline("")
         .direct_boot(true)
         .metadata_path(Path::new(""))
         .create_acpi_table(false)
@@ -51,8 +50,7 @@ fn rtmr1(qemu_release: (u32, u32), ovmf_version: (u16, u8)) -> String {
         .ovmf_version(ovmf_version)
         .qemu_release(qemu_release)
         .build();
-    let measurements = machine.measure_runtime().expect("measure RTMR1");
-    hex::encode(measurements.rtmr1)
+    hex::encode(machine.measure_rtmr1().expect("measure RTMR1"))
 }
 
 #[test]

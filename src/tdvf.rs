@@ -37,8 +37,8 @@ struct TdvfSection {
 }
 
 #[derive(Debug)]
-pub(crate) struct Tdvf<'a> {
-    fw: &'a [u8],
+pub(crate) struct Tdvf {
+    fw: Vec<u8>,
     sections: Vec<TdvfSection>,
 }
 
@@ -211,8 +211,8 @@ fn load_boot_variable_if_exists(boot_entry_num: u16, machine: &Machine) -> Resul
     }
 }
 
-impl<'a> Tdvf<'a> {
-    pub fn parse(fw: &'a [u8]) -> Result<Tdvf<'a>> {
+impl Tdvf {
+    pub fn parse(fw: Vec<u8>) -> Result<Tdvf> {
         const TDX_METADATA_OFFSET_GUID: &str = "e47a6535-984a-4798-865e-4685a7bf8ec2";
         const TABLE_FOOTER_GUID: &str = "96b582de-1fb2-45f7-baea-a366c55a082d";
         const BYTES_AFTER_TABLE_FOOTER: usize = 32;
@@ -267,10 +267,7 @@ impl<'a> Tdvf<'a> {
         }
         let num_sections = u32::from_le_bytes(tdvf_meta_desc[12..16].try_into().unwrap()) as usize;
 
-        let mut meta = Tdvf {
-            fw,
-            sections: Vec::new(),
-        };
+        let mut sections = Vec::new();
         for i in 0..num_sections {
             let sec_offset = tdvf_meta_offset + 16 + 32 * i;
             let sec_data = &fw[sec_offset..sec_offset + 32];
@@ -298,10 +295,10 @@ impl<'a> Tdvf<'a> {
                 bail!("Failed to parse TDVF metadata: Section raw data size less than memory");
             }
 
-            meta.sections.push(s);
+            sections.push(s);
         }
 
-        Ok(meta)
+        Ok(Tdvf { fw, sections })
     }
 
     pub fn mrtd(&self) -> Result<Vec<u8>> {
@@ -536,6 +533,28 @@ impl MemoryAcceptor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn zero_section_firmware() -> Vec<u8> {
+        let mut firmware = b"TDVF".to_vec();
+        firmware.extend_from_slice(&16u32.to_le_bytes());
+        firmware.extend_from_slice(&1u32.to_le_bytes());
+        firmware.extend_from_slice(&0u32.to_le_bytes());
+        firmware.resize(24, 0);
+        firmware.extend_from_slice(&96u32.to_le_bytes());
+        firmware.extend_from_slice(&4u16.to_le_bytes());
+        firmware.extend_from_slice(&hex::decode("35657ae44a989847865e4685a7bf8ec2").unwrap());
+        firmware.extend_from_slice(&22u16.to_le_bytes());
+        firmware.extend_from_slice(&hex::decode("de82b596b21ff745baeaa366c55a082d").unwrap());
+        firmware.resize(96, 0);
+        firmware
+    }
+
+    #[test]
+    fn zero_section_firmware_measures_empty_mrtd() {
+        let tdvf = Tdvf::parse(zero_section_firmware()).unwrap();
+        assert!(tdvf.sections.is_empty());
+        assert_eq!(tdvf.mrtd().unwrap(), Sha384::digest([]).to_vec());
+    }
 
     fn dummy_machine(ovmf_version: Option<&str>) -> Machine<'static> {
         Machine::builder()

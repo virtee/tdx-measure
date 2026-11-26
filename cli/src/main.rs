@@ -11,7 +11,8 @@ use fs_err as fs;
 use std::path::{Path, PathBuf};
 use tdx_measure::{
     measured_kernel_is_patched, parse_memory_size, parse_ovmf_version, parse_qemu_version,
-    resolve_qemu_archive_version, ImageConfig, Machine, QemuPkg, SUPPORTED_DISTRIBUTIONS,
+    resolve_qemu_archive_version, ImageConfig, Machine, MeasurementSelection, QemuPkg,
+    SUPPORTED_DISTRIBUTIONS,
 };
 
 mod transcript;
@@ -1068,11 +1069,11 @@ fn compute_measurements(inputs: &PreparedInputs<'_>) -> Result<tdx_measure::TdxM
     // Measure
     if inputs.platform_only {
         machine
-            .measure_platform()
+            .measure_selected(MeasurementSelection::PLATFORM)
             .context("Failed to measure platform")
     } else if inputs.runtime_only {
         machine
-            .measure_runtime()
+            .measure_selected(MeasurementSelection::RUNTIME)
             .context("Failed to measure runtime")
     } else {
         machine

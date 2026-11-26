@@ -12,7 +12,12 @@
 
 use std::path::{Path, PathBuf};
 
-use tdx_measure::{ovmf_exposes_smbios_measurement, parse_ovmf_version, ImageConfig, Machine};
+#[path = "support/pe_kernel.rs"]
+mod pe_kernel;
+
+use tdx_measure::{
+    ovmf_exposes_smbios_measurement, parse_ovmf_version, ImageConfig, Machine, MeasurementSelection,
+};
 
 fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -55,7 +60,7 @@ struct Expected {
     rtmr0: String,
 }
 
-/// Reads metadata.json and returns the parsed config plus its path, for the caller to resolve fixture-relative fields and build a Machine to `measure_platform()` on.
+/// Reads metadata.json and returns the parsed config plus its path, for the caller to resolve fixture-relative fields and build a Machine to measure platform registers on.
 fn machine_for(fixture: &Path) -> (ImageConfig, PathBuf) {
     let raw = std::fs::read_to_string(fixture.join("metadata.json")).expect("read metadata.json");
     let cfg: ImageConfig = serde_json::from_str(&raw).expect("parse metadata.json");
@@ -70,16 +75,27 @@ fn shared_ovmf_present() {
     );
 }
 
-#[test]
-fn measure_platform_matches_expected_json_for_every_fixture() {
-    for fixture in discover_fixtures() {
+struct PlatformFixture {
+    name: String,
+    expected: Expected,
+    metadata_path: PathBuf,
+    cpu_count: Option<u8>,
+    memory_size: u64,
+    bios: String,
+    acpi: String,
+    smbios: Option<String>,
+    ovmf_version: (u16, u8),
+}
+
+impl PlatformFixture {
+    fn load(fixture: &Path) -> Self {
         let name = fixture.file_name().unwrap().to_string_lossy().into_owned();
         let expected: Expected = serde_json::from_reader(
             std::fs::File::open(fixture.join("expected.json")).expect("read expected.json"),
         )
         .expect("parse expected.json");
 
-        let (cfg, metadata_path) = machine_for(&fixture);
+        let (cfg, metadata_path) = machine_for(fixture);
         let bc = cfg.boot_config.as_ref().expect("boot_config required");
 
         // Resolve fixture-relative paths the same way the CLI does, so fixtures shipping their own OVMF.fd are measured against the firmware they declare.
@@ -109,36 +125,259 @@ fn measure_platform_matches_expected_json_for_every_fixture() {
             })
             .flatten();
 
-        for acpi_override in [None, Some("")] {
-            let machine = Machine::builder()
-                .maybe_cpu_count(bc.cpus)
-                .memory_size(cfg.memory_size().expect("memory_size"))
-                .firmware(bios_str.as_str())
-                .acpi_tables(acpi_str.as_str())
-                .maybe_rsdp(acpi_override)
-                .maybe_table_loader(acpi_override)
-                .maybe_smbios(smbios_str.as_deref())
-                .direct_boot(true)
-                .metadata_path(&metadata_path)
-                .create_acpi_table(false)
-                .ovmf_version(ovmf_version)
-                .build();
+        Self {
+            name,
+            expected,
+            metadata_path,
+            cpu_count: bc.cpus,
+            memory_size: cfg.memory_size().expect("memory_size"),
+            bios: bios_str,
+            acpi: acpi_str,
+            smbios: smbios_str,
+            ovmf_version,
+        }
+    }
 
-            let measurements = machine.measure_platform().unwrap_or_else(|err| {
-                panic!(
-                    "measure_platform failed for {name} with ACPI override {acpi_override:?}: {err:#}"
-                )
-            });
+    fn machine<'a>(&'a self, acpi_override: Option<&'a str>) -> Machine<'a> {
+        Machine::builder()
+            .maybe_cpu_count(self.cpu_count)
+            .memory_size(self.memory_size)
+            .firmware(self.bios.as_str())
+            .acpi_tables(self.acpi.as_str())
+            .maybe_rsdp(acpi_override)
+            .maybe_table_loader(acpi_override)
+            .maybe_smbios(self.smbios.as_deref())
+            .direct_boot(true)
+            .metadata_path(&self.metadata_path)
+            .create_acpi_table(false)
+            .ovmf_version(self.ovmf_version)
+            .build()
+    }
+}
+
+#[test]
+fn measure_platform_matches_expected_json_for_every_fixture() {
+    for path in discover_fixtures() {
+        let fixture = PlatformFixture::load(&path);
+        let name = &fixture.name;
+
+        // Missing and explicitly empty overrides should both derive RSDP and the table loader from the captured ACPI tables.
+        for acpi_override in [None, Some("")] {
+            let machine = fixture.machine(acpi_override);
+            let measurements = machine
+                .measure_selected(MeasurementSelection::PLATFORM)
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "platform measurement failed for {name} with ACPI override {acpi_override:?}: {err:#}"
+                    )
+                });
             assert_eq!(
                 hex::encode(&measurements.mrtd),
-                expected.mrtd,
+                fixture.expected.mrtd,
                 "mrtd mismatch for {name} with ACPI override {acpi_override:?}"
             );
             assert_eq!(
                 hex::encode(&measurements.rtmr0),
-                expected.rtmr0,
+                fixture.expected.rtmr0,
                 "rtmr0 mismatch for {name} with ACPI override {acpi_override:?}"
             );
         }
+    }
+}
+
+#[test]
+fn measure_selected_matches_expected_registers_for_every_fixture() {
+    let initrd_dir = tempfile::tempdir().expect("create temporary initrd directory");
+    let initrd_path = initrd_dir.path().join("initrd.img");
+    std::fs::write(&initrd_path, b"test initrd").expect("write temporary initrd");
+
+    for path in discover_fixtures() {
+        let fixture = PlatformFixture::load(&path);
+        let name = &fixture.name;
+        let mut machine = fixture.machine(None);
+        machine.initrd = Some(initrd_path.to_str().unwrap());
+
+        // The fixtures record only platform digests, so use the standalone RTMR2 method as the reference for this synthetic initrd.
+        let expected_mrtd = hex::decode(&fixture.expected.mrtd).expect("decode expected MRTD");
+        let expected_rtmr0 = hex::decode(&fixture.expected.rtmr0).expect("decode expected RTMR0");
+        let expected_rtmr2 = machine
+            .measure_rtmr2()
+            .unwrap_or_else(|err| panic!("standalone RTMR2 failed for {name}: {err:#}"));
+
+        // Exercise all eight combinations of the three registers this fixture setup can measure.
+        for mrtd in [false, true] {
+            for rtmr0 in [false, true] {
+                for rtmr2 in [false, true] {
+                    let selection = MeasurementSelection {
+                        mrtd,
+                        rtmr0,
+                        rtmr1: false,
+                        rtmr2,
+                    };
+                    let selected = machine.measure_selected(selection).unwrap_or_else(|err| {
+                        panic!("measure_selected failed for {name} with {selection:?}: {err:#}")
+                    });
+
+                    // Skipped registers must have no bytes, rather than a digest of empty input.
+                    for (register, enabled, actual, reference) in [
+                        ("MRTD", mrtd, selected.mrtd, expected_mrtd.as_slice()),
+                        ("RTMR0", rtmr0, selected.rtmr0, expected_rtmr0.as_slice()),
+                        ("RTMR1", false, selected.rtmr1, &[]),
+                        ("RTMR2", rtmr2, selected.rtmr2, expected_rtmr2.as_slice()),
+                    ] {
+                        assert_eq!(
+                            actual,
+                            if enabled { reference } else { &[] },
+                            "{register} mismatch for {name} with {selection:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn platform_measurements_read_current_firmware() {
+    let fixture = fixtures_dir().join("canonical-defaults");
+    let (config, metadata_path) = machine_for(&fixture);
+    let boot_config = config.boot_config.as_ref().unwrap();
+    let acpi = fixture.join(boot_config.acpi_tables.as_deref().unwrap());
+    let firmware_a = ovmf_path();
+    let firmware_b = fixtures_dir()
+        .join("upstream-edk2-202502")
+        .join("OVMF-edk2-stable202502.fd");
+    let directory = tempfile::tempdir().unwrap();
+    let firmware = directory.path().join("firmware.fd");
+    std::fs::copy(&firmware_a, &firmware).unwrap();
+
+    let mut machine = Machine::builder()
+        .maybe_cpu_count(boot_config.cpus)
+        .memory_size(config.memory_size().unwrap())
+        .firmware(firmware.to_str().unwrap())
+        .acpi_tables(acpi.to_str().unwrap())
+        .direct_boot(true)
+        .metadata_path(&metadata_path)
+        .create_acpi_table(false)
+        .ovmf_version((2025, 2))
+        .build();
+
+    // Replace the bytes at the same path to catch stale firmware cached by path.
+    let first = machine
+        .measure_selected(MeasurementSelection::PLATFORM)
+        .unwrap();
+    std::fs::copy(&firmware_b, &firmware).unwrap();
+    let second = machine
+        .measure_selected(MeasurementSelection::PLATFORM)
+        .unwrap();
+    assert_ne!(first.mrtd, second.mrtd);
+    assert_ne!(first.rtmr0, second.rtmr0);
+
+    // Point the same machine at the original image and expect its original digests.
+    machine.firmware = firmware_a.to_str();
+    let third = machine
+        .measure_selected(MeasurementSelection::PLATFORM)
+        .unwrap();
+    assert_eq!(first.mrtd, third.mrtd);
+    assert_eq!(first.rtmr0, third.rtmr0);
+
+    // A missing file must fail the current call without preventing a successful retry.
+    machine.firmware = firmware.to_str();
+    std::fs::remove_file(&firmware).unwrap();
+    assert!(machine
+        .measure_selected(MeasurementSelection::PLATFORM)
+        .is_err());
+    std::fs::copy(&firmware_a, &firmware).unwrap();
+    let restored = machine
+        .measure_selected(MeasurementSelection::PLATFORM)
+        .unwrap();
+    assert_eq!(restored.mrtd, first.mrtd);
+    assert_eq!(restored.rtmr0, first.rtmr0);
+
+    machine.firmware = None;
+    for result in [machine.measure_mrtd(), machine.measure_rtmr0()] {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Firmware path is required for MRTD and RTMR0"
+        );
+    }
+}
+
+#[test]
+fn measure_selected_mrtd_and_rtmr1_matches_individual_digests() {
+    let fixture = fixtures_dir().join("canonical-defaults");
+    let expected: Expected = serde_json::from_reader(
+        std::fs::File::open(fixture.join("expected.json")).expect("read expected.json"),
+    )
+    .expect("parse expected.json");
+    let (config, metadata_path) = machine_for(&fixture);
+    let firmware = ovmf_path();
+
+    let directory = tempfile::tempdir().expect("create temporary runtime directory");
+    let kernel = directory.path().join("vmlinuz");
+    let initrd = directory.path().join("initrd.img");
+    std::fs::write(&kernel, pe_kernel::synthetic_pe_kernel()).expect("write synthetic kernel");
+    std::fs::write(&initrd, vec![0xab; 0x1000]).expect("write temporary initrd");
+
+    // Leave ACPI and OVMF version unset to verify MRTD + RTMR1 do not require RTMR0 or RTMR2 inputs.
+    let machine = Machine::builder()
+        .memory_size(config.memory_size().expect("memory_size"))
+        .firmware(firmware.to_str().unwrap())
+        .kernel(kernel.to_str().unwrap())
+        .initrd(initrd.to_str().unwrap())
+        .direct_boot(true)
+        .metadata_path(&metadata_path)
+        .create_acpi_table(false)
+        .qemu_release((9, 2))
+        .build();
+
+    let selected = machine
+        .measure_selected(MeasurementSelection {
+            mrtd: true,
+            rtmr0: false,
+            rtmr1: true,
+            rtmr2: false,
+        })
+        .unwrap();
+
+    assert_eq!(hex::encode(&selected.mrtd), expected.mrtd);
+    assert_eq!(selected.mrtd, machine.measure_mrtd().unwrap());
+    assert_eq!(selected.rtmr1.len(), 48);
+    assert_eq!(selected.rtmr1, machine.measure_rtmr1().unwrap());
+    assert!(selected.rtmr0.is_empty());
+    assert!(selected.rtmr2.is_empty());
+}
+
+#[test]
+fn measure_matches_all_selected_registers() {
+    let fixture = PlatformFixture::load(&fixtures_dir().join("canonical-defaults"));
+    let directory = tempfile::tempdir().expect("create temporary runtime directory");
+    let kernel = directory.path().join("vmlinuz");
+    let initrd = directory.path().join("initrd.img");
+    std::fs::write(&kernel, pe_kernel::synthetic_pe_kernel()).expect("write synthetic kernel");
+    std::fs::write(&initrd, b"test initrd").expect("write temporary initrd");
+
+    let mut machine = fixture.machine(None);
+    machine.kernel = Some(kernel.to_str().unwrap());
+    machine.initrd = Some(initrd.to_str().unwrap());
+    machine.qemu_release = Some((10, 2));
+
+    let measured = machine.measure().expect("measure all registers");
+    let selected = machine
+        .measure_selected(MeasurementSelection::ALL)
+        .expect("measure explicitly selected registers");
+
+    // Anchor platform digests to the fixture's captured expected values as well as comparing both APIs.
+    assert_eq!(hex::encode(&measured.mrtd), fixture.expected.mrtd);
+    assert_eq!(hex::encode(&measured.rtmr0), fixture.expected.rtmr0);
+
+    for (register, actual, expected) in [
+        ("MRTD", measured.mrtd, selected.mrtd),
+        ("RTMR0", measured.rtmr0, selected.rtmr0),
+        ("RTMR1", measured.rtmr1, selected.rtmr1),
+        ("RTMR2", measured.rtmr2, selected.rtmr2),
+    ] {
+        assert_eq!(actual.len(), 48, "{register} digest length");
+        assert_eq!(actual, expected, "{register} digest mismatch");
     }
 }
