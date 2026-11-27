@@ -3,7 +3,8 @@
 ## Scope
 Command-line tool and Rust library to calculate expected measurement of an Intel TDX guest VM for confidential computing.
 
-The `tdx-measure` tool takes a set of image binaries and platform config files as an input and outputs the corresponding TDX measurements. This makes it possible to exhaustively publish all images and config files that uniquely identify a TDX workload on a machine, making TD environments transparent and auditable.
+The `tdx-measure` tool takes a set of image binaries and platform config files as an input and outputs the corresponding TDX measurements.
+This makes it possible to exhaustively publish all images and config files that uniquely identify a TDX workload on a machine, making TD environments transparent and auditable.
 
 Currently, the tool is able to pre-calculate measurements for the boot chains from the Canonical's Intel TDX [repo](https://github.com/canonical/tdx) for Ubuntu 25.04, and from [Ubuntu's Intel TDX setup guide](https://ubuntu.com/server/docs/how-to/virtualisation/intel-tdx/) for Ubuntu 26.04.
 In particular, the measurement calculation was validated for TDs using Ubuntu 25.04 or Ubuntu 26.04 as guest OS running on the corresponding Ubuntu version as host OS.
@@ -186,17 +187,27 @@ Create `metadata.json` file with the below metadata:
   - `qemu` *(optional)*: Generic QEMU shape descriptor consumed by `--create-acpi-tables`.
     When present, the QEMU command is built from this block plus a minimal set of measurement-related core flags (`-smp ... -m ... -bios ... -nodefaults -vga none -nographic -no-reboot`).
     All fields except `machine` are passed verbatim; `machine` is normalized so `smm=off` and `pic=off` are present even when omitted.
-    When absent, the tool falls back to the Canonical direct-boot args (see Canonical's [`boot_direct.sh`](https://github.com/canonical/tdx/blob/a599cf54510ec81667cedfb183e4da9f96be536d/guest-tools/direct-boot/boot_direct.sh#L54-L68)). If your TD configuration does not match Canonical's, you need to provide the QEMU shape matching your TD configuration, otherwise the tool's `RTMR[0]` prediction will not match the value measured by a real TD.
+    When absent, the tool falls back to the Canonical direct-boot args (see Canonical's [`boot_direct.sh`](https://github.com/canonical/tdx/blob/a599cf54510ec81667cedfb183e4da9f96be536d/guest-tools/direct-boot/boot_direct.sh#L54-L68)).
+    If your TD configuration does not match Canonical's, you need to provide the QEMU shape matching your TD configuration, otherwise the tool's `RTMR[0]` prediction will not match the value measured by a real TD.
     Fields:
-    - `machine` *(required when block is present)*: value passed to `-machine`, with `smm=off` and `pic=off` appended when omitted. When duplicates exist, QEMU last-wins semantics apply: only the final value of each flag is checked, so `smm=on,smm=off` is accepted (effective value `off`) while `smm=off,smm=on` is rejected (effective value `on`). Example: `"q35,kernel_irqchip=split,memory-backend=mem0"`.
-    - `cpu` *(optional, default `"host"`)*: value passed verbatim to `-cpu`. Use a named model with an explicit `phys-bits=N` (e.g. `"Skylake-Server,phys-bits=46"`) to make the run independent of the host CPU.
-    - `accel` *(optional, default `"kvm"`)*: value passed verbatim to `-accel`. Use `"tcg"` to skip KVM (CI runners without `/dev/kvm`, ARM hosts via x86 emulation, …).
+    - `machine` *(required when block is present)*: value passed to `-machine`, with `smm=off` and `pic=off` appended when omitted.
+      When duplicates exist, QEMU last-wins semantics apply: only the final value of each flag is checked, so `smm=on,smm=off` is accepted (effective value `off`) while `smm=off,smm=on` is rejected (effective value `on`).
+      Example: `"q35,kernel_irqchip=split,memory-backend=mem0"`.
+    - `cpu` *(optional, default `"host"`)*: value passed verbatim to `-cpu`.
+      Use a named model with an explicit `phys-bits=N` (e.g. `"Skylake-Server,phys-bits=46"`) to make the run independent of the host CPU.
+    - `accel` *(optional, default `"kvm"`)*: value passed verbatim to `-accel`.
+      Use `"tcg"` to skip KVM (CI runners without `/dev/kvm`, ARM hosts via x86 emulation, …).
     - `globals`: list of strings, each emitted as `-global <value>`.
     - `objects`: list of strings, each emitted as `-object <value>`.
     - `netdevs`: list of strings, each emitted as `-netdev <value>`.
-    - `devices`: list of strings, each emitted as `-device <value>`. **Order is part of the API contract**: QEMU's PCI auto-slot assignment iterates `-device` arguments in command-line order and picks the lowest free slot, so `devices` must be authored in the same order as the reference launch you are mirroring. A `slot=N` argument on a `pcie-root-port` is only a hint and shifts if the slot is already taken by an earlier auto-assigned device. Order within `globals` / `objects` / `netdevs` / `fw_cfg` does not influence the ACPI tables.
+    - `devices`: list of strings, each emitted as `-device <value>`.
+      **Order is part of the API contract**: QEMU's PCI auto-slot assignment iterates `-device` arguments in command-line order and picks the lowest free slot, so `devices` must be authored in the same order as the reference launch you are mirroring.
+      A `slot=N` argument on a `pcie-root-port` is only a hint and shifts if the slot is already taken by an earlier auto-assigned device.
+      Order within `globals` / `objects` / `netdevs` / `fw_cfg` does not influence the ACPI tables.
     - `fw_cfg`: list of strings, each emitted as `-fw_cfg <value>`.
-    - `serial` *(optional)*: value passed to `-serial`. When omitted, no `-serial` flag is emitted. **Only `"stdio"` is currently supported**; the field is rejected at parse time if set to anything else.
+    - `serial` *(optional)*: value passed to `-serial`.
+      When omitted, no `-serial` flag is emitted.
+      **Only `"stdio"` is currently supported**; the field is rejected at parse time if set to anything else.
 
 - `direct`: Direct boot specific configuration used to compute RTMR[1] and RTMR[2]
   - `kernel`: Path to file (e.g., `vmlinuz`) of kernel image, which will be directly loaded and executed by OVMF.
@@ -317,7 +328,8 @@ Create `metadata.json` file with the below metadata:
 
 ### Transcript
 
-The transcript flag makes it possible to generate a human-readable transcript from the different binary configuration files. The command line tool `iasl` needs to be installed in order to disassembled the ACPI tables and include its representation in the transcript.
+The transcript flag makes it possible to generate a human-readable transcript from the different binary configuration files.
+The command line tool `iasl` needs to be installed in order to disassembled the ACPI tables and include its representation in the transcript.
 Transcripts include ACPI and boot-variable details only when RTMR0 is selected, and the command line and indirect-boot MOK/SBAT details only when RTMR2 is selected.
 `indirect.sbat_level` is optional and is used only for the transcript, not for measurement.
 MRTD-only and RTMR1-only transcripts contain the transcript header without unrelated metadata sections.
@@ -418,7 +430,8 @@ cargo install --path cli
 Canonical repo offer two boot options:
 
 1) Direct Boot:
-With this method, `OVMF` (the TDVF or virtual firmware) directly boots the kernel image. In this mode, the `kernel`, `initrd` and the kernel `cmdline` are directly supplied to `qemu`.
+With this method, `OVMF` (the TDVF or virtual firmware) directly boots the kernel image.
+In this mode, the `kernel`, `initrd` and the kernel `cmdline` are directly supplied to `qemu`.
 
 2) Indirect Boot:
 With this method, `tdvirsh` is used to run TDs, the boot chain is more complex and involves `OVMF`, a `SHIM`, `Grub`, and finally the `kernel`+`initrd` image.
@@ -431,7 +444,8 @@ The first one, `MRTD`, represent the measurements for the TD virtual firmware bi
 
 Three other runtime measurement registers (`RTMR`) correspond to different boot stages and vary depending on the boot chain.
 
-`RTMR[0]` contains firmware configuration and platform specific measurements. This includes hashes of:
+`RTMR[0]` contains firmware configuration and platform specific measurements.
+This includes hashes of:
 - The TD HOB which mostly contains a description of the memory accessible to the TD.
 - TDX configuration values.
 - Various Secure Boot variables.
@@ -439,7 +453,8 @@ Three other runtime measurement registers (`RTMR`) correspond to different boot 
 - Boot variables (BootOrder and others).
 - [for indirect boot only] [SbatLevel](https://github.com/rhboot/shim/blob/main/SbatLevel_Variable.txt) variable.
 
-`RTMR[1]` contains measurements of the `kernel` for direct boot. For indirect boot, it contains measurement for the bootchain a.k.a. `gpt` (GUID Partition Table), `shim`, and `grub`.
+`RTMR[1]` contains measurements of the `kernel` for direct boot.
+For indirect boot, it contains measurement for the bootchain a.k.a. `gpt` (GUID Partition Table), `shim`, and `grub`.
 For direct boot, the QEMU and OVMF versions determine whether `RTMR[1]` reflects the original kernel or the kernel with QEMU's setup-header patch.
 QEMU 10.0 [makes the unpatched kernel available as `etc/boot/kernel`](https://gitlab.com/qemu-project/qemu/-/commit/f2594d928444), but OVMF only [prefers that copy starting with upstream 2025.02](https://github.com/tianocore/edk2/commit/20df7c42bd44).
 QEMU 10.2 [stops patching the traditional kernel blob for confidential guests](https://gitlab.com/qemu-project/qemu/-/commit/a7542a38f399), so the OVMF version no longer matters for this choice.
@@ -453,7 +468,8 @@ The following table summarizes the patching rules:
 | 10.0 or 10.1 | Upstream 2025.02 or later | Unpatched |
 | 10.2 or later | Any | Unpatched |
 
-`RTMR[2]` contains measurements of the kernel `cmdline` and `initrd` for direct boot. For indirect boot, it also contains the measurements of machine owner key [(MOK) variables](https://github.com/rhboot/shim/blob/main/MokVars.txt).
+`RTMR[2]` contains measurements of the kernel `cmdline` and `initrd` for direct boot.
+For indirect boot, it also contains the measurements of machine owner key [(MOK) variables](https://github.com/rhboot/shim/blob/main/MokVars.txt).
 
 ### Known Limitations
 

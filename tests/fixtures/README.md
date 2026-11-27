@@ -1,10 +1,8 @@
 # tdx-measure test fixtures
 
-Each subdirectory here is one self-contained test fixture covering a different
-QEMU shape. The integration tests at `tests/parse.rs` walk every directory and
-re-run the measurement pipeline against the bytes inside. The (slower, gated)
-tests at `tests/regen.rs` additionally drive `--create-acpi-tables` end-to-end
-to make sure the dumper still produces those exact bytes.
+Each subdirectory here is one self-contained test fixture covering a different QEMU shape.
+The integration tests at `tests/parse.rs` walk every directory and re-run the measurement pipeline against the bytes inside.
+The (slower, gated) tests at `tests/regen.rs` additionally drive `--create-acpi-tables` end-to-end to make sure the dumper still produces those exact bytes.
 
 ## On-disk layout
 
@@ -50,28 +48,19 @@ Upstream OVMF only measures the SMBIOS table into RTMR0 from `edk2-stable202505`
 
 The direct-boot kernel `tests/fixtures/direct-boot-kernel/vmlinuz` (Ubuntu's signed `vmlinuz-6.17.0-40-generic`) is downloaded by `tests/fetch_kernel.sh` from the pinned Ubuntu package and is not committed either; `tests/direct_boot_rtmr1.rs` checks its RTMR1 against independently verified digests.
 
-`acpi_tables.bin` and `expected.json` are the captured ground truth. They
-should change only when the underlying QEMU pin in `src/acpi.rs` changes, or
-when the fixture's `metadata.json` shape changes (in which case re-run
-`tests/regen_fixtures.sh` to refresh both).
+`acpi_tables.bin` and `expected.json` are the captured ground truth.
+They should change only when the underlying QEMU pin in `src/acpi.rs` changes, or when the fixture's `metadata.json` shape changes (in which case re-run `tests/regen_fixtures.sh` to refresh both).
 
 ## Current shapes
 
-The fixtures fall into two flavours depending on where the ground-truth bytes
-in `acpi_tables.bin` came from:
+The fixtures fall into two flavours depending on where the ground-truth bytes in `acpi_tables.bin` came from:
 
-- **tool-generated** — `acpi_tables.bin` is what `tdx-measure --create-acpi-tables`
-  produced for the configuration in `metadata.json`. The parse test catches
-  measurement-pipeline drift (different RTMR0 from the same input bytes); the
-  regen test catches dumper self-inconsistency. Both fixtures here move
-  together if the dumper has a latent bug, so they don't prove correctness
-  against an external oracle.
+- **tool-generated** — `acpi_tables.bin` is what `tdx-measure --create-acpi-tables` produced for the configuration in `metadata.json`.
+  The parse test catches measurement-pipeline drift (different RTMR0 from the same input bytes); the regen test catches dumper self-inconsistency.
+  Both fixtures here move together if the dumper has a latent bug, so they don't prove correctness against an external oracle.
 
-- **runtime-captured** — `acpi_tables.bin` was extracted from a live TD via
-  the in-guest `extract_config_files.py` script (reads
-  `/sys/firmware/qemu_fw_cfg/by_name/etc/acpi/tables/raw`). These bytes are
-  what the firmware actually saw; the regen test against them proves that the
-  patched-QEMU dumper produces the same output as a runtime TD would.
+- **runtime-captured** — `acpi_tables.bin` was extracted from a live TD via the in-guest `extract_config_files.py` script (reads `/sys/firmware/qemu_fw_cfg/by_name/etc/acpi/tables/raw`).
+  These bytes are what the firmware actually saw; the regen test against them proves that the patched-QEMU dumper produces the same output as a runtime TD would.
 
 | Fixture | Source | Coverage |
 |---|---|---|
@@ -81,15 +70,10 @@ in `acpi_tables.bin` came from:
 | `upstream-edk2-202502` | runtime-captured | Bytes extracted from a live Intel TDX guest (32 vCPU / 16 GiB, q35 with `kernel_irqchip=split`) booted with `-bios OVMF-edk2-stable202502.fd`; see `SOURCE-OF-TRUTH.md` for the exact QEMU command. `acpi_tables.bin` was extracted in-guest via `extract_config_files.py`. Exercises MRTD/CFV measurement against a real OVMF binary built from upstream EDK2. |
 | `upstream-edk2-202505` | runtime-captured | Bytes extracted from a live Intel TDX guest (32 vCPU / 16 GiB, q35 with `kernel_irqchip=split`) booted with `-bios OVMF-edk2-stable202505.fd`; see `SOURCE-OF-TRUTH.md` for the exact QEMU command. `acpi_tables.bin` and `smbios_tables.bin` were both extracted in-guest via `extract_config_files.py`. `edk2-stable202505` is the first upstream release that measures the SMBIOS table into RTMR0, registers two direct-boot entries (`Boot0000` BootManagerMenuApp + `Boot0001` EFI Firmware Setup) instead of one, and measures the fw_cfg `BootMenu`/`bootorder` items into RTMR0, so this fixture is the only one exercising all three of those measurement paths for direct boot. |
 
-Adding a new tool-generated fixture: `mkdir tests/fixtures/<name>/` + a new
-`metadata.json`, then `tests/regen_fixtures.sh` populates the rest.
+Adding a new tool-generated fixture: `mkdir tests/fixtures/<name>/` + a new `metadata.json`, then `tests/regen_fixtures.sh` populates the rest.
 
-Adding a new runtime-captured fixture: drop in the externally-extracted
-`acpi_tables.bin` first, then write `metadata.json` describing the QEMU shape
-that produced it. `tests/regen_fixtures.sh` will then verify the dumper's
-round-trip on it (i.e. the regen output must equal the externally-captured
-bytes); if you change the dumper and the runtime-captured fixture starts
-failing, that's the dumper drifting from real-TD behaviour.
+Adding a new runtime-captured fixture: drop in the externally-extracted `acpi_tables.bin` first, then write `metadata.json` describing the QEMU shape that produced it.
+`tests/regen_fixtures.sh` will then verify the dumper's round-trip on it (i.e. the regen output must equal the externally-captured bytes); if you change the dumper and the runtime-captured fixture starts failing, that's the dumper drifting from real-TD behaviour.
 
 ## Refresh / setup
 
