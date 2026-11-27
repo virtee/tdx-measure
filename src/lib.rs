@@ -285,6 +285,7 @@ where
 
 /// Direct boot specific information
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DirectBoot {
     pub kernel: Option<String>,
     pub initrd: Option<String>,
@@ -544,6 +545,17 @@ mod tests {
         ).expect("deserialize with smbios");
         assert_eq!(with.smbios.as_deref(), Some("smbios_tables.bin"));
     }
+
+    #[test]
+    fn direct_boot_rejects_unknown_fields() {
+        let error = serde_json::from_str::<ImageConfig>(
+            r#"{"direct":{"kernal":"vmlinuz","initrd":"initrd.img"}}"#,
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("unknown field `kernal`"));
+    }
+
     #[test]
     fn parses_qemu_versions_with_epoch() {
         assert_eq!(

@@ -209,7 +209,8 @@ Create `metadata.json` file with the below metadata:
       When omitted, no `-serial` flag is emitted.
       **Only `"stdio"` is currently supported**; the field is rejected at parse time if set to anything else.
 
-- `direct`: Direct boot specific configuration used to compute RTMR[1] and RTMR[2]
+- `direct`: Direct boot specific configuration used to compute RTMR[1] and RTMR[2].
+  The following list is complete; any other key causes a metadata parse error.
   - `kernel`: Path to file (e.g., `vmlinuz`) of kernel image, which will be directly loaded and executed by OVMF.
     - **Ubuntu 25.04**: The file can be obtained by following [these instructions](https://github.com/canonical/tdx/tree/main/guest-tools/direct-boot#prerequisites).
     - **Ubuntu 26.04**: Download the TD guest cloud image and extract the kernel and initrd from it:
