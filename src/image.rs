@@ -28,6 +28,8 @@ const FALLBACK_PATH: &str = "/boot/efi/EFI/BOOT/fbx64.efi";
 const FALLBACK_CSV_PATH: &str = "/boot/efi/EFI/ubuntu/BOOTX64.CSV";
 /// The installed shim, relative to the directory of `FALLBACK_CSV_PATH`.
 const INSTALLED_SHIM: &str = "shimx64.efi";
+/// Where the ESP is mounted in the guest filesystem.
+pub(crate) const ESP_PATH: &str = "/boot/efi";
 /// Where OVMF without Secure Boot support saves the UEFI variables, including the boot options, on the ESP.
 const NV_VARS_PATH: &str = "/boot/efi/NvVars";
 /// Identifies the guest OS, see os-release(5).
@@ -90,7 +92,7 @@ impl BootDisk<'_> {
     }
 
     /// Reads a file, given its absolute path in the guest filesystem.
-    fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+    pub(crate) fn read_file(&self, path: &str) -> Result<Vec<u8>> {
         match *self {
             BootDisk::Qcow2(qcow2_path) => guestfish_download(qcow2_path, path),
             BootDisk::Local { root, .. } => Ok(fs_err::read(Self::local_path(root, path)?)?),
@@ -100,7 +102,7 @@ impl BootDisk<'_> {
     /// Returns whether a regular file exists, given its absolute path in the guest filesystem.
     fn is_file(&self, path: &str) -> Result<bool> {
         match *self {
-            BootDisk::Qcow2(qcow2_path) => guestfish_is_file(qcow2_path, path),
+            BootDisk::Qcow2(qcow2_path) => guestfish_test(qcow2_path, "is-file", path),
             BootDisk::Local { root, .. } => Ok(Self::local_path(root, path)?.is_file()),
         }
     }
@@ -128,6 +130,14 @@ impl BootDisk<'_> {
                 }
                 Ok(entries)
             }
+        }
+    }
+
+    /// Returns whether a directory exists, given its absolute path in the guest filesystem.
+    pub(crate) fn is_dir(&self, path: &str) -> Result<bool> {
+        match *self {
+            BootDisk::Qcow2(qcow2_path) => guestfish_test(qcow2_path, "is-dir", path),
+            BootDisk::Local { root, .. } => Ok(Self::local_path(root, path)?.is_dir()),
         }
     }
 
@@ -247,10 +257,10 @@ fn guestfish_pread_device(qcow2_path: &str, offset: u64, len: usize) -> Result<V
     guestfish_pread_device_with("guestfish", qcow2_path, offset, len)
 }
 
-/// Returns whether a regular file exists in the disk image
-fn guestfish_is_file(qcow2_path: &str, path: &str) -> Result<bool> {
+/// Runs a boolean guestfish predicate (`is-file`, `is-dir`) against a path in the disk image.
+fn guestfish_test(qcow2_path: &str, test: &str, path: &str) -> Result<bool> {
     let output = Command::new("guestfish")
-        .args(["--ro", "-a", qcow2_path, "-i", "is-file", path])
+        .args(["--ro", "-a", qcow2_path, "-i", test, path])
         .output()
         .with_context(|| format!("Failed to check for {path}"))?;
     if !output.status.success() {
@@ -262,7 +272,7 @@ fn guestfish_is_file(qcow2_path: &str, path: &str) -> Result<bool> {
     match String::from_utf8_lossy(&output.stdout).trim() {
         "true" => Ok(true),
         "false" => Ok(false),
-        other => bail!("Unexpected guestfish is-file output for {path}: {other}"),
+        other => bail!("Unexpected guestfish {test} output for {path}: {other}"),
     }
 }
 
@@ -523,7 +533,7 @@ fn extract_gpt_event_data_from(
 }
 
 /// Extracts GPT event data in the format used by EV_EFI_GPT_EVENT.
-fn extract_gpt_event_data(disk: &BootDisk) -> Result<Vec<u8>> {
+pub(crate) fn extract_gpt_event_data(disk: &BootDisk) -> Result<Vec<u8>> {
     extract_gpt_event_data_from(disk.block_size()?, |offset, len| {
         disk.read_device(offset, len)
     })

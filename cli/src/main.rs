@@ -16,7 +16,9 @@ use tdx_measure::{
 };
 
 mod transcript;
+#[cfg(test)]
 use transcript::generate_transcript;
+use transcript::generate_transcript_with_machine;
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
@@ -101,6 +103,7 @@ struct Cli {
 enum CliBootMode {
     Direct,
     Indirect,
+    Uki,
 }
 
 /// Converts a CLI `--boot-mode` value into the library `BootMode`.
@@ -109,6 +112,7 @@ impl From<CliBootMode> for BootMode {
         match mode {
             CliBootMode::Direct => Self::Direct,
             CliBootMode::Indirect => Self::Indirect,
+            CliBootMode::Uki => Self::Uki,
         }
     }
 }
@@ -754,7 +758,8 @@ fn validate_rtmr0_inputs(
                 });
             }
         }
-        BootMode::Indirect => {
+        // OVMF measures the captured BootOrder and Boot#### variables on indirect and UKI boot.
+        BootMode::Indirect | BootMode::Uki => {
             inputs.extend([
                 InputRequirement {
                     field: "boot_config.boot_order",
@@ -768,25 +773,27 @@ fn validate_rtmr0_inputs(
                 },
             ]);
 
-            // RTMR0 checks the guest OS on a given boot disk, so the disk must be readable.
-            let has_boot_disk = [paths.qcow2.as_deref(), paths.disk.as_deref()]
-                .into_iter()
-                .flatten()
-                .any(|path| !path.is_empty());
-            if has_boot_disk {
-                inputs.extend(boot_disk_requirements(paths));
-            }
-            // A given BootCurrent capture tells the shim fallback, unless shim_fallback overrides it.
-            let boot_current = paths
-                .boot_current
-                .as_deref()
-                .filter(|path| !path.is_empty());
-            if let (None, Some(boot_current)) = (paths.shim_fallback, boot_current) {
-                inputs.push(InputRequirement {
-                    field: "indirect.boot_current",
-                    value: Some(boot_current),
-                    kind: RequirementKind::File,
-                });
+            if boot_mode.is_indirect() {
+                // RTMR0 checks the guest OS on a given boot disk, so the disk must be readable.
+                let has_boot_disk = [paths.qcow2.as_deref(), paths.disk.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|path| !path.is_empty());
+                if has_boot_disk {
+                    inputs.extend(boot_disk_requirements(paths, BootDiskSection::Indirect));
+                }
+                // A given BootCurrent capture tells the shim fallback, unless shim_fallback overrides it.
+                let boot_current = paths
+                    .boot_current
+                    .as_deref()
+                    .filter(|path| !path.is_empty());
+                if let (None, Some(boot_current)) = (paths.shim_fallback, boot_current) {
+                    inputs.push(InputRequirement {
+                        field: "indirect.boot_current",
+                        value: Some(boot_current),
+                        kind: RequirementKind::File,
+                    });
+                }
             }
         }
     }
@@ -905,9 +912,16 @@ fn validate_rtmr1_inputs(paths: &ResolvedBootInputs, boot_mode: BootMode, error_
             validate_requirements("RTMR1 in direct boot", &inputs, error_msgs);
         }
         BootMode::Indirect => {
-            let mut inputs = boot_disk_requirements(paths);
+            let mut inputs = boot_disk_requirements(paths, BootDiskSection::Indirect);
             inputs.extend(shim_fallback_requirements(paths));
             validate_requirements("RTMR1 in indirect boot", &inputs, error_msgs);
+        }
+        BootMode::Uki => {
+            validate_requirements(
+                "RTMR1 in UKI boot",
+                &boot_disk_requirements(paths, BootDiskSection::Uki),
+                error_msgs,
+            );
         }
     }
 }
@@ -926,18 +940,25 @@ fn is_block_device(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-/// Returns the requirements for the boot disk of indirect boot: `indirect.disk` and its optional `indirect.rootfs` inside the TD, `indirect.qcow2` otherwise.
-fn boot_disk_requirements(paths: &ResolvedBootInputs) -> Vec<InputRequirement<'_>> {
+/// Returns the requirements for the boot disk of indirect or UKI boot (`section`): the `disk` and its optional `rootfs` inside the TD, the `qcow2` otherwise.
+fn boot_disk_requirements(
+    paths: &ResolvedBootInputs,
+    section: BootDiskSection,
+) -> Vec<InputRequirement<'_>> {
+    let [qcow2_field, disk_field, rootfs_field] = match section {
+        BootDiskSection::Indirect => ["indirect.qcow2", "indirect.disk", "indirect.rootfs"],
+        BootDiskSection::Uki => ["uki.qcow2", "uki.disk", "uki.rootfs"],
+    };
     match paths.disk.as_deref().filter(|disk| !disk.is_empty()) {
         Some(disk) => {
             let mut inputs = vec![InputRequirement {
-                field: "indirect.disk",
+                field: disk_field,
                 value: Some(disk),
                 kind: RequirementKind::Device,
             }];
             if let Some(rootfs) = paths.rootfs.as_deref().filter(|rootfs| !rootfs.is_empty()) {
                 inputs.push(InputRequirement {
-                    field: "indirect.rootfs",
+                    field: rootfs_field,
                     value: Some(rootfs),
                     kind: RequirementKind::Directory,
                 });
@@ -945,11 +966,18 @@ fn boot_disk_requirements(paths: &ResolvedBootInputs) -> Vec<InputRequirement<'_
             inputs
         }
         None => vec![InputRequirement {
-            field: "indirect.qcow2",
+            field: qcow2_field,
             value: paths.qcow2.as_deref(),
             kind: RequirementKind::File,
         }],
     }
+}
+
+/// The `metadata.json` section that holds the boot disk.
+#[derive(Clone, Copy)]
+enum BootDiskSection {
+    Indirect,
+    Uki,
 }
 
 /// Validates metadata inputs required to compute RTMR2 for the selected boot mode.
@@ -975,7 +1003,7 @@ fn validate_rtmr2_inputs(paths: &ResolvedBootInputs, boot_mode: BootMode, error_
                 value: paths.cmdline.as_deref(),
                 kind: RequirementKind::NonEmpty,
             }];
-            inputs.extend(boot_disk_requirements(paths));
+            inputs.extend(boot_disk_requirements(paths, BootDiskSection::Indirect));
             inputs.extend([
                 InputRequirement {
                     field: "indirect.mok_list",
@@ -995,6 +1023,14 @@ fn validate_rtmr2_inputs(paths: &ResolvedBootInputs, boot_mode: BootMode, error_
             ]);
             inputs.extend(shim_fallback_requirements(paths));
             validate_requirements("RTMR2 in indirect boot", &inputs, error_msgs);
+        }
+        // The kernel, the initrd and the command line come from the UKI on the boot disk.
+        BootMode::Uki => {
+            validate_requirements(
+                "RTMR2 in UKI boot",
+                &boot_disk_requirements(paths, BootDiskSection::Uki),
+                error_msgs,
+            );
         }
     }
 }
@@ -1019,6 +1055,7 @@ fn prepare_measurement_inputs<'a>(
     let boot_mode = match config.boot_mode {
         Some(mode) => mode.into(),
         None if image_config.indirect_boot().is_some() => BootMode::Indirect,
+        None if image_config.uki_boot().is_some() => BootMode::Uki,
         None => BootMode::Direct,
     };
 
@@ -1028,15 +1065,21 @@ fn prepare_measurement_inputs<'a>(
             boot_mode,
             image_config.direct_boot(),
             image_config.indirect_boot(),
+            image_config.uki_boot(),
         ) {
-            (BootMode::Direct, None, _) => {
+            (BootMode::Direct, None, _, _) => {
                 return Err(anyhow!(
                     "Direct boot mode specified but no direct boot configuration found in JSON"
                 ))
             }
-            (BootMode::Indirect, _, None) => {
+            (BootMode::Indirect, _, None, _) => {
                 return Err(anyhow!(
                     "Indirect boot mode specified but no indirect boot configuration found in JSON"
+                ))
+            }
+            (BootMode::Uki, _, _, None) => {
+                return Err(anyhow!(
+                    "UKI boot mode specified but no uki boot configuration found in JSON"
                 ))
             }
             _ => {}
@@ -1115,10 +1158,16 @@ fn prepare_measurement_inputs<'a>(
         }
 
         // Validate that --create-acpi-tables is only used with direct boot.
-        if boot_mode.is_indirect() {
-            return Err(anyhow!(
-                "--create-acpi-tables is not valid with indirect boot"
-            ));
+        match boot_mode {
+            BootMode::Direct => {}
+            BootMode::Indirect => {
+                return Err(anyhow!(
+                    "--create-acpi-tables is not valid with indirect boot"
+                ))
+            }
+            BootMode::Uki => {
+                return Err(anyhow!("--create-acpi-tables is not valid with UKI boot"))
+            }
         }
         // Validate that --create-acpi-tables is only used with a supported distribution or both --qemu-source and --qemu-base-image.
         if distribution.is_none() && (qemu_source.is_none() || qemu_base_image.is_none()) {
@@ -1264,6 +1313,7 @@ fn prepare_measurement_inputs<'a>(
 }
 
 /// Builds the `Machine` from prepared inputs and computes the selected TDX measurements.
+#[cfg(test)]
 fn compute_measurements(inputs: &PreparedInputs<'_>) -> Result<TdxMeasurements> {
     // Calculate selected measurements.
     prepared_machine(inputs).measure_selected(inputs.selection)
@@ -1354,11 +1404,12 @@ fn main() -> Result<()> {
         serde_json::from_str(&metadata).context("Failed to parse image metadata")?;
 
     let inputs = prepare_measurement_inputs(&cli, &image_config, resolve_qemu_archive_version)?;
-    let measurements = compute_measurements(&inputs)?;
+    let machine = prepared_machine(&inputs);
+    let measurements = machine.measure_selected(inputs.selection)?;
 
     // Generate transcript (if requested).
     if let Some(transcript_path) = inputs.output.transcript {
-        generate_transcript(transcript_path, &inputs)?;
+        generate_transcript_with_machine(transcript_path, &inputs, &machine)?;
     }
 
     // Output results
@@ -3315,7 +3366,7 @@ mod tests {
             (
                 serde_json::json!({"direct": {}, "indirect": {}}),
                 vec!["--measurements", "mrtd"],
-                "Cannot specify both direct and indirect boot",
+                "Specify only one of direct, indirect and uki boot",
             ),
             (
                 serde_json::json!({}),
@@ -3332,6 +3383,11 @@ mod tests {
                 vec!["--measurements", "rtmr2", "--boot-mode", "indirect"],
                 "Indirect boot mode specified but no indirect boot configuration found",
             ),
+            (
+                serde_json::json!({"direct": {}}),
+                vec!["--measurements", "rtmr2", "--boot-mode", "uki"],
+                "UKI boot mode specified but no uki boot configuration found",
+            ),
         ] {
             let error = validate_metadata(metadata, &flags)
                 .err()
@@ -3343,6 +3399,7 @@ mod tests {
         for (metadata, value, expected) in [
             ("indirect", "direct", BootMode::Direct),
             ("direct", "indirect", BootMode::Indirect),
+            ("direct", "uki", BootMode::Uki),
         ] {
             with_prepared_inputs(
                 serde_json::json!({"boot_config": {"bios": file}, (metadata): {}}),
@@ -3491,6 +3548,9 @@ mod tests {
             (BootMode::Indirect, "rtmr2", "indirect", "mok_list"),
             (BootMode::Indirect, "rtmr2", "indirect", "mok_list_trusted"),
             (BootMode::Indirect, "rtmr2", "indirect", "mok_list_x"),
+            (BootMode::Uki, "rtmr0", "boot_config", "boot_order"),
+            (BootMode::Uki, "rtmr1", "uki", "qcow2"),
+            (BootMode::Uki, "rtmr2", "uki", "qcow2"),
         ] {
             for (invalid, expected_reason) in [
                 (serde_json::json!(""), "must not be empty"),
@@ -3513,6 +3573,9 @@ mod tests {
                             "qcow2": file, "cmdline": "console=ttyS0",
                             "mok_list": file, "mok_list_trusted": file, "mok_list_x": file
                         });
+                    }
+                    BootMode::Uki => {
+                        metadata["uki"] = serde_json::json!({"qcow2": file});
                     }
                 }
                 metadata[section][field] = invalid.clone();

@@ -9,11 +9,12 @@ use crate::image::BootDisk;
 use crate::tdvf::{
     boot_current_starts_fallback, ovmf_measures_separator_in_rtmr0, page_add_order, Tdvf,
 };
-use crate::{image, kernel, TdxMeasurements};
+use crate::{image, kernel, uki, TdxMeasurements};
 use anyhow::{bail, ensure, Context, Result};
 use fs_err as fs;
 use log::{debug, info, warn};
 use std::path::Path;
+use std::sync::Mutex;
 
 /// Why shim fallback detection without Secure Boot support needs the disk image.
 const NV_VARS_NEED_DISK: &str = "The firmware lacks Secure Boot support, so whether shim boots through its \
@@ -70,6 +71,8 @@ pub enum BootMode {
     Direct,
     /// Indirect boot through UEFI firmware and bootloader in a QCOW2 disk image.
     Indirect,
+    /// Boot through a Unified Kernel Image (systemd-stub) that OVMF starts from the boot disk.
+    Uki,
 }
 
 impl BootMode {
@@ -81,6 +84,11 @@ impl BootMode {
     /// Returns `true` if the guest boots indirectly.
     pub const fn is_indirect(self) -> bool {
         matches!(self, Self::Indirect)
+    }
+
+    /// Returns `true` if the guest boots through a Unified Kernel Image.
+    pub const fn is_uki(self) -> bool {
+        matches!(self, Self::Uki)
     }
 }
 
@@ -118,6 +126,29 @@ pub struct Machine<'a> {
     pub qemu_release: Option<(u32, u32)>,
     pub qemu_pkg: Option<QemuPkg<'a>>,
     pub ovmf_version: Option<(u16, u8)>,
+    /// Cached UKI metadata populated during measurement so callers (e.g. `--transcript`) do not re-read the disk.
+    /// `Mutex` keeps `Machine` `Sync` while allowing each measurement or boot-disk change to refresh the cache.
+    #[builder(skip)]
+    pub(crate) uki_info: Mutex<Option<(UkiCacheKey, uki::UkiInfo)>>,
+}
+
+/// Identifies the boot disk a cached [`uki::UkiInfo`] came from so mutating `qcow2`/`disk`/`rootfs` invalidates it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UkiCacheKey {
+    Qcow2(String),
+    Local { device: String, root: String },
+}
+
+impl UkiCacheKey {
+    fn from_disk(disk: &BootDisk<'_>) -> Self {
+        match disk {
+            BootDisk::Qcow2(path) => Self::Qcow2((*path).to_string()),
+            BootDisk::Local { device, root } => Self::Local {
+                device: (*device).to_string(),
+                root: (*root).to_string(),
+            },
+        }
+    }
 }
 
 /// Validated runtime inputs required to compute RTMR1.
@@ -262,6 +293,20 @@ impl Machine<'_> {
                     .context("Failed to measure RTMR0")?;
             }
         }
+        if self.boot_mode.is_uki() {
+            if selection.rtmr1 {
+                self.boot_disk().context("Failed to measure RTMR1")?;
+            }
+            if selection.rtmr2 {
+                self.boot_disk().context("Failed to measure RTMR2")?;
+            }
+            if selection.rtmr1 || selection.rtmr2 {
+                // RTMR1 and RTMR2 of UKI boot come from the same UKI, so read it once and compute only the requested registers.
+                self.measure_uki_rtmrs(selection.rtmr1, selection.rtmr2, &mut measurements)
+                    .context("Failed to measure the UKI")?;
+            }
+            return Ok(measurements);
+        }
         let rtmr1_inputs = selection
             .rtmr1
             .then(|| self.rtmr1_inputs())
@@ -323,6 +368,16 @@ impl Machine<'_> {
     /// Direct boot with QEMU 10.0 or 10.1 requires the OVMF version to select the measured kernel.
     /// For a patched direct-boot kernel, supplying an initrd requires `memory_size` to calculate its placement address.
     pub fn measure_rtmr1(&self) -> Result<Vec<u8>> {
+        if self.boot_mode.is_uki() {
+            let mut measurements = TdxMeasurements {
+                mrtd: vec![],
+                rtmr0: vec![],
+                rtmr1: vec![],
+                rtmr2: vec![],
+            };
+            self.measure_uki_rtmrs(true, false, &mut measurements)?;
+            return Ok(measurements.rtmr1);
+        }
         let inputs = self.rtmr1_inputs()?;
         self.ensure_ovmf_version_for_separator()?;
         let prepared = self.prepare_indirect_boot(None)?;
@@ -335,6 +390,16 @@ impl Machine<'_> {
 
     /// Computes RTMR2 for the configured boot mode.
     pub fn measure_rtmr2(&self) -> Result<Vec<u8>> {
+        if self.boot_mode.is_uki() {
+            let mut measurements = TdxMeasurements {
+                mrtd: vec![],
+                rtmr0: vec![],
+                rtmr1: vec![],
+                rtmr2: vec![],
+            };
+            self.measure_uki_rtmrs(false, true, &mut measurements)?;
+            return Ok(measurements.rtmr2);
+        }
         let inputs = self.rtmr2_inputs()?;
         let prepared = self.prepare_indirect_boot(None)?;
         inputs.measure(prepared.shim_fallback)
@@ -370,6 +435,7 @@ impl Machine<'_> {
             BootMode::Indirect => Ok(Rtmr1Inputs::Indirect {
                 disk: self.boot_disk()?,
             }),
+            BootMode::Uki => unreachable!("UKI RTMR1 is handled by measure_uki_rtmrs"),
         }
     }
 
@@ -408,6 +474,7 @@ impl Machine<'_> {
                     mok_list_x: mok_list_x_path,
                 })
             }
+            BootMode::Uki => unreachable!("UKI RTMR2 is handled by measure_uki_rtmrs"),
         }
     }
 
@@ -461,8 +528,12 @@ impl Machine<'_> {
         })
     }
 
-    /// Returns where the boot chain is read from on indirect boot.
+    /// Returns where the boot chain is read from on indirect and UKI boot.
     fn boot_disk(&self) -> Result<BootDisk<'_>> {
+        let mode = match self.boot_mode {
+            BootMode::Uki => "UKI boot",
+            _ => "indirect boot",
+        };
         match (
             self.qcow2.filter(|p| !p.is_empty()),
             self.disk.filter(|p| !p.is_empty()),
@@ -472,11 +543,63 @@ impl Machine<'_> {
                 device,
                 root: self.rootfs.filter(|p| !p.is_empty()).unwrap_or("/"),
             }),
-            (Some(_), Some(_)) => bail!("Set either qcow2 or disk for indirect boot, not both"),
+            (Some(_), Some(_)) => bail!("Set either qcow2 or disk for {mode}, not both"),
             (None, None) => {
-                bail!("Qcow2 path (or the disk, inside the TD) required for indirect boot")
+                bail!("Qcow2 path (or the disk, inside the TD) required for {mode}")
             }
         }
+    }
+
+    fn cache_uki_info(&self, disk: &BootDisk<'_>, info: uki::UkiInfo) {
+        *self.uki_info.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((UkiCacheKey::from_disk(disk), info));
+    }
+
+    /// Measures the requested RTMR1 and RTMR2 of UKI boot into `measurements` from one read of the UKI, and refreshes what [`Self::uki_info`] returns.
+    /// Only RTMR1 reads the GPT and depends on the boot-services separator, so RTMR2 alone needs neither.
+    fn measure_uki_rtmrs(
+        &self,
+        rtmr1: bool,
+        rtmr2: bool,
+        measurements: &mut TdxMeasurements,
+    ) -> Result<()> {
+        // Check the OVMF version before reading the disk.
+        let separator_in_rtmr0 = rtmr1
+            .then(|| ovmf_measures_separator_in_rtmr0(self.ovmf_version))
+            .transpose()?;
+        let disk = self.boot_disk()?;
+        let uki = uki::read(&disk)?;
+        self.cache_uki_info(&disk, uki.info());
+        if let Some(separator_in_rtmr0) = separator_in_rtmr0 {
+            measurements.rtmr1 = uki.rtmr1(&disk, separator_in_rtmr0)?;
+        }
+        if rtmr2 {
+            measurements.rtmr2 = uki.rtmr2();
+        }
+        Ok(())
+    }
+
+    /// Reads what tdx-measure measures from the UKI on UKI boot, `None` for other boot modes.
+    /// Reuses metadata captured by the most recent measurement of the current boot disk when available.
+    pub fn uki_info(&self) -> Result<Option<uki::UkiInfo>> {
+        if !self.boot_mode.is_uki() {
+            return Ok(None);
+        }
+        let disk = self.boot_disk()?;
+        let key = UkiCacheKey::from_disk(&disk);
+        if let Some((cached_key, info)) = self
+            .uki_info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            if *cached_key == key {
+                return Ok(Some(info.clone()));
+            }
+        }
+        let info = uki::read_info(&disk)?;
+        self.cache_uki_info(&disk, info.clone());
+        Ok(Some(info))
     }
 
     /// Resolves whether shim boots through its fallback for this machine.
@@ -499,7 +622,7 @@ impl Machine<'_> {
     ///
     /// `tdvf` is the parsed firmware when the caller already has it.
     pub(crate) fn detect_shim_fallback(&self, tdvf: Option<&Tdvf>) -> Result<bool> {
-        if self.boot_mode.is_direct() {
+        if !self.boot_mode.is_indirect() {
             return Ok(false);
         }
         if let Some(shim_fallback) = self.shim_fallback {
@@ -828,6 +951,12 @@ mod tests {
     }
 
     #[test]
+    fn machine_can_be_shared_across_threads() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Machine<'static>>();
+    }
+
+    #[test]
     fn boot_mode_helpers_reflect_variant() {
         assert!(BootMode::Direct.is_direct());
         assert!(!BootMode::Direct.is_indirect());
@@ -1092,5 +1221,149 @@ mod tests {
             format!("{:#}", machine.measure().unwrap_err()),
             format!("{selected_error:#}")
         );
+    }
+
+    #[test]
+    fn uki_boot_disk_errors_name_uki_boot() {
+        let uki = |qcow2, disk| Machine {
+            boot_mode: BootMode::Uki,
+            qcow2,
+            disk,
+            ..direct_boot_machine()
+        };
+        assert!(uki(None, None)
+            .boot_disk()
+            .unwrap_err()
+            .to_string()
+            .contains("UKI boot"));
+        assert!(uki(Some("a.qcow2"), Some("/dev/vda"))
+            .boot_disk()
+            .unwrap_err()
+            .to_string()
+            .contains("UKI boot"));
+    }
+
+    #[test]
+    fn uki_rtmr2_alone_does_not_read_the_gpt() {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = crate::uki::tests::bzimage("6.12.0");
+        let image = crate::uki::tests::uki_with_kernel(
+            &kernel,
+            &[(b".cmdline", b"console=ttyS0", 13), (b".initrd", b"rd", 2)],
+        );
+        let uki_file = dir.path().join("boot/efi/EFI/BOOT/BOOTX64.EFI");
+        std::fs::create_dir_all(uki_file.parent().unwrap()).unwrap();
+        std::fs::write(&uki_file, &image).unwrap();
+
+        // The boot disk does not exist, so only RTMR1, which measures its GPT, can fail on it.
+        // RTMR2 does not depend on the boot-services separator either, so it needs no OVMF version.
+        let missing_device = dir.path().join("missing.img");
+        let machine = Machine {
+            boot_mode: BootMode::Uki,
+            disk: Some(missing_device.to_str().unwrap()),
+            rootfs: Some(dir.path().to_str().unwrap()),
+            ovmf_version: None,
+            ..direct_boot_machine()
+        };
+        let expected = crate::measure_log(&[
+            crate::util::measure_cmdline("console=ttyS0"),
+            crate::measure_sha384(b"rd"),
+        ]);
+        let rtmr2_only = MeasurementSelection {
+            mrtd: false,
+            rtmr0: false,
+            rtmr1: false,
+            rtmr2: true,
+        };
+        let measured = machine.measure_selected(rtmr2_only).unwrap();
+        assert_eq!(measured.rtmr2, expected);
+        assert!(measured.rtmr1.is_empty());
+        assert_eq!(machine.measure_rtmr2().unwrap(), expected);
+
+        let machine = Machine {
+            ovmf_version: Some((2025, 11)),
+            ..machine
+        };
+        let rtmr1_only = MeasurementSelection {
+            rtmr1: true,
+            rtmr2: false,
+            ..rtmr2_only
+        };
+        let err = machine.measure_selected(rtmr1_only).unwrap_err();
+        assert!(format!("{err:#}").contains("missing.img"), "{err:#}");
+    }
+
+    #[test]
+    fn uki_info_is_cached_after_runtime_measurement() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = vec![0u8; 512 * 3];
+        raw[512..520].copy_from_slice(b"EFI PART");
+        raw[512 + 72..512 + 80].copy_from_slice(&2u64.to_le_bytes());
+        raw[512 + 80..512 + 84].copy_from_slice(&4u32.to_le_bytes());
+        raw[512 + 84..512 + 88].copy_from_slice(&128u32.to_le_bytes());
+        raw[1024] = 0xaa;
+        let device = dir.path().join("disk.img");
+        std::fs::write(&device, &raw).unwrap();
+
+        let kernel = crate::uki::tests::bzimage("6.12.0");
+        let image = crate::uki::tests::uki_with_kernel(
+            &kernel,
+            &[(b".cmdline", b"console=ttyS0", 13), (b".initrd", b"rd", 2)],
+        );
+        let uki_file = dir.path().join("boot/efi/EFI/BOOT/BOOTX64.EFI");
+        std::fs::create_dir_all(uki_file.parent().unwrap()).unwrap();
+        std::fs::write(&uki_file, &image).unwrap();
+
+        let machine = Machine {
+            boot_mode: BootMode::Uki,
+            disk: Some(device.to_str().unwrap()),
+            rootfs: Some(dir.path().to_str().unwrap()),
+            ..direct_boot_machine()
+        };
+        machine
+            .measure_selected(MeasurementSelection::RUNTIME)
+            .unwrap();
+
+        // Remove the UKI from disk: uki_info() must still succeed from its cache without re-reading.
+        std::fs::remove_file(&uki_file).unwrap();
+        let info = machine.uki_info().unwrap().expect("cached UkiInfo");
+        assert_eq!(info.stub_version, "255.4");
+        assert_eq!(info.kernel_version.as_deref(), Some("6.12.0"));
+        assert_eq!(info.cmdline.as_deref(), Some("console=ttyS0"));
+        assert_eq!(info.initrd_size, Some(2));
+        assert!(direct_boot_machine().uki_info().unwrap().is_none());
+
+        // Replacing the UKI and measuring again must refresh the cached metadata.
+        let kernel2 = crate::uki::tests::bzimage("6.14.0");
+        let image2 = crate::uki::tests::uki_with_kernel(
+            &kernel2,
+            &[(b".cmdline", b"quiet", 5), (b".initrd", b"initrd-2", 8)],
+        );
+        std::fs::write(&uki_file, &image2).unwrap();
+        machine
+            .measure_selected(MeasurementSelection::RUNTIME)
+            .unwrap();
+        let refreshed = machine.uki_info().unwrap().expect("refreshed UkiInfo");
+        assert_eq!(refreshed.kernel_version.as_deref(), Some("6.14.0"));
+        assert_eq!(refreshed.cmdline.as_deref(), Some("quiet"));
+        assert_eq!(refreshed.initrd_size, Some(8));
+
+        // Switching public boot-disk fields (e.g. rootfs) must invalidate the old cache even before re-measuring.
+        let dir2 = tempfile::tempdir().unwrap();
+        let kernel3 = crate::uki::tests::bzimage("6.15.0");
+        let image3 = crate::uki::tests::uki_with_kernel(
+            &kernel3,
+            &[(b".cmdline", b"ro", 2), (b".initrd", b"rd3", 3)],
+        );
+        let uki_file2 = dir2.path().join("boot/efi/EFI/BOOT/BOOTX64.EFI");
+        std::fs::create_dir_all(uki_file2.parent().unwrap()).unwrap();
+        std::fs::write(&uki_file2, &image3).unwrap();
+
+        let mut machine = machine;
+        machine.rootfs = Some(dir2.path().to_str().unwrap());
+        let switched = machine.uki_info().unwrap().expect("switched UkiInfo");
+        assert_eq!(switched.kernel_version.as_deref(), Some("6.15.0"));
+        assert_eq!(switched.cmdline.as_deref(), Some("ro"));
+        assert_eq!(switched.initrd_size, Some(3));
     }
 }
