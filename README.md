@@ -36,7 +36,8 @@ This project is a fork of dstack-mr from the [Dstack-TEE/dstack](https://github.
   -V, --version                             Print version
 ```
 
-WARNING: when running with `--runtime-only`, the tool will assume a VM memory size higher that 2.75GB.
+WARNING: when running with `--runtime-only`, the tool will assume a VM memory size higher that 2.75GB
+(this only matters when the kernel header is patched, see `patch_kernel_header` below).
 
 ### Direct Boot
 
@@ -162,6 +163,9 @@ Create `metadata.json` file with the below metadata:
     - **Ubuntu 26.04**: Use the same guest image and [`extract_kernel_initrd.py`](extract_kernel_initrd.py) script as described for `kernel` above.
   - `cmdline`: Kernel command line parameters.
     These parameters specify the kernel command line arguments that are passed to QEMU using the `-append` option.
+  - `patch_kernel_header` *(optional, default `true`)*: whether the kernel OVMF measures into RTMR[1] carries the boot-protocol fields QEMU writes into its setup header (`type_of_loader`, heap end, command line pointer, ramdisk address and size).
+    - `true`: QEMU older than 10.0, or OVMF older than edk2-stable202502 (e.g. Ubuntu 25.04's QEMU 9.2). OVMF reads the patched setup header from `FW_CFG_SETUP_DATA`, so the measured kernel depends on the initrd size and the memory size.
+    - `false`: QEMU 10.0 or later together with OVMF from edk2-stable202502 or later (e.g. Ubuntu 25.10: QEMU 10.1, edk2 2025.02). QEMU also exposes the unpatched kernel as the fw_cfg file `etc/boot/kernel` (qemu [f2594d9](https://gitlab.com/qemu-project/qemu/-/commit/f2594d928444), "x86/loader: expose unpatched kernel"), OVMF loads the `etc/boot/*` named blobs before the traditional ones (edk2 [20df7c4](https://github.com/tianocore/edk2/commit/20df7c42bd44), "OvmfPkg/QemuKernelLoaderFsDxe: add support for named blobs"), and the kernel is measured exactly as given. QEMU 10.2 also stops patching the header for any confidential guest (`!MACHINE(x86ms)->cgs`).
 
 Note: For direct boot, `boot_order` and `path_boot_xxxx` do not need to be specified in the metadata file, as there is only one standardized BootOrder variable and a corresponding Boot#### UEFI variable.
 These are calculated by the tool automatically.

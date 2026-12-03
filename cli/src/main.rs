@@ -71,6 +71,7 @@ struct PathStorage {
     // Direct boot specific
     kernel: Option<String>,
     initrd: Option<String>,
+    patch_kernel_header: bool,
     // Indirect boot specific
     qcow2: Option<String>,
     mok_list: Option<String>,
@@ -120,6 +121,9 @@ impl PathResolver {
                 initrd: image_config
                     .direct_boot()
                     .map(|d| parent_dir.join(&d.initrd).display().to_string()),
+                patch_kernel_header: image_config
+                    .direct_boot()
+                    .is_none_or(|d| d.patch_kernel_header),
                 qcow2: image_config
                     .indirect_boot()
                     .map(|i| parent_dir.join(&i.qcow2).display().to_string()),
@@ -159,6 +163,9 @@ impl PathResolver {
                 initrd: image_config
                     .direct_boot()
                     .map(|d| parent_dir.join(&d.initrd).display().to_string()),
+                patch_kernel_header: image_config
+                    .direct_boot()
+                    .is_none_or(|d| d.patch_kernel_header),
                 qcow2: image_config
                     .indirect_boot()
                     .map(|i| parent_dir.join(&i.qcow2).display().to_string()),
@@ -210,6 +217,7 @@ impl PathResolver {
             .create_acpi_table(create_acpi_table)
             .distribution(distribution)
             .maybe_qemu_version(qemu_version)
+            .patch_kernel_header(self.paths.patch_kernel_header)
             .build()
     }
 }

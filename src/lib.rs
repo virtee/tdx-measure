@@ -85,6 +85,18 @@ pub struct DirectBoot {
     pub kernel: String,
     pub initrd: String,
     pub cmdline: String,
+    /// Whether the kernel OVMF measures carries QEMU's boot-protocol patches
+    /// in its setup header. `true` (the default) for QEMU < 10.0 or OVMF
+    /// older than edk2-stable202502. Set `false` when QEMU >= 10.0 exposes the
+    /// unpatched kernel as the fw_cfg file `etc/boot/kernel` and OVMF
+    /// (edk2-stable202502 or later) loads it: the kernel is then measured
+    /// exactly as given.
+    #[serde(default = "default_patch_kernel_header")]
+    pub patch_kernel_header: bool,
+}
+
+fn default_patch_kernel_header() -> bool {
+    true
 }
 
 /// Indirect boot specific information
