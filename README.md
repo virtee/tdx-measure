@@ -40,7 +40,7 @@ This project is a fork of dstack-mr from the [Dstack-TEE/dstack](https://github.
                                             Without --distribution, set the QEMU base OCI image.
                                             Full reference including digest, e.g. ubuntu:26.04@sha256:...
                                             Must be paired with --qemu-source
-      --ovmf-version <OVMF_VERSION>         Select or override the OVMF version (accepted: edk2-stableYYYYMM or YYYY.MM-NubuntuN[.N])
+      --ovmf-version <OVMF_VERSION>         Select or override the OVMF version (accepted: edk2-stableYYYYMM or YYYY.MM-N[ubuntuN[.N]][+SUFFIX])
       --create-acpi-tables                  Dynamically generate ACPI tables.
                                             Only valid with direct boot and RTMR0 selected
                                             Requires --distribution or both --qemu-source and --qemu-base-image.

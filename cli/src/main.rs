@@ -76,7 +76,8 @@ struct Cli {
     #[arg(long, requires_all = ["create_acpi_tables", "qemu_source"])]
     qemu_base_image: Option<String>,
 
-    /// Select or override the OVMF version (accepted: edk2-stableYYYYMM or YYYY.MM-NubuntuN[.N]).
+    /// Select or override the OVMF version (accepted: edk2-stableYYYYMM or YYYY.MM-N[ubuntuN[.N]][+SUFFIX]).
+    /// Only these OVMF package version patterns are supported, not the general Debian version grammar, so for example 2024.02-3.1 is rejected.
     /// Boot#### entries: upstream OVMF 2025.05 and later measure two EV_EFI_VARIABLE_BOOT events into RTMR0.
     /// fw_cfg measurement: upstream OVMF 2025.05 and later add EV_PLATFORM_CONFIG_FLAGS events for FW_CFG.BootMenu and FW_CFG.bootorder into RTMR0.
     /// SMBIOS measurement: upstream OVMF 2025.05 and later add EV_EFI_HANDOFF_TABLES for the SMBIOS table into RTMR0.
@@ -932,7 +933,7 @@ fn prepare_measurement_inputs<'a>(
     // If both --ovmf-version and --distribution are given, --ovmf-version takes precedence over the distribution's default OVMF version.
     let ovmf_version: Option<(u16, u8)> = if let Some(ver) = config.ovmf_version.as_deref() {
         Some(parse_ovmf_version(ver).ok_or_else(|| anyhow!(
-            "OVMF version '{}' is invalid. Use OVMF upstream version tag in the format edk2-stableYYYYMM or an Ubuntu package version tag in the format YYYY.MM-NubuntuN[.N]",
+            "OVMF version '{}' is invalid. Use OVMF upstream version tag in the format edk2-stableYYYYMM or a Debian/Ubuntu package version tag in the format YYYY.MM-N[ubuntuN[.N]][+SUFFIX]",
             ver
         ))?)
     } else if let Some(distro) = distribution {
@@ -940,7 +941,7 @@ fn prepare_measurement_inputs<'a>(
             .default_ovmf_version(distro)
             .ok_or_else(|| anyhow!("no default OVMF version for distribution '{}'", distro))?;
         Some(parse_ovmf_version(default).ok_or_else(|| anyhow!(
-            "Distribution default OVMF version '{}' for '{}' is invalid. Use OVMF upstream version tag in the format edk2-stableYYYYMM or an Ubuntu package version tag in the format YYYY.MM-NubuntuN[.N]",
+            "Distribution default OVMF version '{}' for '{}' is invalid. Use OVMF upstream version tag in the format edk2-stableYYYYMM or a Debian/Ubuntu package version tag in the format YYYY.MM-N[ubuntuN[.N]][+SUFFIX]",
             default,
             distro
         ))?)

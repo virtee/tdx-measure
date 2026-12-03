@@ -145,70 +145,82 @@ pub const SUPPORTED_DISTRIBUTIONS: SupportedDistributions = SupportedDistributio
     },
 ]);
 
-/// Parses version information from upstream OVMF tag or Ubuntu OVMF package tag.
-/// Returns (year, month) if successful and None if the input is invalid.
+/// Parses the OVMF release as `(year, month)` from the provided version string.
+///
+/// - Upstream OVMF tags use `edk2-stableYYYYMM`, such as `edk2-stable202511`.
+/// - Ubuntu OVMF package versions use `YYYY.MM-NubuntuN[.N][+SUFFIX]`, such as `2025.11-3ubuntu7.1`.
+/// - Debian-style OVMF package versions use `YYYY.MM-N[+SUFFIX]`, such as `2024.02-3+tdx1.0`.
+///
+/// These package formats cover the Ubuntu archive and Canonical TDX PPA builds and are not the general Debian version grammar.
+/// Other valid Debian versions, such as the non-maintainer upload `2024.02-3.1` or the backport `2024.02-3~bpo12+1`, are rejected.
+/// In both package formats, the revision and any suffix are validated but do not affect the returned release.
+/// Returns `None` if the tag does not match a supported format or contains an invalid month.
 pub fn parse_ovmf_version(version: &str) -> Option<(u16, u8)> {
-    // Parse upstream OVMF version tag, which have the form 'edk2-stableYYYYMM'.
     if let Some(release) = version.strip_prefix("edk2-stable") {
-        // The upstream release payload must be exactly six digits for YYYYMM.
-        if release.len() != 6 || !release.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-
         // The first four digits encode the year and the last two encode the month.
-        let year = release[..4].parse().ok()?;
-        let month: u8 = release[4..].parse().ok()?;
-
-        // Check valid month range.
-        if month == 0 || month > 12 {
-            return None;
-        }
-        return Some((year, month));
+        return parse_ovmf_release(release.get(..4)?, release.get(4..)?);
     }
 
-    // Parse Ubuntu OVMF package tag, which have the form 'YYYY.MM-<debian_revision>ubuntu<ubuntu_revision>'.
     // The part before '-' carries the upstream release we want to extract.
     let (release, package_revision) = version.split_once('-')?;
+    let package_revision = strip_ovmf_local_suffix(package_revision)?;
 
-    // The Ubuntu release prefix must be exactly YYYY.MM.
-    let (year_text, month_text) = release.split_once('.')?;
-    if year_text.len() != 4
-        || month_text.len() != 2
-        || !year_text.chars().all(|c| c.is_ascii_digit())
-        || !month_text.chars().all(|c| c.is_ascii_digit())
-    {
-        return None;
-    }
-
-    // The parsed month must be in the inclusive range 1..=12.
-    let year = year_text.parse().ok()?;
-    let month: u8 = month_text.parse().ok()?;
-    if month == 0 || month > 12 {
-        return None;
-    }
-
-    // Package revisions are expected to contain exactly one 'ubuntu' separator.
-    let mut revision_parts = package_revision.split("ubuntu");
-    let debian_revision = revision_parts.next()?;
-    let ubuntu_revision = revision_parts.next()?;
-
-    // Debian revision must be numeric and Ubuntu revision must be present.
-    if revision_parts.next().is_some()
-        || debian_revision.is_empty()
-        || !debian_revision.chars().all(|c| c.is_ascii_digit())
-        || ubuntu_revision.is_empty()
-    {
-        return None;
-    }
-
-    // Ubuntu revision can include dotted numeric updates such as '7.1'.
-    for segment in ubuntu_revision.split('.') {
-        if segment.is_empty() || !segment.chars().all(|c| c.is_ascii_digit()) {
+    let debian_revision = if let Some((debian, ubuntu)) = package_revision.split_once("ubuntu") {
+        // Ubuntu revisions can include dotted numeric updates such as '7.1'.
+        if !ubuntu.split('.').all(is_ascii_decimal) {
             return None;
         }
+        debian
+    } else {
+        package_revision
+    };
+
+    // Both Ubuntu and Debian-style package tags require a numeric Debian revision.
+    if !is_ascii_decimal(debian_revision) {
+        return None;
     }
 
-    Some((year, month))
+    // The package release prefix must be exactly YYYY.MM.
+    let (year_text, month_text) = release.split_once('.')?;
+    parse_ovmf_release(year_text, month_text)
+}
+
+fn is_ascii_decimal(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|character| character.is_ascii_digit())
+}
+
+fn parse_ovmf_release(year_text: &str, month_text: &str) -> Option<(u16, u8)> {
+    if year_text.len() != 4
+        || month_text.len() != 2
+        || !is_ascii_decimal(year_text)
+        || !is_ascii_decimal(month_text)
+    {
+        return None;
+    }
+
+    let year = year_text.parse().ok()?;
+    let month: u8 = month_text.parse().ok()?;
+    (1..=12).contains(&month).then_some((year, month))
+}
+
+fn strip_ovmf_local_suffix(package_revision: &str) -> Option<&str> {
+    // Split off a local suffix such as the PPA's '+tdx1.0' before parsing the package revision.
+    // A local suffix must contain only non-empty, dot-separated ASCII alphanumeric segments.
+    match package_revision.split_once('+') {
+        Some((revision, suffix)) => {
+            for segment in suffix.split('.') {
+                if segment.is_empty()
+                    || !segment
+                        .chars()
+                        .all(|character| character.is_ascii_alphanumeric())
+                {
+                    return None;
+                }
+            }
+            Some(revision)
+        }
+        None => Some(package_revision),
+    }
 }
 
 /// Contains all the measurement values for TDX.
@@ -493,6 +505,17 @@ mod tests {
     }
 
     #[test]
+    fn parses_debian_and_ppa_ovmf_versions() {
+        assert_eq!(parse_ovmf_version("2024.02-3+tdx1.0"), Some((2024, 2)));
+        assert_eq!(
+            parse_ovmf_version("2025.02-3ubuntu2+tdx1.0"),
+            Some((2025, 2))
+        );
+        assert_eq!(parse_ovmf_version("2024.02-2"), Some((2024, 2)));
+        assert_eq!(parse_ovmf_version("2024.02-3+ubuntu"), Some((2024, 2)));
+    }
+
+    #[test]
     fn rejects_ambiguous_ovmf_version_names() {
         for version in [
             "2025",
@@ -504,6 +527,15 @@ mod tests {
             "2025.11-3ubuntu",
             "2025.11-3ubuntu7.",
             "2025.11-3ubuntu7.x",
+            "2025.11-3ubuntu7ubuntu1",
+            "2024.02-3+",
+            "2024.02-+tdx1.0",
+            "2024.02-3+tdx1.",
+            "2024.02-3+tdx 1.0",
+            "2024.02-3+tdx1.0+1",
+            // Valid Debian versions outside the supported OVMF package patterns.
+            "2024.02-3.1",
+            "2024.02-3~bpo12+1",
         ] {
             assert_eq!(
                 parse_ovmf_version(version),
