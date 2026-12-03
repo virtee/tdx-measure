@@ -40,9 +40,18 @@ pub fn direct_boot_metadata() -> PathBuf {
 
 /// Run the CLI with `--platform-only --direct-boot true` plus additional args.
 pub fn run(args: &[&str]) -> Output {
+    run_with_metadata(
+        &direct_boot_metadata(),
+        &["--platform-only", "--direct-boot", "true"],
+        args,
+    )
+}
+
+/// Runs the CLI against `metadata` with `mode` flags followed by `args`.
+pub(super) fn run_with_metadata(metadata: &Path, mode: &[&str], args: &[&str]) -> Output {
     Command::new(cli())
-        .arg(direct_boot_metadata())
-        .args(["--platform-only", "--direct-boot", "true"])
+        .arg(metadata)
+        .args(mode)
         .args(args)
         .output()
         .expect("spawn tdx-measure")
@@ -81,10 +90,5 @@ fn run_with_runtime_metadata(include_boot_config: bool, mode: &[&str], args: &[&
     let metadata_path = directory.path().join("metadata.json");
     std::fs::write(&metadata_path, metadata.to_string()).expect("write temporary CLI metadata");
 
-    Command::new(cli())
-        .arg(metadata_path)
-        .args(mode)
-        .args(args)
-        .output()
-        .expect("spawn tdx-measure")
+    run_with_metadata(&metadata_path, mode, args)
 }

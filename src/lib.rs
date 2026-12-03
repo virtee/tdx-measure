@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_human_bytes as hex_bytes;
 
 pub use docker::{resolve_qemu_archive_version, QemuPkg};
+pub use kernel::measured_kernel_is_patched;
 pub use machine::Machine;
 pub use tdvf::{
     direct_boot_boot_order_bytes, direct_boot_boot_variable_payloads,
@@ -38,6 +39,9 @@ pub const OVMF_SMBIOS_VERSION: (u16, u8) = (2025, 5);
 
 /// The upstream release that changed initrd command-line ordering.
 pub const OVMF_INITRD_PREFIX_VERSION: (u16, u8) = (2025, 8);
+
+/// QEMU's low-memory split threshold (2.75 GiB) used when patching the kernel header for RTMR1.
+pub(crate) const QEMU_LOWMEM_THRESHOLD: u64 = 0xb000_0000;
 
 /// The QEMU release (major, minor) that exposes an unpatched copy of the kernel during direct boot.
 ///

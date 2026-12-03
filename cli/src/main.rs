@@ -10,8 +10,8 @@ use clap::Parser;
 use fs_err as fs;
 use std::path::{Path, PathBuf};
 use tdx_measure::{
-    parse_memory_size, parse_ovmf_version, parse_qemu_version, resolve_qemu_archive_version,
-    ImageConfig, Machine, QemuPkg, SUPPORTED_DISTRIBUTIONS,
+    measured_kernel_is_patched, parse_memory_size, parse_ovmf_version, parse_qemu_version,
+    resolve_qemu_archive_version, ImageConfig, Machine, QemuPkg, SUPPORTED_DISTRIBUTIONS,
 };
 
 mod transcript;
@@ -691,6 +691,36 @@ fn validate_rtmr0_inputs(
     memory_size
 }
 
+/// Validate guest RAM only when direct-boot RTMR1 needs to place the ramdisk in a patched kernel header.
+fn validate_runtime_only_rtmr1_memory(
+    runtime_only: bool,
+    direct_boot: bool,
+    qemu_release: (u32, u32),
+    ovmf_version: Option<(u16, u8)>,
+    memory: Option<&str>,
+) -> Result<Option<u64>> {
+    if !runtime_only || !direct_boot {
+        return Ok(None);
+    }
+    if !measured_kernel_is_patched(qemu_release, ovmf_version)? {
+        return Ok(None);
+    }
+
+    match memory {
+        None => Err(anyhow!(
+            "Error calculating RTMR1 in direct boot: boot_config.memory is required to patch the kernel header"
+        )),
+        Some("") => Err(anyhow!(
+            "Error calculating RTMR1 in direct boot: boot_config.memory must not be empty"
+        )),
+        Some(raw) => parse_memory_size(raw).map(Some).map_err(|err| {
+            anyhow!(
+                "Error calculating RTMR1 in direct boot: boot_config.memory ({raw}) is invalid: {err}"
+            )
+        }),
+    }
+}
+
 /// Validates metadata inputs required to compute RTMR1 for the selected boot mode.
 fn validate_rtmr1_inputs(paths: &ResolvedBootInputs, direct_boot: bool, error_msgs: &mut String) {
     if direct_boot {
@@ -915,7 +945,7 @@ fn prepare_measurement_inputs<'a>(
     let mut error_msgs = String::new();
 
     // Check platform measurement inputs.
-    let memory_size = if !config.runtime_only {
+    let rtmr0_validated_memory_size = if !config.runtime_only {
         validate_mrtd_inputs(&boot_inputs, &mut error_msgs);
         validate_rtmr0_inputs(
             &boot_inputs,
@@ -928,33 +958,75 @@ fn prepare_measurement_inputs<'a>(
     };
 
     // Check runtime measurement inputs.
-    if !config.platform_only {
+    let known_version_runtime_only_memory_size = if !config.platform_only {
         validate_rtmr1_inputs(&boot_inputs, direct_boot, &mut error_msgs);
+
+        // A known QEMU release lets us report memory errors alongside the other metadata errors.
+        let memory_size = match qemu_version_selection {
+            QemuVersionSelection::Known { release, .. } => {
+                match validate_runtime_only_rtmr1_memory(
+                    config.runtime_only,
+                    direct_boot,
+                    release,
+                    ovmf_version,
+                    boot_inputs.memory.as_deref(),
+                ) {
+                    Ok(size) => size,
+                    Err(err) => {
+                        error_msgs.push_str(&format!("{err}\n"));
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         validate_rtmr2_inputs(&boot_inputs, direct_boot, &mut error_msgs);
-    }
+        memory_size
+    } else {
+        None
+    };
 
     if !error_msgs.is_empty() {
         return Err(anyhow!(error_msgs.trim_end().to_owned()));
     }
 
     // Keep the full version for pinning the ACPI build and its release for the kernel-patching decision.
-    let (resolved_qemu_version, qemu_release) = match qemu_version_selection {
-        QemuVersionSelection::NotNeeded => (None, None),
-        QemuVersionSelection::Known { version, release } => {
-            (Some(version.to_owned()), Some(release))
-        }
-        QemuVersionSelection::ArchiveTip(pkg) => {
-            // Run the Docker archive-tip lookup only after all CLI and metadata checks pass.
-            let version =
-                resolve_tip(&pkg).context("Failed to resolve QEMU archive tip version")?;
-            let release = parse_qemu_release(&version)?;
-            (Some(version), Some(release))
-        }
-    };
+    let (resolved_qemu_version, qemu_release, runtime_only_memory_size) =
+        match qemu_version_selection {
+            QemuVersionSelection::NotNeeded => (None, None, None),
+            QemuVersionSelection::Known { version, release } => (
+                Some(version.to_owned()),
+                Some(release),
+                known_version_runtime_only_memory_size,
+            ),
+            QemuVersionSelection::ArchiveTip(pkg) => {
+                // Run the Docker archive-tip lookup only after all CLI and metadata checks pass.
+                let version =
+                    resolve_tip(&pkg).context("Failed to resolve QEMU archive tip version")?;
+                let release = parse_qemu_release(&version)?;
+                // Validate runtime-only memory now that the archive tip's QEMU release is known.
+                let memory_size = validate_runtime_only_rtmr1_memory(
+                    config.runtime_only,
+                    direct_boot,
+                    release,
+                    ovmf_version,
+                    boot_inputs.memory.as_deref(),
+                )?;
+                (Some(version), Some(release), memory_size)
+            }
+        };
 
     // When ACPI tables will actually be generated, resolve the full QEMU package (applying distribution defaults) up front so `Machine` receives concrete values instead of raw overrides.
     let qemu_pkg =
         qemu_pkg_for_acpi_generation(config, direct_boot, resolved_qemu_version.as_deref())?;
+
+    // Full and platform-only runs require boot_config.memory during RTMR0 validation.
+    // Runtime-only runs skip RTMR0 and validate the same field only when RTMR1 needs it.
+    let memory_size = if config.runtime_only {
+        runtime_only_memory_size
+    } else {
+        rtmr0_validated_memory_size
+    };
 
     Ok(PreparedInputs {
         metadata_path: &config.metadata,
@@ -1689,13 +1761,19 @@ mod tests {
         let directory = env!("CARGO_MANIFEST_DIR");
         let file = Path::new(directory).join("src/main.rs");
 
-        // `--runtime-only` does not compute RTMR0 and should not fail on `boot_config.memory`.
+        // Direct-boot `--runtime-only` with QEMU >= 10.2 does not use `boot_config.memory` and should not fail on it.
         assert!(validate_metadata(
             serde_json::json!({
                 "boot_config": {"memory": "not-a-memory-size"},
                 "direct": {"kernel": file, "initrd": file}
             }),
-            &["--runtime-only", "--distribution", "ubuntu:26.04"],
+            &[
+                "--runtime-only",
+                "--qemu-version",
+                "1:10.2.1+ds-1ubuntu4",
+                "--ovmf-version",
+                "edk2-stable202505",
+            ],
         )
         .is_ok());
 
@@ -2128,6 +2206,198 @@ mod tests {
                 error,
                 "--create-acpi-tables is not valid with indirect boot"
             );
+        }
+    }
+
+    #[test]
+    fn runtime_only_direct_boot_qemu_under_10_validates_and_parses_memory() {
+        let directory = env!("CARGO_MANIFEST_DIR");
+        let file = Path::new(directory).join("src/main.rs");
+        let qemu9_flags = [
+            "--runtime-only",
+            "--qemu-version",
+            "1:9.2.1+ds-1ubuntu4",
+            "--ovmf-version",
+            "edk2-stable202505",
+        ];
+
+        // Valid configured memory is parsed for QEMU < 10.
+        let config = parse_cli(&qemu9_flags);
+        let valid_metadata: ImageConfig = serde_json::from_value(serde_json::json!({
+            "boot_config": {"memory": "2G"},
+            "direct": {"kernel": file, "initrd": file}
+        }))
+        .unwrap();
+        let prepared = prepare_measurement_inputs(&config, &valid_metadata, no_docker).unwrap();
+        assert_eq!(prepared.memory_size, Some(2 << 30));
+
+        // Omitted memory is rejected for QEMU < 10.
+        let error = validate_metadata(
+            serde_json::json!({
+                "direct": {"kernel": file, "initrd": file}
+            }),
+            &qemu9_flags,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            error,
+            "Error calculating RTMR1 in direct boot: boot_config.memory is required to patch the kernel header"
+        );
+
+        // Explicit empty memory is rejected with an empty-value diagnostic.
+        let error = validate_metadata(
+            serde_json::json!({
+                "boot_config": {"memory": ""},
+                "direct": {"kernel": file, "initrd": file}
+            }),
+            &qemu9_flags,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            error,
+            "Error calculating RTMR1 in direct boot: boot_config.memory must not be empty"
+        );
+
+        // Invalid memory is collected alongside other missing direct-boot RTMR1 inputs.
+        let error = validate_metadata(
+            serde_json::json!({
+                "boot_config": {"memory": "not-a-memory-size"},
+                "direct": {"initrd": file}
+            }),
+            &qemu9_flags,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(
+            "Error calculating RTMR1 in direct boot: provide in metadata.json: direct.kernel"
+        ));
+        assert!(error.contains(
+            "Error calculating RTMR1 in direct boot: boot_config.memory (not-a-memory-size) is invalid: Unknown memory size suffix"
+        ));
+    }
+
+    #[test]
+    fn runtime_only_ignores_memory_for_qemu_10_2_and_indirect_boot() {
+        let directory = env!("CARGO_MANIFEST_DIR");
+        let file = Path::new(directory).join("src/main.rs");
+        let qemu10_config = parse_cli(&[
+            "--runtime-only",
+            "--qemu-version",
+            "1:10.2.1+ds-1ubuntu4",
+            "--ovmf-version",
+            "edk2-stable202505",
+        ]);
+
+        // Direct-boot --runtime-only with QEMU >= 10.2 ignores omitted and invalid memory.
+        for metadata in [
+            serde_json::json!({
+                "direct": {"kernel": file, "initrd": file}
+            }),
+            serde_json::json!({
+                "boot_config": {"memory": "not-a-memory-size"},
+                "direct": {"kernel": file, "initrd": file}
+            }),
+        ] {
+            let image_config: ImageConfig = serde_json::from_value(metadata).unwrap();
+            let prepared =
+                prepare_measurement_inputs(&qemu10_config, &image_config, no_docker).unwrap();
+            assert_eq!(prepared.memory_size, None);
+        }
+
+        // Indirect-boot --runtime-only ignores omitted and invalid boot_config.memory.
+        let indirect_config = parse_cli(&["--runtime-only"]);
+        for metadata in [
+            serde_json::json!({
+                "indirect": {
+                    "cmdline": "BOOT_IMAGE=/vmlinuz-test",
+                    "qcow2": file,
+                    "mok_list": file,
+                    "mok_list_trusted": file,
+                    "mok_list_x": file
+                }
+            }),
+            serde_json::json!({
+                "boot_config": {"memory": "not-a-memory-size"},
+                "indirect": {
+                    "cmdline": "BOOT_IMAGE=/vmlinuz-test",
+                    "qcow2": file,
+                    "mok_list": file,
+                    "mok_list_trusted": file,
+                    "mok_list_x": file
+                }
+            }),
+        ] {
+            let image_config: ImageConfig = serde_json::from_value(metadata).unwrap();
+            let prepared =
+                prepare_measurement_inputs(&indirect_config, &image_config, no_docker).unwrap();
+            assert_eq!(prepared.memory_size, None);
+        }
+    }
+
+    #[test]
+    fn runtime_only_archive_tip_validates_memory_when_the_kernel_is_patched() {
+        let directory = env!("CARGO_MANIFEST_DIR");
+        let file = Path::new(directory).join("src/main.rs");
+        let tip_config = parse_cli(&[
+            "--runtime-only",
+            "--distribution",
+            "ubuntu:26.04",
+            "--qemu-version",
+            "",
+        ]);
+        let missing_metadata: ImageConfig = serde_json::from_value(serde_json::json!({
+            "direct": {"kernel": file, "initrd": file}
+        }))
+        .unwrap();
+        let valid_metadata: ImageConfig = serde_json::from_value(serde_json::json!({
+            "boot_config": {"memory": "2G"},
+            "direct": {"kernel": file, "initrd": file}
+        }))
+        .unwrap();
+        let invalid_metadata: ImageConfig = serde_json::from_value(serde_json::json!({
+            "boot_config": {"memory": "not-a-memory-size"},
+            "direct": {"kernel": file, "initrd": file}
+        }))
+        .unwrap();
+
+        // When the archive tip resolves to QEMU < 10, memory is required and validated.
+        let error = prepare_measurement_inputs(&tip_config, &missing_metadata, |_| {
+            Ok("1:9.2.1+ds-1ubuntu4".to_string())
+        })
+        .err()
+        .unwrap()
+        .to_string();
+        assert_eq!(
+            error,
+            "Error calculating RTMR1 in direct boot: boot_config.memory is required to patch the kernel header"
+        );
+
+        let prepared = prepare_measurement_inputs(&tip_config, &valid_metadata, |_| {
+            Ok("1:9.2.1+ds-1ubuntu4".to_string())
+        })
+        .unwrap();
+        assert_eq!(prepared.memory_size, Some(2 << 30));
+
+        let error = prepare_measurement_inputs(&tip_config, &invalid_metadata, |_| {
+            Ok("1:9.2.1+ds-1ubuntu4".to_string())
+        })
+        .err()
+        .unwrap()
+        .to_string();
+        assert_eq!(
+            error,
+            "Error calculating RTMR1 in direct boot: boot_config.memory (not-a-memory-size) is invalid: Unknown memory size suffix"
+        );
+
+        // When the archive tip resolves to QEMU >= 10.2, omitted and invalid memory are ignored.
+        for metadata in [&missing_metadata, &invalid_metadata] {
+            let prepared = prepare_measurement_inputs(&tip_config, metadata, |_| {
+                Ok("1:10.2.1+ds-1ubuntu4".to_string())
+            })
+            .unwrap();
+            assert_eq!(prepared.memory_size, None);
         }
     }
 }

@@ -5,7 +5,8 @@
  */
 use crate::{
     measure_log, measure_sha384, util::authenticode_sha384_hash, util::debug_print_log,
-    OVMF_NAMED_BLOBS_VERSION, QEMU_NO_CGS_KERNEL_PATCH_VERSION, QEMU_UNPATCHED_KERNEL_COPY_VERSION,
+    OVMF_NAMED_BLOBS_VERSION, QEMU_LOWMEM_THRESHOLD, QEMU_NO_CGS_KERNEL_PATCH_VERSION,
+    QEMU_UNPATCHED_KERNEL_COPY_VERSION,
 };
 use anyhow::{bail, Context, Result};
 use fs_err as fs;
@@ -70,8 +71,8 @@ fn patch_kernel(
             0x37ffffff
         };
 
-        let lowmem = if mem_size < 0xb0000000 {
-            0xb0000000
+        let lowmem = if mem_size < QEMU_LOWMEM_THRESHOLD {
+            QEMU_LOWMEM_THRESHOLD
         } else {
             0x80000000
         };
@@ -106,11 +107,21 @@ fn patch_kernel(
 ///
 /// QEMU 10.0 and later expose an unpatched copy as `etc/boot/kernel`, but only OVMF versions that support named `fw_cfg` files (upstream 2025.02 and later) load that file.
 /// Older OVMF releases read the kernel from predefined `fw_cfg` entries, and QEMU releases before 10.2 patch that image for Intel TDX guests.
-fn measured_kernel_is_patched(qemu_release: (u32, u32), ovmf_version: (u16, u8)) -> bool {
+/// The OVMF version is required only for QEMU 10.0 and 10.1.
+pub fn measured_kernel_is_patched(
+    qemu_release: (u32, u32),
+    ovmf_version: Option<(u16, u8)>,
+) -> Result<bool> {
     if qemu_release < QEMU_UNPATCHED_KERNEL_COPY_VERSION {
-        return true;
+        return Ok(true);
     }
-    qemu_release < QEMU_NO_CGS_KERNEL_PATCH_VERSION && ovmf_version < OVMF_NAMED_BLOBS_VERSION
+    if qemu_release >= QEMU_NO_CGS_KERNEL_PATCH_VERSION {
+        return Ok(false);
+    }
+    let ovmf = ovmf_version.context(
+        "OVMF version required for direct boot RTMR1 measurement with QEMU 10.0 or 10.1",
+    )?;
+    Ok(ovmf < OVMF_NAMED_BLOBS_VERSION)
 }
 
 /// Measures a QEMU-patched TDX kernel image from file paths (for direct boot).
@@ -124,7 +135,7 @@ fn maybe_patch_kernel(
     ovmf_version: (u16, u8),
 ) -> Result<Vec<u8>> {
     // Leave the kernel unchanged when OVMF would measure an image without QEMU's setup-header patch.
-    if !measured_kernel_is_patched(qemu_release, ovmf_version) {
+    if !measured_kernel_is_patched(qemu_release, Some(ovmf_version))? {
         return Ok(kernel_data);
     }
 
@@ -344,10 +355,27 @@ mod tests {
 
         for (qemu_release, ovmf_version, expected_patched) in cases {
             assert_eq!(
-                measured_kernel_is_patched(qemu_release, ovmf_version),
+                measured_kernel_is_patched(qemu_release, Some(ovmf_version)).unwrap(),
                 expected_patched,
                 "unexpected patch decision for QEMU {qemu_release:?} and OVMF {ovmf_version:?}"
             );
+        }
+    }
+
+    #[test]
+    fn patch_kernel_low_memory_boundary() {
+        let mut kernel = vec![0; 0x1000];
+        kernel[0x206..0x208].copy_from_slice(&0x20c_u16.to_le_bytes());
+        kernel[0x236..0x238].copy_from_slice(&0x40_u16.to_le_bytes());
+
+        for (memory_size, expected_initrd_addr) in [
+            (QEMU_LOWMEM_THRESHOLD - 1, 0xaffd_6000_u32),
+            (QEMU_LOWMEM_THRESHOLD, 0x7ffd_6000_u32),
+            (QEMU_LOWMEM_THRESHOLD + 1, 0x7ffd_6000_u32),
+        ] {
+            let patched = patch_kernel(&kernel, 0x1000, memory_size, 0x28000).unwrap();
+            let initrd_addr = u32::from_le_bytes(patched[0x218..0x21c].try_into().unwrap());
+            assert_eq!(initrd_addr, expected_initrd_addr);
         }
     }
 
