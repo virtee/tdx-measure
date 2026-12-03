@@ -406,9 +406,10 @@ fn measure_selected_mrtd_and_rtmr1_matches_individual_digests() {
     let initrd = directory.path().join("initrd.img");
     std::fs::write(&kernel, pe_kernel::synthetic_pe_kernel()).expect("write synthetic kernel");
     std::fs::write(&initrd, vec![0xab; 0x1000]).expect("write temporary initrd");
+    let missing_qcow2 = directory.path().join("missing.qcow2");
 
-    // Leave ACPI and OVMF version unset to verify MRTD + RTMR1 do not require RTMR0 or RTMR2 inputs.
-    let machine = Machine::builder()
+    // Leave ACPI and the kernel command line unset to verify MRTD and RTMR1 do not need those RTMR0 and RTMR2 inputs.
+    let mut machine = Machine::builder()
         .memory_size(config.memory_size().expect("memory_size"))
         .firmware(firmware.to_str().unwrap())
         .kernel(kernel.to_str().unwrap())
@@ -417,6 +418,7 @@ fn measure_selected_mrtd_and_rtmr1_matches_individual_digests() {
         .metadata_path(&metadata_path)
         .create_acpi_table(false)
         .qemu_release((9, 2))
+        .ovmf_version((2024, 11))
         .build();
 
     let selected = machine
@@ -434,6 +436,69 @@ fn measure_selected_mrtd_and_rtmr1_matches_individual_digests() {
     assert_eq!(selected.rtmr1, machine.measure_rtmr1().unwrap());
     assert!(selected.rtmr0.is_empty());
     assert!(selected.rtmr2.is_empty());
+
+    // Omitting OVMF leaves MRTD unchanged but makes separator placement ambiguous for RTMR0 and RTMR1.
+    // The indirect boot disk does not exist, so the version check must fail before any boot input is read.
+    machine.ovmf_version = None;
+    machine.qcow2 = Some(missing_qcow2.to_str().unwrap());
+    for boot_mode in [BootMode::Direct, BootMode::Indirect] {
+        machine.boot_mode = boot_mode;
+        assert_eq!(machine.measure_mrtd().unwrap(), selected.mrtd);
+        for result in [machine.measure_rtmr0(), machine.measure_rtmr1()] {
+            let error = result.unwrap_err();
+            assert!(
+                error
+                    .root_cause()
+                    .to_string()
+                    .contains("OVMF version is required"),
+                "{error:#}"
+            );
+        }
+    }
+}
+
+#[test]
+fn direct_rtmr1_places_separator_at_ovmf_2024_11_cutoff() {
+    let directory = tempfile::tempdir().unwrap();
+    let kernel = directory.path().join("vmlinuz");
+    std::fs::write(&kernel, pe_kernel::synthetic_pe_kernel()).unwrap();
+    // QEMU 10.2 leaves the synthetic kernel unpatched, so only the OVMF version varies between cases.
+    let mut machine = Machine::builder()
+        .kernel(kernel.to_str().unwrap())
+        .boot_mode(BootMode::Direct)
+        .metadata_path(directory.path())
+        .create_acpi_table(false)
+        .qemu_release((10, 2))
+        .build();
+    let selection = MeasurementSelection {
+        rtmr1: true,
+        ..MeasurementSelection::default()
+    };
+
+    // The expected digests were computed offline with Node.js by extending a zeroed RTMR1 with the kernel's Authenticode digest and the ordered SHA-384 event digests.
+    // Starting with OVMF 2024.11, RTMR1 includes the separator digest for four zero bytes immediately after the EFI application event.
+    for (version, expected) in [
+        (
+            (2024, 8),
+            "3e6bff2aa8dec5f149e8710c9fa873bd87c2db372ad79286cd1139273679a4dd8f4eac4ef2722ddd8070f7a9f45e5372",
+        ),
+        (
+            (2024, 11),
+            "ff23556bb6fbe26121447491685064de188f9614dbbbe9b3dd17f5af8d24b742108f7cbf3f286499439b9e9240a4acaf",
+        ),
+    ] {
+        machine.ovmf_version = Some(version);
+
+        // Check each public entry point against the fixed digest because both can agree while choosing the wrong layout.
+        let individual = machine.measure_rtmr1().unwrap();
+        let selected = machine.measure_selected(selection).unwrap();
+        assert_eq!(hex::encode(individual), expected, "RTMR1 for {version:?}");
+        assert_eq!(
+            hex::encode(selected.rtmr1),
+            expected,
+            "selected RTMR1 for {version:?}"
+        );
+    }
 }
 
 #[test]

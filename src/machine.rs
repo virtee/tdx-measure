@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 use crate::docker::QemuPkg;
-use crate::tdvf::Tdvf;
+use crate::tdvf::{ovmf_measures_separator_in_rtmr0, Tdvf};
 use crate::{image, kernel, TdxMeasurements};
 use anyhow::{Context, Result};
 use fs_err as fs;
@@ -111,15 +111,23 @@ enum Rtmr1Inputs<'a> {
 
 impl Rtmr1Inputs<'_> {
     /// Computes RTMR1 using the measurement routine for the selected boot mode.
-    fn measure(self) -> Result<Vec<u8>> {
+    fn measure(self, ovmf_version: Option<(u16, u8)>) -> Result<Vec<u8>> {
+        let separator_in_rtmr0 = ovmf_measures_separator_in_rtmr0(ovmf_version)?;
         match self {
             Self::Direct {
                 kernel,
                 initrd,
                 memory_size,
                 patch_header,
-            } => kernel::measure_rtmr1_direct(kernel, initrd, memory_size, 0x28000, patch_header),
-            Self::Indirect { qcow2 } => image::measure_rtmr1_from_qcow2(qcow2),
+            } => kernel::measure_rtmr1_direct(
+                kernel,
+                initrd,
+                memory_size,
+                0x28000,
+                patch_header,
+                separator_in_rtmr0,
+            ),
+            Self::Indirect { qcow2 } => image::measure_rtmr1_from_qcow2(qcow2, separator_in_rtmr0),
         }
     }
 }
@@ -208,7 +216,9 @@ impl Machine<'_> {
             .transpose()
             .context("Failed to measure RTMR2")?;
         if let Some(inputs) = rtmr1_inputs {
-            measurements.rtmr1 = inputs.measure().context("Failed to measure RTMR1")?;
+            measurements.rtmr1 = inputs
+                .measure(self.ovmf_version)
+                .context("Failed to measure RTMR1")?;
         }
         if let Some(inputs) = rtmr2_inputs {
             measurements.rtmr2 = inputs.measure().context("Failed to measure RTMR2")?;
@@ -222,15 +232,17 @@ impl Machine<'_> {
     }
 
     /// Computes RTMR0 by reading and parsing the configured firmware once.
+    /// Requires an OVMF version to determine boot-services separator placement.
     pub fn measure_rtmr0(&self) -> Result<Vec<u8>> {
         self.tdvf()?.rtmr0(self).context("Failed to compute RTMR0")
     }
 
     /// Computes RTMR1 for the configured boot mode.
+    /// Requires an OVMF version to determine boot-services separator placement.
     /// Direct boot with QEMU 10.0 or 10.1 requires the OVMF version to select the measured kernel.
     /// For a patched direct-boot kernel, supplying an initrd requires `memory_size` to calculate its placement address.
     pub fn measure_rtmr1(&self) -> Result<Vec<u8>> {
-        self.rtmr1_inputs()?.measure()
+        self.rtmr1_inputs()?.measure(self.ovmf_version)
     }
 
     /// Computes RTMR2 for the configured boot mode.
@@ -394,6 +406,7 @@ mod tests {
             .kernel_cmdline("")
             .mok_list_trusted("MokListTrustedRT")
             .mok_list_x("MokListXRT")
+            .ovmf_version((2024, 11))
             .build();
 
         let error = machine
@@ -507,6 +520,7 @@ mod tests {
         let rtmr1_only = direct_boot()
             .kernel(kernel.to_str().unwrap())
             .qemu_release((10, 2))
+            .ovmf_version((2024, 11))
             .build();
         let rtmr2_only = direct_boot().ovmf_version((2025, 5)).build();
 

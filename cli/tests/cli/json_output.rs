@@ -151,7 +151,13 @@ fn skipped_boot_variable_warning_stays_on_stderr() {
     let output = Command::new(cli())
         .env("RUST_LOG", "warn")
         .arg(metadata)
-        .args(["--measurements", "rtmr0", "--json"])
+        .args([
+            "--measurements",
+            "rtmr0",
+            "--ovmf-version",
+            "edk2-stable202502",
+            "--json",
+        ])
         .output()
         .unwrap();
 

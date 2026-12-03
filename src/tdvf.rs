@@ -93,6 +93,16 @@ fn measure_tdx_efi_variable(
     Ok(measure_sha384(&data))
 }
 
+/// The boot-services separator is an `EV_SEPARATOR` event with a four-zero-byte payload that marks the transition from firmware setup to booting the selected target.
+/// It is distinct from the earlier separator after the Secure Boot variables and does not signal `ExitBootServices()`.
+/// OVMF releases before upstream 2024.11 measure the boot-services separator into RTMR0 instead of RTMR1.
+/// A missing version is an error because assuming either layout can produce a digest that does not match the guest's attestation report.
+pub(crate) fn ovmf_measures_separator_in_rtmr0(ovmf_version: Option<(u16, u8)>) -> Result<bool> {
+    let version = ovmf_version
+        .context("OVMF version is required to determine boot-services separator placement")?;
+    Ok(version < crate::OVMF_BOOT_SERVICES_SEPARATOR_RTMR1_VERSION)
+}
+
 /// OVMF releases before upstream 2025.05 register one boot entry, while 2025.05 and later register two.
 fn ovmf_exposes_single_boot_entry(ovmf_version: Option<(u16, u8)>) -> bool {
     !matches!(ovmf_version, Some(v) if v >= OVMF_BOOT_EVENTS_VERSION)
@@ -346,7 +356,16 @@ impl Tdvf {
         Ok(h.finalize().to_vec())
     }
 
+    /// Computes the predicted RTMR0 value by extending the event digests in firmware order.
     pub fn rtmr0(&self, machine: &Machine) -> Result<Vec<u8>> {
+        let rtmr0_log = self.build_rtmr0_log(machine)?;
+        debug_print_log("RTMR0", &rtmr0_log);
+        Ok(measure_log(&rtmr0_log))
+    }
+
+    /// Builds the ordered event digests for RTMR0 without extending them into a register value.
+    fn build_rtmr0_log(&self, machine: &Machine) -> Result<Vec<Vec<u8>>> {
+        let separator_in_rtmr0 = ovmf_measures_separator_in_rtmr0(machine.ovmf_version)?;
         // Calculate measurement of the TD Hand-Off Block (TD-HOB)
         let memory_size = machine
             .memory_size
@@ -407,16 +426,24 @@ impl Tdvf {
                         rtmr0_log.push(measure_sha384(&boot_data));
                     }
                 }
-                rtmr0_log.push(measure_tdx_efi_variable(
-                    "605DAB50-E046-4300-ABB6-3DD810DD8B23",
-                    "SbatLevel",
-                    Some(b"sbat,1,2021030218\n"),
-                )?);
             }
         }
 
-        debug_print_log("RTMR0", &rtmr0_log);
-        Ok(measure_log(&rtmr0_log))
+        // Record the boot-services separator when firmware measures it into RTMR0.
+        if separator_in_rtmr0 {
+            rtmr0_log.push(measure_sha384(&[0x00, 0x00, 0x00, 0x00]));
+        }
+
+        // Add SbatLevel for indirect boot
+        if machine.boot_mode.is_indirect() {
+            rtmr0_log.push(measure_tdx_efi_variable(
+                "605DAB50-E046-4300-ABB6-3DD810DD8B23",
+                "SbatLevel",
+                Some(b"sbat,1,2021030218\n"),
+            )?);
+        }
+
+        Ok(rtmr0_log)
     }
 
     fn measure_td_hob(&self, memory_size: u64) -> Result<Vec<u8>> {
@@ -575,6 +602,200 @@ mod tests {
             .create_acpi_table(false)
             .maybe_ovmf_version(ovmf_version.and_then(crate::parse_ovmf_version))
             .build()
+    }
+
+    #[test]
+    fn separator_moves_to_rtmr1_from_ovmf_2024_11() {
+        // Check real package versions and an upstream tag so the placement rule is exercised with parsed inputs.
+        for version in [
+            "2024.02-3+tdx1.0",
+            "2024.02-2ubuntu0.10",
+            "edk2-stable202408",
+        ] {
+            let parsed = crate::parse_ovmf_version(version)
+                .unwrap_or_else(|| panic!("{version} should parse as an OVMF version"));
+            assert!(
+                ovmf_measures_separator_in_rtmr0(Some(parsed)).unwrap(),
+                "{version} should measure the separator into RTMR0"
+            );
+        }
+
+        // Include the first release with the fix to catch an off-by-one error at the cutoff.
+        for version in [
+            "edk2-stable202411",
+            "2025.02-3ubuntu2.2",
+            "2025.11-3ubuntu7.2",
+        ] {
+            let parsed = crate::parse_ovmf_version(version)
+                .unwrap_or_else(|| panic!("{version} should parse as an OVMF version"));
+            assert!(
+                !ovmf_measures_separator_in_rtmr0(Some(parsed)).unwrap(),
+                "{version} should measure the separator into RTMR1"
+            );
+        }
+
+        // An unknown version is rejected because either layout could mispredict RTMR0 and RTMR1.
+        assert!(ovmf_measures_separator_in_rtmr0(None).is_err());
+    }
+
+    #[test]
+    fn indirect_boot_places_pre_2024_11_separator_before_sbat_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let acpi = dir.path().join("acpi_tables.bin");
+        let rsdp = dir.path().join("rsdp.bin");
+        let loader = dir.path().join("table_loader.bin");
+        let boot_order = dir.path().join("BootOrder.bin");
+        std::fs::write(&acpi, b"acpi").unwrap();
+        std::fs::write(&rsdp, b"rsdp").unwrap();
+        std::fs::write(&loader, b"loader").unwrap();
+        std::fs::write(&boot_order, []).unwrap();
+
+        let tdvf = Tdvf {
+            fw: vec![0u8; 4],
+            sections: vec![TdvfSection {
+                data_offset: 0,
+                raw_data_size: 4,
+                memory_address: 0,
+                memory_data_size: 4,
+                sec_type: TDVF_SECTION_TD_CFV,
+                attributes: 0,
+            }],
+        };
+
+        let acpi_s = acpi.to_str().unwrap();
+        let rsdp_s = rsdp.to_str().unwrap();
+        let loader_s = loader.to_str().unwrap();
+        let boot_order_s = boot_order.to_str().unwrap();
+        let boot_dir_s = dir.path().to_str().unwrap();
+
+        let build_indirect = |ver: &str| {
+            Machine::builder()
+                .cpu_count(4)
+                .memory_size(0x80000000)
+                .firmware("")
+                .kernel_cmdline("")
+                .acpi_tables(acpi_s)
+                .rsdp(rsdp_s)
+                .table_loader(loader_s)
+                .boot_order(boot_order_s)
+                .path_boot_xxxx(boot_dir_s)
+                .boot_mode(BootMode::Indirect)
+                .metadata_path(dir.path())
+                .create_acpi_table(false)
+                .maybe_ovmf_version(crate::parse_ovmf_version(ver))
+                .build()
+        };
+
+        let old_log = tdvf
+            .build_rtmr0_log(&build_indirect("2024.02-3+tdx1.0"))
+            .unwrap();
+        let new_log = tdvf
+            .build_rtmr0_log(&build_indirect("edk2-stable202411"))
+            .unwrap();
+
+        let separator = measure_sha384(&[0x00, 0x00, 0x00, 0x00]);
+        let sbat = measure_tdx_efi_variable(
+            "605DAB50-E046-4300-ABB6-3DD810DD8B23",
+            "SbatLevel",
+            Some(b"sbat,1,2021030218\n"),
+        )
+        .unwrap();
+
+        // Inspect the end of each log to verify that SbatLevel stays last and only the older layout puts the boot-services separator immediately before it.
+        assert_eq!(old_log.len(), new_log.len() + 1);
+        assert_eq!(old_log[old_log.len() - 2], separator);
+        assert_eq!(old_log[old_log.len() - 1], sbat);
+        assert_eq!(new_log[new_log.len() - 1], sbat);
+        assert_ne!(new_log[new_log.len() - 2], separator);
+    }
+
+    #[test]
+    fn direct_boot_appends_pre_2024_11_separator_to_rtmr0() {
+        let dir = tempfile::tempdir().unwrap();
+        let acpi = dir.path().join("acpi_tables.bin");
+        let rsdp = dir.path().join("rsdp.bin");
+        let loader = dir.path().join("table_loader.bin");
+        std::fs::write(&acpi, b"acpi").unwrap();
+        std::fs::write(&rsdp, b"rsdp").unwrap();
+        std::fs::write(&loader, b"loader").unwrap();
+
+        let tdvf = Tdvf {
+            fw: vec![0u8; 4],
+            sections: vec![TdvfSection {
+                data_offset: 0,
+                raw_data_size: 4,
+                memory_address: 0,
+                memory_data_size: 4,
+                sec_type: TDVF_SECTION_TD_CFV,
+                attributes: 0,
+            }],
+        };
+
+        let acpi_s = acpi.to_str().unwrap();
+        let rsdp_s = rsdp.to_str().unwrap();
+        let loader_s = loader.to_str().unwrap();
+
+        let build_direct = |ver: &str| {
+            Machine::builder()
+                .cpu_count(4)
+                .memory_size(0x80000000)
+                .firmware("")
+                .kernel_cmdline("")
+                .acpi_tables(acpi_s)
+                .rsdp(rsdp_s)
+                .table_loader(loader_s)
+                .boot_order("")
+                .path_boot_xxxx("")
+                .boot_mode(BootMode::Direct)
+                .metadata_path(dir.path())
+                .create_acpi_table(false)
+                .maybe_ovmf_version(crate::parse_ovmf_version(ver))
+                .build()
+        };
+
+        let old_log = tdvf
+            .build_rtmr0_log(&build_direct("2024.02-3+tdx1.0"))
+            .unwrap();
+        let new_log = tdvf
+            .build_rtmr0_log(&build_direct("edk2-stable202411"))
+            .unwrap();
+        let separator = measure_sha384(&[0x00, 0x00, 0x00, 0x00]);
+
+        // Compare the entire shared prefix because matching the last digest alone would miss changes to earlier events.
+        assert_eq!(old_log.len(), new_log.len() + 1);
+        assert_eq!(old_log[..new_log.len()], new_log[..]);
+        assert_eq!(old_log.last().unwrap(), &separator);
+        assert_ne!(new_log.last().unwrap(), &separator);
+
+        // Anchor the pre-2024.11 event sequence and fixed digests against the live OVMF 2024.02-3+tdx1.0
+        // TD tdeventlog captured in virtee/tdx-measure#52 (16 vCPU, 2 GiB direct boot).
+        assert_eq!(old_log.len(), 14);
+        let mut replayed = old_log;
+        replayed[0] = hex::decode(
+            "0b8772e5b0b41b83e6044a68397e02f49fb47066b4fbe4917ea2c45c64f323fdacbb37948f821ebaf8bc9c938ba8a749",
+        )
+        .unwrap(); // TD HOB
+        replayed[1] = hex::decode(
+            "344bc51c980ba621aaa00da3ed7436f7d6e549197dfe699515dfa2c6583d95e6412af21c097d473155875ffd561d6790",
+        )
+        .unwrap(); // CFV
+        replayed[8] = hex::decode(
+            "0d4918ff1fcb99109c4cb8b309631367b59469413113e6d660659393457c3af4f888a4b0e463834606bdb819abc46a8a",
+        )
+        .unwrap(); // table-loader
+        replayed[9] = hex::decode(
+            "a1e33da609f196fa72ca8471279c9217c4f862c70be7595dc11a600180d1c2c955a9ac451b815412a18deac82dbc20f2",
+        )
+        .unwrap(); // RSDP
+        replayed[10] = hex::decode(
+            "32de6177d2bdd3c5f8107a9445e7c2e383ed779f24aa8ea3c574dd1bee19cf243c26867e9bc9b1195a4a0cb5d75bc5d9",
+        )
+        .unwrap(); // ACPI tables
+        assert_eq!(
+            hex::encode(measure_log(&replayed)),
+            "e964af9f1f839315e19b8011f0299c2f9eedd1a7286c1f115d50520efa87e0dd60f483bb50db3e47e27301737ea319f7",
+            "pre-2024.11 direct RTMR0 event sequence must reproduce the live TD capture"
+        );
     }
 
     #[test]

@@ -73,7 +73,8 @@ fn invalid_ovmf_version_override_is_not_masked_by_distribution_default() {
     );
 }
 
-/// Running --runtime-only without --ovmf-version or --distribution fails because the OVMF version is required to determine initrd cmdline ordering.
+/// Running --runtime-only without --ovmf-version or --distribution fails because RTMR1 needs the OVMF version to place the boot-services separator.
+/// Direct-boot RTMR2 also needs the OVMF version to determine initrd command-line ordering.
 #[test]
 fn missing_ovmf_version_in_runtime_mode_is_rejected() {
     let out = run_runtime_only(&["--qemu-version", "10.2"]);
@@ -85,6 +86,10 @@ fn missing_ovmf_version_in_runtime_mode_is_rejected() {
     assert!(
         stderr.contains("--distribution or --ovmf-version is required"),
         "stderr missing OVMF requirement message: {stderr}",
+    );
+    assert!(
+        stderr.contains("boot-services separator placement"),
+        "{stderr}"
     );
 }
 

@@ -32,6 +32,9 @@ mod util;
 #[path = "../tests/support/pe_kernel.rs"]
 mod pe_kernel;
 
+/// The upstream release that moved the boot-services separator from RTMR0 to RTMR1.
+pub const OVMF_BOOT_SERVICES_SEPARATOR_RTMR1_VERSION: (u16, u8) = (2024, 11);
+
 /// The upstream release that introduced the second direct-boot Boot#### event.
 pub const OVMF_BOOT_EVENTS_VERSION: (u16, u8) = (2025, 5);
 
