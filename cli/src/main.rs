@@ -192,6 +192,7 @@ impl ResolvedBootInputs {
         let boot_config = image_config.boot_config.as_ref();
         let direct_boot = image_config.direct_boot();
         let indirect_boot = image_config.indirect_boot();
+        let boot_disk = image_config.boot_disk();
 
         // Collect shared and mode-specific settings without choosing a boot mode here.
         Ok(Self {
@@ -209,12 +210,12 @@ impl ResolvedBootInputs {
             smbios: resolve_path(boot_config.and_then(|boot| boot.smbios.as_deref())),
             kernel: resolve_path(direct_boot.and_then(|direct| direct.kernel.as_deref())),
             initrd: resolve_path(direct_boot.and_then(|direct| direct.initrd.as_deref())),
-            qcow2: resolve_path(indirect_boot.and_then(|indirect| indirect.qcow2.as_deref())),
+            qcow2: resolve_path(boot_disk.and_then(|disk| disk.qcow2.as_deref())),
             boot_current: resolve_path(
                 indirect_boot.and_then(|indirect| indirect.boot_current.as_deref()),
             ),
-            disk: resolve_path(indirect_boot.and_then(|indirect| indirect.disk.as_deref())),
-            rootfs: resolve_path(indirect_boot.and_then(|indirect| indirect.rootfs.as_deref())),
+            disk: resolve_path(boot_disk.and_then(|disk| disk.disk.as_deref())),
+            rootfs: resolve_path(boot_disk.and_then(|disk| disk.rootfs.as_deref())),
             mok_list: resolve_path(indirect_boot.and_then(|indirect| indirect.mok_list.as_deref())),
             mok_list_trusted: resolve_path(
                 indirect_boot.and_then(|indirect| indirect.mok_list_trusted.as_deref()),

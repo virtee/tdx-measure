@@ -318,10 +318,11 @@ pub struct DirectBoot {
     pub cmdline: Option<String>,
 }
 
-/// Indirect boot specific information
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IndirectBoot {
+/// The disk that indirect boot reads the boot chain from: a disk image on the host, or the boot disk of the running TD
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BootDiskConfig {
     /// Guest disk image, to measure on the host
+    #[serde(default)]
     pub qcow2: Option<String>,
     /// Raw boot disk of the running TD (e.g. `/dev/vda`), to measure inside it instead of `qcow2`
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -329,6 +330,26 @@ pub struct IndirectBoot {
     /// Where the root filesystem of `disk` is mounted; `/` when omitted
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootfs: Option<String>,
+}
+
+impl BootDiskConfig {
+    /// Validate that at most one of `qcow2` and `disk` is given for `mode`.
+    /// Neither is fine for `--platform-only`; the measurements that need the disk report its absence.
+    fn validate(&self, mode: &str) -> Result<(), String> {
+        let set = |p: &Option<String>| p.as_deref().is_some_and(|p| !p.is_empty());
+        if set(&self.qcow2) && set(&self.disk) {
+            Err(format!("Cannot specify both qcow2 and disk for {mode}"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Indirect boot specific information
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndirectBoot {
+    #[serde(flatten)]
+    pub boot_disk: BootDiskConfig,
     pub cmdline: Option<String>,
     pub mok_list: Option<String>,
     pub mok_list_trusted: Option<String>,
@@ -357,18 +378,9 @@ impl ImageConfig {
     /// Validate that exactly one boot mode is specified
     pub fn validate(&self) -> Result<(), String> {
         match (&self.direct, &self.indirect) {
-            (Some(_), None) => Ok(()),
-            // Neither is fine for `--platform-only`; the measurements that need the image report its absence.
-            (None, Some(indirect)) => {
-                let set = |p: &Option<String>| p.as_deref().is_some_and(|p| !p.is_empty());
-                if set(&indirect.qcow2) && set(&indirect.disk) {
-                    Err("Cannot specify both qcow2 and disk for indirect boot".to_string())
-                } else {
-                    Ok(())
-                }
-            }
+            (_, None) => Ok(()),
+            (None, Some(indirect)) => indirect.boot_disk.validate("indirect boot"),
             (Some(_), Some(_)) => Err("Cannot specify both direct and indirect boot".to_string()),
-            (None, None) => Ok(()),
         }
     }
 
@@ -385,6 +397,11 @@ impl ImageConfig {
     /// Get indirect boot info
     pub fn indirect_boot(&self) -> Option<&IndirectBoot> {
         self.indirect.as_ref()
+    }
+
+    /// The disk that indirect boot reads the boot chain from, if configured
+    pub fn boot_disk(&self) -> Option<&BootDiskConfig> {
+        self.indirect.as_ref().map(|indirect| &indirect.boot_disk)
     }
 
     /// Get command line regardless of boot mode
@@ -687,6 +704,17 @@ mod tests {
         assert_eq!(parse_qemu_version("10"), None);
         assert_eq!(parse_qemu_version("1:10"), None);
         assert_eq!(parse_qemu_version("10.x"), None);
+    }
+
+    #[test]
+    fn indirect_boot_omitted_qcow2_serializes_as_null() {
+        let omitted: IndirectBoot = serde_json::from_str(
+            r#"{"cmdline":"","mok_list":"a","mok_list_trusted":"b","mok_list_x":"c","sbat_level":"d"}"#,
+        )
+        .expect("deserialize without qcow2");
+        // An omitted qcow2 still serializes as null, as it did before it moved into BootDiskConfig.
+        let serialized = serde_json::to_value(&omitted).expect("serialize without qcow2");
+        assert_eq!(serialized.get("qcow2"), Some(&serde_json::Value::Null));
     }
 
     #[test]
