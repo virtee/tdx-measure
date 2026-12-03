@@ -11,7 +11,7 @@ use fs_err as fs;
 use std::path::{Path, PathBuf};
 use tdx_measure::{
     measured_kernel_is_patched, parse_memory_size, parse_ovmf_version, parse_qemu_version,
-    resolve_qemu_archive_version, ImageConfig, Machine, MeasurementSelection, QemuPkg,
+    resolve_qemu_archive_version, BootMode, ImageConfig, Machine, MeasurementSelection, QemuPkg,
     TdxMeasurements, SUPPORTED_DISTRIBUTIONS,
 };
 
@@ -203,7 +203,7 @@ impl ResolvedBootInputs {
     fn build_machine<'a>(
         &'a self,
         memory_size: Option<u64>,
-        direct_boot: bool,
+        boot_mode: BootMode,
         metadata_path: &'a Path,
         create_acpi_table: bool,
         qemu_release: Option<(u32, u32)>,
@@ -228,7 +228,7 @@ impl ResolvedBootInputs {
             .maybe_mok_list_trusted(self.mok_list_trusted.as_deref())
             .maybe_mok_list_x(self.mok_list_x.as_deref())
             .maybe_sbat_level(self.sbat_level.as_deref())
-            .direct_boot(direct_boot)
+            .boot_mode(boot_mode)
             .metadata_path(metadata_path)
             .create_acpi_table(create_acpi_table)
             .maybe_qemu_release(qemu_release)
@@ -311,7 +311,7 @@ fn parse_qemu_release(version: &str) -> Result<(u32, u32)> {
 fn resolve_qemu_version_from_cli(
     config: &Cli,
     selection: MeasurementSelection,
-    direct_boot: bool,
+    boot_mode: BootMode,
     create_acpi_table: bool,
 ) -> Result<QemuVersionSelection<'_>> {
     let qemu_version_flag = config.qemu_version.as_deref();
@@ -320,7 +320,11 @@ fn resolve_qemu_version_from_cli(
     let qemu_base_image = config.qemu_base_image.as_deref();
 
     // Direct-boot RTMR1 measurement requires either a version or a distribution.
-    if direct_boot && selection.rtmr1 && qemu_version_flag.is_none() && distribution.is_none() {
+    if boot_mode.is_direct()
+        && selection.rtmr1
+        && qemu_version_flag.is_none()
+        && distribution.is_none()
+    {
         return Err(anyhow!(
             "--distribution or --qemu-version is required for direct boot measurement. \
              Supported distributions: {}",
@@ -330,7 +334,7 @@ fn resolve_qemu_version_from_cli(
 
     // An explicit empty string means "resolve the current archive tip" rather than "no version".
     if qemu_version_flag == Some("") {
-        if !(create_acpi_table || (direct_boot && selection.rtmr1)) {
+        if !(create_acpi_table || (boot_mode.is_direct() && selection.rtmr1)) {
             return Ok(QemuVersionSelection::NotNeeded);
         }
 
@@ -439,7 +443,7 @@ struct PreparedInputs<'a> {
     selection: MeasurementSelection,
     boot_inputs: ResolvedBootInputs,
     memory_size: Option<u64>,
-    direct_boot: bool,
+    boot_mode: BootMode,
     create_acpi_table: bool,
     qemu_release: Option<(u32, u32)>,
     qemu_pkg: Option<ResolvedQemuPkg>,
@@ -649,7 +653,7 @@ fn validate_mrtd_inputs(paths: &ResolvedBootInputs, error_msgs: &mut String) {
 /// Validates metadata inputs required to compute RTMR0 and parses `boot_config.memory` when present.
 fn validate_rtmr0_inputs(
     paths: &ResolvedBootInputs,
-    direct_boot: bool,
+    boot_mode: BootMode,
     create_acpi_table: bool,
     error_msgs: &mut String,
 ) -> Option<u64> {
@@ -668,33 +672,37 @@ fn validate_rtmr0_inputs(
         InputRequirement {
             field: "boot_config.acpi_tables",
             value: paths.acpi_tables.as_deref(),
-            kind: if direct_boot && create_acpi_table {
+            kind: if boot_mode.is_direct() && create_acpi_table {
                 RequirementKind::OutputFile
             } else {
                 RequirementKind::File
             },
         },
     ];
-    if direct_boot && create_acpi_table {
-        inputs.push(InputRequirement {
-            field: "boot_config.cpus (when using --create-acpi-tables)",
-            value: cpus.as_deref(),
-            kind: RequirementKind::Present,
-        });
-    }
-    if !direct_boot {
-        inputs.extend([
-            InputRequirement {
-                field: "boot_config.boot_order",
-                value: paths.boot_order.as_deref(),
-                kind: RequirementKind::File,
-            },
-            InputRequirement {
-                field: "boot_config.path_boot_xxxx",
-                value: paths.path_boot_xxxx.as_deref(),
-                kind: RequirementKind::Directory,
-            },
-        ]);
+    match boot_mode {
+        BootMode::Direct => {
+            if create_acpi_table {
+                inputs.push(InputRequirement {
+                    field: "boot_config.cpus (when using --create-acpi-tables)",
+                    value: cpus.as_deref(),
+                    kind: RequirementKind::Present,
+                });
+            }
+        }
+        BootMode::Indirect => {
+            inputs.extend([
+                InputRequirement {
+                    field: "boot_config.boot_order",
+                    value: paths.boot_order.as_deref(),
+                    kind: RequirementKind::File,
+                },
+                InputRequirement {
+                    field: "boot_config.path_boot_xxxx",
+                    value: paths.path_boot_xxxx.as_deref(),
+                    kind: RequirementKind::Directory,
+                },
+            ]);
+        }
     }
     validate_requirements("RTMR0", &inputs, error_msgs);
 
@@ -711,7 +719,7 @@ fn validate_rtmr0_inputs(
         _ => None,
     };
 
-    if direct_boot
+    if boot_mode.is_direct()
         && !create_acpi_table
         && paths.acpi_tables.as_deref().is_some_and(|path| {
             !path.is_empty()
@@ -730,13 +738,13 @@ fn validate_rtmr0_inputs(
 /// Validate guest RAM only when direct-boot RTMR1 needs to place the ramdisk in a patched kernel header.
 fn validate_rtmr1_memory(
     selection: MeasurementSelection,
-    direct_boot: bool,
+    boot_mode: BootMode,
     has_initrd: bool,
     qemu_release: (u32, u32),
     ovmf_version: Option<(u16, u8)>,
     memory: Option<&str>,
 ) -> Result<Option<u64>> {
-    if !selection.rtmr1 || !direct_boot {
+    if !selection.rtmr1 || boot_mode.is_indirect() {
         return Ok(None);
     }
     // Even without an initrd, QEMU 10.0 and 10.1 need the OVMF version to select the kernel.
@@ -760,81 +768,87 @@ fn validate_rtmr1_memory(
 }
 
 /// Validates metadata inputs required to compute RTMR1 for the selected boot mode.
-fn validate_rtmr1_inputs(paths: &ResolvedBootInputs, direct_boot: bool, error_msgs: &mut String) {
-    if direct_boot {
-        let mut inputs = vec![InputRequirement {
-            field: "direct.kernel",
-            value: paths.kernel.as_deref(),
-            kind: RequirementKind::File,
-        }];
-        if let Some(initrd) = paths.initrd.as_deref() {
-            inputs.push(InputRequirement {
-                field: "direct.initrd",
-                value: Some(initrd),
+fn validate_rtmr1_inputs(paths: &ResolvedBootInputs, boot_mode: BootMode, error_msgs: &mut String) {
+    match boot_mode {
+        BootMode::Direct => {
+            let mut inputs = vec![InputRequirement {
+                field: "direct.kernel",
+                value: paths.kernel.as_deref(),
                 kind: RequirementKind::File,
-            });
-        }
-        validate_requirements("RTMR1 in direct boot", &inputs, error_msgs);
-    } else {
-        validate_requirements(
-            "RTMR1 in indirect boot",
-            &[InputRequirement {
-                field: "indirect.qcow2",
-                value: paths.qcow2.as_deref(),
-                kind: RequirementKind::File,
-            }],
-            error_msgs,
-        );
-    }
-}
-
-/// Validates metadata inputs required to compute RTMR2 for the selected boot mode.
-fn validate_rtmr2_inputs(paths: &ResolvedBootInputs, direct_boot: bool, error_msgs: &mut String) {
-    if direct_boot {
-        // QEMU direct boot works without -initrd, so a missing initrd is valid.
-        if let Some(initrd) = paths.initrd.as_deref() {
-            validate_requirements(
-                "RTMR2 in direct boot",
-                &[InputRequirement {
+            }];
+            if let Some(initrd) = paths.initrd.as_deref() {
+                inputs.push(InputRequirement {
                     field: "direct.initrd",
                     value: Some(initrd),
+                    kind: RequirementKind::File,
+                });
+            }
+            validate_requirements("RTMR1 in direct boot", &inputs, error_msgs);
+        }
+        BootMode::Indirect => {
+            validate_requirements(
+                "RTMR1 in indirect boot",
+                &[InputRequirement {
+                    field: "indirect.qcow2",
+                    value: paths.qcow2.as_deref(),
                     kind: RequirementKind::File,
                 }],
                 error_msgs,
             );
         }
-    } else {
-        validate_requirements(
-            "RTMR2 in indirect boot",
-            &[
-                InputRequirement {
-                    field: "indirect.cmdline",
-                    value: paths.cmdline.as_deref(),
-                    kind: RequirementKind::NonEmpty,
-                },
-                InputRequirement {
-                    field: "indirect.qcow2",
-                    value: paths.qcow2.as_deref(),
-                    kind: RequirementKind::File,
-                },
-                InputRequirement {
-                    field: "indirect.mok_list",
-                    value: paths.mok_list.as_deref(),
-                    kind: RequirementKind::File,
-                },
-                InputRequirement {
-                    field: "indirect.mok_list_trusted",
-                    value: paths.mok_list_trusted.as_deref(),
-                    kind: RequirementKind::File,
-                },
-                InputRequirement {
-                    field: "indirect.mok_list_x",
-                    value: paths.mok_list_x.as_deref(),
-                    kind: RequirementKind::File,
-                },
-            ],
-            error_msgs,
-        );
+    }
+}
+
+/// Validates metadata inputs required to compute RTMR2 for the selected boot mode.
+fn validate_rtmr2_inputs(paths: &ResolvedBootInputs, boot_mode: BootMode, error_msgs: &mut String) {
+    match boot_mode {
+        BootMode::Direct => {
+            // QEMU direct boot works without -initrd, so a missing initrd is valid.
+            if let Some(initrd) = paths.initrd.as_deref() {
+                validate_requirements(
+                    "RTMR2 in direct boot",
+                    &[InputRequirement {
+                        field: "direct.initrd",
+                        value: Some(initrd),
+                        kind: RequirementKind::File,
+                    }],
+                    error_msgs,
+                );
+            }
+        }
+        BootMode::Indirect => {
+            validate_requirements(
+                "RTMR2 in indirect boot",
+                &[
+                    InputRequirement {
+                        field: "indirect.cmdline",
+                        value: paths.cmdline.as_deref(),
+                        kind: RequirementKind::NonEmpty,
+                    },
+                    InputRequirement {
+                        field: "indirect.qcow2",
+                        value: paths.qcow2.as_deref(),
+                        kind: RequirementKind::File,
+                    },
+                    InputRequirement {
+                        field: "indirect.mok_list",
+                        value: paths.mok_list.as_deref(),
+                        kind: RequirementKind::File,
+                    },
+                    InputRequirement {
+                        field: "indirect.mok_list_trusted",
+                        value: paths.mok_list_trusted.as_deref(),
+                        kind: RequirementKind::File,
+                    },
+                    InputRequirement {
+                        field: "indirect.mok_list_x",
+                        value: paths.mok_list_x.as_deref(),
+                        kind: RequirementKind::File,
+                    },
+                ],
+                error_msgs,
+            );
+        }
     }
 }
 
@@ -854,27 +868,27 @@ fn prepare_measurement_inputs<'a>(
         .validate()
         .map_err(|e| anyhow!("Invalid image configuration: {}", e))?;
 
-    // Determine boot mode: CLI flag overrides JSON configuration, defaults to direct boot
-    let cli_direct_boot = config.direct_boot;
-    let has_indirect_boot = image_config.indirect_boot().is_some();
-    let direct_boot = match cli_direct_boot {
-        Some(value) => value,
-        None => !has_indirect_boot,
+    // Determine boot mode: CLI flag overrides JSON configuration, defaults to direct boot.
+    let boot_mode = match config.direct_boot {
+        Some(true) => BootMode::Direct,
+        Some(false) => BootMode::Indirect,
+        None if image_config.indirect_boot().is_some() => BootMode::Indirect,
+        None => BootMode::Direct,
     };
 
     // Validate boot mode configuration for runtime measurements.
     if selection.rtmr1 || selection.rtmr2 {
         match (
-            direct_boot,
+            boot_mode,
             image_config.direct_boot(),
             image_config.indirect_boot(),
         ) {
-            (true, None, _) => {
+            (BootMode::Direct, None, _) => {
                 return Err(anyhow!(
                     "Direct boot mode specified but no direct boot configuration found in JSON"
                 ))
             }
-            (false, _, None) => {
+            (BootMode::Indirect, _, None) => {
                 return Err(anyhow!(
                     "Indirect boot mode specified but no indirect boot configuration found in JSON"
                 ))
@@ -955,7 +969,7 @@ fn prepare_measurement_inputs<'a>(
         }
 
         // Validate that --create-acpi-tables is only used with direct boot.
-        if !direct_boot {
+        if boot_mode.is_indirect() {
             return Err(anyhow!(
                 "--create-acpi-tables is not valid with indirect boot"
             ));
@@ -968,10 +982,10 @@ fn prepare_measurement_inputs<'a>(
 
     // Select the QEMU version before checking metadata files so CLI errors are reported first.
     let qemu_version_selection =
-        resolve_qemu_version_from_cli(config, selection, direct_boot, create_acpi_table)?;
+        resolve_qemu_version_from_cli(config, selection, boot_mode, create_acpi_table)?;
 
     // Direct boot measurement requires --distribution or --ovmf-version.
-    if direct_boot && (selection.rtmr0 || selection.rtmr2) && ovmf_version.is_none() {
+    if boot_mode.is_direct() && (selection.rtmr0 || selection.rtmr2) && ovmf_version.is_none() {
         return Err(anyhow!(
             "--distribution or --ovmf-version is required for direct boot measurement. \
              Supported distributions: {}",
@@ -988,26 +1002,21 @@ fn prepare_measurement_inputs<'a>(
         validate_mrtd_inputs(&boot_inputs, &mut error_msgs);
     }
     let rtmr0_validated_memory_size = if selection.rtmr0 {
-        validate_rtmr0_inputs(
-            &boot_inputs,
-            direct_boot,
-            create_acpi_table,
-            &mut error_msgs,
-        )
+        validate_rtmr0_inputs(&boot_inputs, boot_mode, create_acpi_table, &mut error_msgs)
     } else {
         None
     };
 
     // Check runtime measurement inputs.
     let known_version_rtmr1_memory_size = if selection.rtmr1 {
-        validate_rtmr1_inputs(&boot_inputs, direct_boot, &mut error_msgs);
+        validate_rtmr1_inputs(&boot_inputs, boot_mode, &mut error_msgs);
 
         // A known QEMU release lets us report memory errors alongside the other metadata errors.
         match qemu_version_selection {
             QemuVersionSelection::Known { release, .. } => {
                 match validate_rtmr1_memory(
                     selection,
-                    direct_boot,
+                    boot_mode,
                     boot_inputs.initrd.is_some(),
                     release,
                     ovmf_version,
@@ -1026,7 +1035,7 @@ fn prepare_measurement_inputs<'a>(
         None
     };
     if selection.rtmr2 {
-        validate_rtmr2_inputs(&boot_inputs, direct_boot, &mut error_msgs);
+        validate_rtmr2_inputs(&boot_inputs, boot_mode, &mut error_msgs);
     }
 
     if !error_msgs.is_empty() {
@@ -1049,7 +1058,7 @@ fn prepare_measurement_inputs<'a>(
             // Validate RTMR1 memory now that the archive tip's QEMU release is known.
             let memory_size = validate_rtmr1_memory(
                 selection,
-                direct_boot,
+                boot_mode,
                 boot_inputs.initrd.is_some(),
                 release,
                 ovmf_version,
@@ -1075,7 +1084,7 @@ fn prepare_measurement_inputs<'a>(
         selection,
         boot_inputs,
         memory_size,
-        direct_boot,
+        boot_mode,
         create_acpi_table,
         qemu_release,
         qemu_pkg: qemu_pkg.map(|pkg| ResolvedQemuPkg {
@@ -1098,7 +1107,7 @@ fn compute_measurements(inputs: &PreparedInputs<'_>) -> Result<TdxMeasurements> 
     let qemu_pkg = inputs.qemu_pkg.as_ref().map(ResolvedQemuPkg::as_qemu_pkg);
     let machine = inputs.boot_inputs.build_machine(
         inputs.memory_size,
-        inputs.direct_boot,
+        inputs.boot_mode,
         inputs.metadata_path,
         inputs.create_acpi_table,
         inputs.qemu_release,
@@ -1559,9 +1568,13 @@ mod tests {
 
     #[test]
     fn resolve_qemu_version_requires_distribution_or_version_for_direct_boot() {
-        let err =
-            resolve_qemu_version_from_cli(&base_cli(), MeasurementSelection::ALL, true, false)
-                .unwrap_err();
+        let err = resolve_qemu_version_from_cli(
+            &base_cli(),
+            MeasurementSelection::ALL,
+            BootMode::Direct,
+            false,
+        )
+        .unwrap_err();
         assert!(err
             .to_string()
             .contains("required for direct boot measurement"));
@@ -1571,19 +1584,27 @@ mod tests {
     fn resolve_qemu_version_direct_boot_requirement_bypassed_by_platform_only() {
         // Platform-only leaves RTMR1 unselected, so no error is raised even with no flag or distribution.
         let config = base_cli();
-        let version =
-            resolve_qemu_version_from_cli(&config, MeasurementSelection::PLATFORM, true, false)
-                .unwrap();
+        let version = resolve_qemu_version_from_cli(
+            &config,
+            MeasurementSelection::PLATFORM,
+            BootMode::Direct,
+            false,
+        )
+        .unwrap();
         assert!(matches!(version, QemuVersionSelection::NotNeeded));
     }
 
     #[test]
     fn resolve_qemu_version_direct_boot_requirement_bypassed_by_indirect_boot() {
-        // direct_boot=false negates the guard's `direct_boot` term, so no error is raised even with no flag or distribution.
+        // Indirect boot does not require a QEMU version even with no flag or distribution.
         let config = base_cli();
-        let version =
-            resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, false, false)
-                .unwrap();
+        let version = resolve_qemu_version_from_cli(
+            &config,
+            MeasurementSelection::ALL,
+            BootMode::Indirect,
+            false,
+        )
+        .unwrap();
         assert!(matches!(version, QemuVersionSelection::NotNeeded));
     }
 
@@ -1595,8 +1616,13 @@ mod tests {
             distribution: Some("ubuntu:25.04".into()),
             ..base_cli()
         };
-        let version =
-            resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, true, false).unwrap();
+        let version = resolve_qemu_version_from_cli(
+            &config,
+            MeasurementSelection::ALL,
+            BootMode::Direct,
+            false,
+        )
+        .unwrap();
         assert!(matches!(
             version,
             QemuVersionSelection::Known {
@@ -1610,9 +1636,13 @@ mod tests {
             qemu_version: Some("1.2.3".into()),
             ..base_cli()
         };
-        let version =
-            resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, false, false)
-                .unwrap();
+        let version = resolve_qemu_version_from_cli(
+            &config,
+            MeasurementSelection::ALL,
+            BootMode::Indirect,
+            false,
+        )
+        .unwrap();
         assert!(matches!(
             version,
             QemuVersionSelection::Known {
@@ -1633,9 +1663,13 @@ mod tests {
             distribution: Some("ubuntu:26.04".into()),
             ..base_cli()
         };
-        let version =
-            resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, false, false)
-                .unwrap();
+        let version = resolve_qemu_version_from_cli(
+            &config,
+            MeasurementSelection::ALL,
+            BootMode::Indirect,
+            false,
+        )
+        .unwrap();
         assert!(matches!(
             version,
             QemuVersionSelection::Known { version, release } if version == expected && release == expected_release
@@ -1648,9 +1682,13 @@ mod tests {
             distribution: Some("debian:12".into()),
             ..base_cli()
         };
-        let version =
-            resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, false, false)
-                .unwrap();
+        let version = resolve_qemu_version_from_cli(
+            &config,
+            MeasurementSelection::ALL,
+            BootMode::Indirect,
+            false,
+        )
+        .unwrap();
         assert!(matches!(version, QemuVersionSelection::NotNeeded));
     }
 
@@ -1660,14 +1698,22 @@ mod tests {
             qemu_version: Some(String::new()),
             ..base_cli()
         };
-        let version =
-            resolve_qemu_version_from_cli(&config, MeasurementSelection::PLATFORM, true, false)
-                .unwrap();
+        let version = resolve_qemu_version_from_cli(
+            &config,
+            MeasurementSelection::PLATFORM,
+            BootMode::Direct,
+            false,
+        )
+        .unwrap();
         assert!(matches!(version, QemuVersionSelection::NotNeeded));
 
-        let version =
-            resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, false, false)
-                .unwrap();
+        let version = resolve_qemu_version_from_cli(
+            &config,
+            MeasurementSelection::ALL,
+            BootMode::Indirect,
+            false,
+        )
+        .unwrap();
         assert!(matches!(version, QemuVersionSelection::NotNeeded));
     }
 
@@ -1682,7 +1728,8 @@ mod tests {
             rtmr0: true,
             ..MeasurementSelection::default()
         };
-        let error = resolve_qemu_version_from_cli(&config, selection, true, true).unwrap_err();
+        let error =
+            resolve_qemu_version_from_cli(&config, selection, BootMode::Direct, true).unwrap_err();
         assert!(error
             .to_string()
             .contains("--qemu-source and --qemu-base-image"));
@@ -1694,8 +1741,13 @@ mod tests {
             qemu_version: Some(String::new()),
             ..base_cli()
         };
-        let err = resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, true, false)
-            .unwrap_err();
+        let err = resolve_qemu_version_from_cli(
+            &config,
+            MeasurementSelection::ALL,
+            BootMode::Direct,
+            false,
+        )
+        .unwrap_err();
         assert!(
             err.to_string()
                 .contains("--distribution is required when --qemu-version is empty"),
@@ -1710,8 +1762,13 @@ mod tests {
             qemu_base_image: Some("ubuntu:26.04@sha256:abc".into()),
             ..base_cli()
         };
-        let err = resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, true, false)
-            .unwrap_err();
+        let err = resolve_qemu_version_from_cli(
+            &config,
+            MeasurementSelection::ALL,
+            BootMode::Direct,
+            false,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("--qemu-source"));
 
         let config = Cli {
@@ -1719,8 +1776,13 @@ mod tests {
             qemu_source: Some("main".into()),
             ..base_cli()
         };
-        let err = resolve_qemu_version_from_cli(&config, MeasurementSelection::ALL, true, false)
-            .unwrap_err();
+        let err = resolve_qemu_version_from_cli(
+            &config,
+            MeasurementSelection::ALL,
+            BootMode::Direct,
+            false,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("--qemu-base-image"));
     }
 
@@ -2840,11 +2902,11 @@ mod tests {
     fn measurements_accept_minimal_inputs_for_each_register() {
         let directory = env!("CARGO_MANIFEST_DIR");
         let file = Path::new(directory).join("src/main.rs");
-        for (metadata, flags, direct_boot) in [
+        for (metadata, flags, boot_mode) in [
             (
                 serde_json::json!({"boot_config": {"bios": file}}),
                 vec!["--measurements", "mrtd"],
-                true,
+                BootMode::Direct,
             ),
             (
                 serde_json::json!({"boot_config": {"bios": file, "memory": "2G", "acpi_tables": file}}),
@@ -2854,12 +2916,12 @@ mod tests {
                     "--ovmf-version",
                     "edk2-stable202502",
                 ],
-                true,
+                BootMode::Direct,
             ),
             (
                 serde_json::json!({"direct": {"kernel": file}}),
                 vec!["--measurements", "rtmr1", "--qemu-version", "10.2.1"],
-                true,
+                BootMode::Direct,
             ),
             (
                 serde_json::json!({"direct": {}}),
@@ -2869,7 +2931,7 @@ mod tests {
                     "--ovmf-version",
                     "edk2-stable202502",
                 ],
-                true,
+                BootMode::Direct,
             ),
             (
                 serde_json::json!({"boot_config": {
@@ -2877,12 +2939,12 @@ mod tests {
                 "boot_order": file, "path_boot_xxxx": directory
             }, "indirect": {}}),
                 vec!["--measurements", "rtmr0"],
-                false,
+                BootMode::Indirect,
             ),
             (
                 serde_json::json!({"indirect": {"qcow2": file}}),
                 vec!["--measurements", "rtmr1"],
-                false,
+                BootMode::Indirect,
             ),
             (
                 serde_json::json!({"indirect": {
@@ -2890,11 +2952,11 @@ mod tests {
                     "mok_list": file, "mok_list_trusted": file, "mok_list_x": file
                 }}),
                 vec!["--measurements", "rtmr2"],
-                false,
+                BootMode::Indirect,
             ),
         ] {
             with_prepared_inputs(metadata, &flags, |inputs| {
-                assert_eq!(inputs.direct_boot, direct_boot);
+                assert_eq!(inputs.boot_mode, boot_mode);
                 assert!(inputs.qemu_pkg.is_none());
                 if !inputs.selection.rtmr0 {
                     assert!(inputs.memory_size.is_none());
@@ -3048,7 +3110,7 @@ mod tests {
         with_prepared_inputs(
             serde_json::json!({"boot_config": {"bios": file}, "indirect": {}}),
             &["--measurements", "mrtd", "--direct-boot", "true"],
-            |inputs| assert!(inputs.direct_boot),
+            |inputs| assert_eq!(inputs.boot_mode, BootMode::Direct),
         )
         .unwrap();
     }
@@ -3170,20 +3232,20 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let missing = directory.path().join("missing.bin");
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
-        for (direct_boot, measurement, section, field) in [
-            (true, "mrtd", "boot_config", "bios"),
-            (true, "rtmr0", "boot_config", "bios"),
-            (true, "rtmr0", "boot_config", "acpi_tables"),
-            (false, "rtmr0", "boot_config", "acpi_tables"),
-            (false, "rtmr0", "boot_config", "boot_order"),
-            (true, "rtmr1", "direct", "kernel"),
-            (true, "rtmr1", "direct", "initrd"),
-            (true, "rtmr2", "direct", "initrd"),
-            (false, "rtmr1", "indirect", "qcow2"),
-            (false, "rtmr2", "indirect", "qcow2"),
-            (false, "rtmr2", "indirect", "mok_list"),
-            (false, "rtmr2", "indirect", "mok_list_trusted"),
-            (false, "rtmr2", "indirect", "mok_list_x"),
+        for (boot_mode, measurement, section, field) in [
+            (BootMode::Direct, "mrtd", "boot_config", "bios"),
+            (BootMode::Direct, "rtmr0", "boot_config", "bios"),
+            (BootMode::Direct, "rtmr0", "boot_config", "acpi_tables"),
+            (BootMode::Indirect, "rtmr0", "boot_config", "acpi_tables"),
+            (BootMode::Indirect, "rtmr0", "boot_config", "boot_order"),
+            (BootMode::Direct, "rtmr1", "direct", "kernel"),
+            (BootMode::Direct, "rtmr1", "direct", "initrd"),
+            (BootMode::Direct, "rtmr2", "direct", "initrd"),
+            (BootMode::Indirect, "rtmr1", "indirect", "qcow2"),
+            (BootMode::Indirect, "rtmr2", "indirect", "qcow2"),
+            (BootMode::Indirect, "rtmr2", "indirect", "mok_list"),
+            (BootMode::Indirect, "rtmr2", "indirect", "mok_list_trusted"),
+            (BootMode::Indirect, "rtmr2", "indirect", "mok_list_x"),
         ] {
             for (invalid, expected_reason) in [
                 (serde_json::json!(""), "must not be empty"),
@@ -3197,13 +3259,16 @@ mod tests {
                     "bios": file, "memory": "2G", "acpi_tables": file,
                     "boot_order": file, "path_boot_xxxx": directory.path()
                 }});
-                if direct_boot {
-                    metadata["direct"] = serde_json::json!({"kernel": file, "initrd": file});
-                } else {
-                    metadata["indirect"] = serde_json::json!({
-                        "qcow2": file, "cmdline": "console=ttyS0",
-                        "mok_list": file, "mok_list_trusted": file, "mok_list_x": file
-                    });
+                match boot_mode {
+                    BootMode::Direct => {
+                        metadata["direct"] = serde_json::json!({"kernel": file, "initrd": file});
+                    }
+                    BootMode::Indirect => {
+                        metadata["indirect"] = serde_json::json!({
+                            "qcow2": file, "cmdline": "console=ttyS0",
+                            "mok_list": file, "mok_list_trusted": file, "mok_list_x": file
+                        });
+                    }
                 }
                 metadata[section][field] = invalid.clone();
                 let error = validate_metadata(
@@ -3268,7 +3333,7 @@ mod tests {
                 |inputs| {
                     let machine = inputs.boot_inputs.build_machine(
                         inputs.memory_size,
-                        true,
+                        BootMode::Direct,
                         Path::new("metadata.json"),
                         false,
                         inputs.qemu_release,
@@ -3543,7 +3608,7 @@ mod tests {
                 selection: MeasurementSelection::from(&config),
                 boot_inputs: ResolvedBootInputs::new(&config.metadata, &image_config).unwrap(),
                 memory_size: None,
-                direct_boot: true,
+                boot_mode: BootMode::Direct,
                 create_acpi_table: false,
                 qemu_release: None,
                 qemu_pkg: None,
@@ -3564,12 +3629,20 @@ mod tests {
     #[test]
     fn measurements_transcript_requires_only_selected_metadata() {
         let directory = tempfile::tempdir().unwrap();
-        for (selector, direct_boot, expected_error) in [
-            ("mrtd", true, None),
-            ("rtmr1", true, None),
-            ("rtmr2", true, None),
-            ("rtmr0", true, Some("boot_config.acpi_tables is required")),
-            ("rtmr2", false, Some("indirect.cmdline is required")),
+        for (selector, boot_mode, expected_error) in [
+            ("mrtd", BootMode::Direct, None),
+            ("rtmr1", BootMode::Direct, None),
+            ("rtmr2", BootMode::Direct, None),
+            (
+                "rtmr0",
+                BootMode::Direct,
+                Some("boot_config.acpi_tables is required"),
+            ),
+            (
+                "rtmr2",
+                BootMode::Indirect,
+                Some("indirect.cmdline is required"),
+            ),
         ] {
             let config =
                 Cli::parse_from(["tdx-measure", "metadata.json", "--measurements", selector]);
@@ -3579,7 +3652,7 @@ mod tests {
                 selection: MeasurementSelection::from(&config),
                 boot_inputs: ResolvedBootInputs::new(&config.metadata, &image_config).unwrap(),
                 memory_size: None,
-                direct_boot,
+                boot_mode,
                 create_acpi_table: false,
                 qemu_release: None,
                 qemu_pkg: None,
@@ -3592,7 +3665,7 @@ mod tests {
             };
             let transcript = directory
                 .path()
-                .join(format!("{selector}-{direct_boot}.txt"));
+                .join(format!("{selector}-{boot_mode:?}.txt"));
             let result = generate_transcript(&transcript, &inputs);
             if let Some(message) = expected_error {
                 assert!(result.unwrap_err().to_string().contains(message));

@@ -28,7 +28,7 @@ pub struct Tables {
 
 impl Machine<'_> {
     pub fn build_tables(&self) -> Result<Tables> {
-        if self.direct_boot && self.create_acpi_table {
+        if self.boot_mode.is_direct() && self.create_acpi_table {
             let pkg = self
                 .qemu_pkg
                 .as_ref()

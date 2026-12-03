@@ -48,6 +48,27 @@ impl MeasurementSelection {
     };
 }
 
+/// The guest boot mode to use when computing TD measurements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootMode {
+    /// Direct kernel boot (`-kernel` with optional `-initrd`).
+    Direct,
+    /// Indirect boot through UEFI firmware and bootloader in a QCOW2 disk image.
+    Indirect,
+}
+
+impl BootMode {
+    /// Returns `true` if the guest boots directly.
+    pub const fn is_direct(self) -> bool {
+        matches!(self, Self::Direct)
+    }
+
+    /// Returns `true` if the guest boots indirectly.
+    pub const fn is_indirect(self) -> bool {
+        matches!(self, Self::Indirect)
+    }
+}
+
 #[derive(Debug, bon::Builder)]
 pub struct Machine<'a> {
     pub cpu_count: Option<u8>,
@@ -67,7 +88,7 @@ pub struct Machine<'a> {
     pub mok_list_trusted: Option<&'a str>,
     pub mok_list_x: Option<&'a str>,
     pub sbat_level: Option<&'a str>,
-    pub direct_boot: bool,
+    pub boot_mode: BootMode,
     pub metadata_path: &'a Path,
     pub create_acpi_table: bool,
     pub qemu_release: Option<(u32, u32)>,
@@ -226,61 +247,70 @@ impl Machine<'_> {
     }
 
     fn rtmr1_inputs(&self) -> Result<Rtmr1Inputs<'_>> {
-        if self.direct_boot {
-            let kernel_path = self
-                .kernel
-                .ok_or_else(|| anyhow::anyhow!("Kernel path required for direct boot"))?;
-            let qemu_release = self.qemu_release.ok_or_else(|| {
-                anyhow::anyhow!("QEMU version required for direct boot RTMR1 measurement")
-            })?;
-            Ok(Rtmr1Inputs::Direct {
-                kernel: kernel_path,
-                initrd: self.initrd,
-                memory_size: self.memory_size,
-                patch_header: kernel::measured_kernel_is_patched(qemu_release, self.ovmf_version)?,
-            })
-        } else {
-            let qcow2_path = self
-                .qcow2
-                .ok_or_else(|| anyhow::anyhow!("Qcow2 path required for indirect boot"))?;
-            Ok(Rtmr1Inputs::Indirect { qcow2: qcow2_path })
+        match self.boot_mode {
+            BootMode::Direct => {
+                let kernel_path = self
+                    .kernel
+                    .ok_or_else(|| anyhow::anyhow!("Kernel path required for direct boot"))?;
+                let qemu_release = self.qemu_release.ok_or_else(|| {
+                    anyhow::anyhow!("QEMU version required for direct boot RTMR1 measurement")
+                })?;
+                Ok(Rtmr1Inputs::Direct {
+                    kernel: kernel_path,
+                    initrd: self.initrd,
+                    memory_size: self.memory_size,
+                    patch_header: kernel::measured_kernel_is_patched(
+                        qemu_release,
+                        self.ovmf_version,
+                    )?,
+                })
+            }
+            BootMode::Indirect => {
+                let qcow2_path = self
+                    .qcow2
+                    .ok_or_else(|| anyhow::anyhow!("Qcow2 path required for indirect boot"))?;
+                Ok(Rtmr1Inputs::Indirect { qcow2: qcow2_path })
+            }
         }
     }
 
     fn rtmr2_inputs(&self) -> Result<Rtmr2Inputs<'_>> {
-        if self.direct_boot {
-            let ovmf_version = self.ovmf_version.ok_or_else(|| {
-                anyhow::anyhow!("OVMF version required for direct boot RTMR2 measurement")
-            })?;
-            Ok(Rtmr2Inputs::Direct {
-                initrd: self.initrd,
-                cmdline: self.kernel_cmdline,
-                ovmf_version,
-            })
-        } else {
-            let qcow2_path = self
-                .qcow2
-                .ok_or_else(|| anyhow::anyhow!("Qcow2 path required for indirect boot"))?;
-            let kernel_cmdline = self
-                .kernel_cmdline
-                .context("Kernel command line required for indirect boot")?;
-            let mok_list_path = self
-                .mok_list
-                .ok_or_else(|| anyhow::anyhow!("MOK list path required for indirect boot"))?;
-            let mok_list_trusted_path = self.mok_list_trusted.ok_or_else(|| {
-                anyhow::anyhow!("MOK list trusted path required for indirect boot")
-            })?;
-            let mok_list_x_path = self
-                .mok_list_x
-                .ok_or_else(|| anyhow::anyhow!("MOK list X path required for indirect boot"))?;
+        match self.boot_mode {
+            BootMode::Direct => {
+                let ovmf_version = self.ovmf_version.ok_or_else(|| {
+                    anyhow::anyhow!("OVMF version required for direct boot RTMR2 measurement")
+                })?;
+                Ok(Rtmr2Inputs::Direct {
+                    initrd: self.initrd,
+                    cmdline: self.kernel_cmdline,
+                    ovmf_version,
+                })
+            }
+            BootMode::Indirect => {
+                let qcow2_path = self
+                    .qcow2
+                    .ok_or_else(|| anyhow::anyhow!("Qcow2 path required for indirect boot"))?;
+                let kernel_cmdline = self
+                    .kernel_cmdline
+                    .context("Kernel command line required for indirect boot")?;
+                let mok_list_path = self
+                    .mok_list
+                    .ok_or_else(|| anyhow::anyhow!("MOK list path required for indirect boot"))?;
+                let mok_list_trusted_path = self.mok_list_trusted.ok_or_else(|| {
+                    anyhow::anyhow!("MOK list trusted path required for indirect boot")
+                })?;
+                let mok_list_x_path = self
+                    .mok_list_x
+                    .ok_or_else(|| anyhow::anyhow!("MOK list X path required for indirect boot"))?;
 
-            Ok(Rtmr2Inputs::Indirect {
-                qcow2: qcow2_path,
-                cmdline: kernel_cmdline,
-                mok_list: mok_list_path,
-                mok_list_trusted: mok_list_trusted_path,
-                mok_list_x: mok_list_x_path,
-            })
+                Ok(Rtmr2Inputs::Indirect {
+                    qcow2: qcow2_path,
+                    cmdline: kernel_cmdline,
+                    mok_list: mok_list_path,
+                    mok_list_trusted: mok_list_trusted_path,
+                    mok_list_x: mok_list_x_path,
+                })
+            }
         }
     }
 }
@@ -294,13 +324,35 @@ mod tests {
     /// Runtime paths for checking input validation before reading any files.
     fn direct_boot_machine() -> Machine<'static> {
         Machine::builder()
-            .direct_boot(true)
+            .boot_mode(BootMode::Direct)
             .metadata_path(Path::new(""))
             .create_acpi_table(false)
             .kernel("kernel")
             .initrd("initrd")
             .ovmf_version((2025, 5))
             .build()
+    }
+
+    #[test]
+    fn boot_mode_helpers_reflect_variant() {
+        assert!(BootMode::Direct.is_direct());
+        assert!(!BootMode::Direct.is_indirect());
+        assert!(!BootMode::Indirect.is_direct());
+        assert!(BootMode::Indirect.is_indirect());
+    }
+
+    #[test]
+    fn indirect_boot_rtmr1_and_rtmr2_require_qcow2() {
+        let mut machine = direct_boot_machine();
+        machine.boot_mode = BootMode::Indirect;
+        assert_eq!(
+            machine.measure_rtmr1().unwrap_err().to_string(),
+            "Qcow2 path required for indirect boot"
+        );
+        assert_eq!(
+            machine.measure_rtmr2().unwrap_err().to_string(),
+            "Qcow2 path required for indirect boot"
+        );
     }
 
     #[test]
@@ -335,7 +387,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let qcow2 = directory.path().join("missing.qcow2");
         let machine = Machine::builder()
-            .direct_boot(false)
+            .boot_mode(BootMode::Indirect)
             .metadata_path(directory.path())
             .create_acpi_table(false)
             .qcow2(qcow2.to_str().unwrap())
@@ -367,7 +419,7 @@ mod tests {
         let measure = |memory_size: Option<u64>, qemu_release: (u32, u32)| {
             Machine::builder()
                 .maybe_memory_size(memory_size)
-                .direct_boot(true)
+                .boot_mode(BootMode::Direct)
                 .metadata_path(dir.path())
                 .create_acpi_table(false)
                 .kernel(kernel_str)
@@ -402,7 +454,7 @@ mod tests {
         let measure = |memory_size: Option<u64>, qemu_release: (u32, u32)| {
             Machine::builder()
                 .maybe_memory_size(memory_size)
-                .direct_boot(true)
+                .boot_mode(BootMode::Direct)
                 .metadata_path(dir.path())
                 .create_acpi_table(false)
                 .kernel(kernel_str)
@@ -447,7 +499,7 @@ mod tests {
 
         let direct_boot = || {
             Machine::builder()
-                .direct_boot(true)
+                .boot_mode(BootMode::Direct)
                 .metadata_path(directory.path())
                 .create_acpi_table(false)
                 .initrd(initrd.to_str().unwrap())

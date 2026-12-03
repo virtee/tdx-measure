@@ -20,7 +20,8 @@ mod pe_kernel;
 
 use sha2::{Digest, Sha384};
 use tdx_measure::{
-    ovmf_exposes_smbios_measurement, parse_ovmf_version, ImageConfig, Machine, MeasurementSelection,
+    ovmf_exposes_smbios_measurement, parse_ovmf_version, BootMode, ImageConfig, Machine,
+    MeasurementSelection,
 };
 
 fn fixtures_dir() -> PathBuf {
@@ -132,7 +133,7 @@ fn direct_runtime_rtmr2_matches_expected_json() {
                     .map(|path| path.to_str().expect("UTF-8 initrd path")),
             )
             .maybe_kernel_cmdline(direct.cmdline.as_deref())
-            .direct_boot(true)
+            .boot_mode(BootMode::Direct)
             .metadata_path(&metadata_path)
             .create_acpi_table(false)
             // The captured firmware predates the OVMF change from appending to prefixing the initrd argument.
@@ -234,7 +235,7 @@ impl PlatformFixture {
             .maybe_rsdp(acpi_override)
             .maybe_table_loader(acpi_override)
             .maybe_smbios(self.smbios.as_deref())
-            .direct_boot(true)
+            .boot_mode(BootMode::Direct)
             .metadata_path(&self.metadata_path)
             .create_acpi_table(false)
             .ovmf_version(self.ovmf_version)
@@ -343,7 +344,7 @@ fn platform_measurements_read_current_firmware() {
         .memory_size(config.memory_size().unwrap())
         .firmware(firmware.to_str().unwrap())
         .acpi_tables(acpi.to_str().unwrap())
-        .direct_boot(true)
+        .boot_mode(BootMode::Direct)
         .metadata_path(&metadata_path)
         .create_acpi_table(false)
         .ovmf_version((2025, 2))
@@ -412,7 +413,7 @@ fn measure_selected_mrtd_and_rtmr1_matches_individual_digests() {
         .firmware(firmware.to_str().unwrap())
         .kernel(kernel.to_str().unwrap())
         .initrd(initrd.to_str().unwrap())
-        .direct_boot(true)
+        .boot_mode(BootMode::Direct)
         .metadata_path(&metadata_path)
         .create_acpi_table(false)
         .qemu_release((9, 2))

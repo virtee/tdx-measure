@@ -9,7 +9,7 @@ use sha2::{Digest, Sha384};
 
 use crate::num::read_le;
 use crate::util::{debug_print_log, measure_log, measure_sha384, read_file_data, utf16_encode};
-use crate::{Machine, OVMF_BOOT_EVENTS_VERSION, OVMF_SMBIOS_VERSION};
+use crate::{BootMode, Machine, OVMF_BOOT_EVENTS_VERSION, OVMF_SMBIOS_VERSION};
 
 const PAGE_SIZE: u64 = 0x1000;
 const MR_EXTEND_GRANULARITY: usize = 0x100;
@@ -162,30 +162,33 @@ pub fn direct_boot_boot_variable_payloads(ovmf_version: Option<(u16, u8)>) -> Re
 /// For direct boot, returns simulated BootOrder bytes (OVMF-version-dependent) and an empty entry list.
 /// For indirect boot, reads the boot order file and parses the UINT16 entry numbers.
 fn parse_boot_order(machine: &Machine) -> Result<(Vec<u8>, Vec<u16>)> {
-    if machine.direct_boot {
-        // Direct boot: simulated boot order data
-        let ovmf_version = machine.ovmf_version.ok_or_else(|| {
-            anyhow!("OVMF version is required for direct boot boot-order measurement")
-        })?;
-        Ok((direct_boot_boot_order_bytes(Some(ovmf_version)), Vec::new()))
-    } else if let Some(boot_order) = machine.boot_order.filter(|path| !path.is_empty()) {
-        // Indirect boot: read and parse the boot order file
-        let boot_order_data = read_file_data(boot_order)?;
-
-        // Validate and parse boot order data
-        if boot_order_data.len() % 2 != 0 {
-            bail!("BootOrder data length must be even (array of UINT16s)");
+    match machine.boot_mode {
+        BootMode::Direct => {
+            let ovmf_version = machine.ovmf_version.ok_or_else(|| {
+                anyhow!("OVMF version is required for direct boot boot-order measurement")
+            })?;
+            Ok((direct_boot_boot_order_bytes(Some(ovmf_version)), Vec::new()))
         }
+        BootMode::Indirect => {
+            let boot_order = machine
+                .boot_order
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| anyhow!("Boot order file is required for indirect boot"))?;
+            let boot_order_data = read_file_data(boot_order)?;
 
-        let mut boot_entries = Vec::new();
-        for chunk in boot_order_data.chunks(2) {
-            let entry_num = u16::from_le_bytes([chunk[0], chunk[1]]);
-            boot_entries.push(entry_num);
+            // Validate and parse boot order data
+            if boot_order_data.len() % 2 != 0 {
+                bail!("BootOrder data length must be even (array of UINT16s)");
+            }
+
+            let mut boot_entries = Vec::new();
+            for chunk in boot_order_data.chunks(2) {
+                let entry_num = u16::from_le_bytes([chunk[0], chunk[1]]);
+                boot_entries.push(entry_num);
+            }
+
+            Ok((boot_order_data, boot_entries))
         }
-
-        Ok((boot_order_data, boot_entries))
-    } else {
-        Err(anyhow!("Boot order file is required for indirect boot"))
     }
 }
 
@@ -365,7 +368,7 @@ impl Tdvf {
         if ovmf_exposes_fw_cfg_measurement(machine.ovmf_version) {
             rtmr0_log.push(measure_sha384(&FW_CFG_BOOT_MENU_DISABLED));
 
-            if machine.direct_boot {
+            if machine.boot_mode.is_direct() {
                 rtmr0_log.push(measure_sha384(FW_CFG_BOOTORDER));
             }
         }
@@ -391,25 +394,25 @@ impl Tdvf {
 
         rtmr0_log.push(measure_sha384(&boot_order_data));
 
-        if machine.direct_boot {
-            for boot_data in direct_boot_boot_variable_payloads(machine.ovmf_version)? {
-                rtmr0_log.push(measure_sha384(&boot_data));
-            }
-        } else {
-            for boot_entry_num in boot_entries {
-                if let Some(boot_data) = load_boot_variable_if_exists(boot_entry_num, machine)? {
+        match machine.boot_mode {
+            BootMode::Direct => {
+                for boot_data in direct_boot_boot_variable_payloads(machine.ovmf_version)? {
                     rtmr0_log.push(measure_sha384(&boot_data));
                 }
             }
-        }
-
-        // Add SbatLevel if not direct boot
-        if !machine.direct_boot {
-            rtmr0_log.push(measure_tdx_efi_variable(
-                "605DAB50-E046-4300-ABB6-3DD810DD8B23",
-                "SbatLevel",
-                Some(b"sbat,1,2021030218\n"),
-            )?);
+            BootMode::Indirect => {
+                for boot_entry_num in boot_entries {
+                    if let Some(boot_data) = load_boot_variable_if_exists(boot_entry_num, machine)?
+                    {
+                        rtmr0_log.push(measure_sha384(&boot_data));
+                    }
+                }
+                rtmr0_log.push(measure_tdx_efi_variable(
+                    "605DAB50-E046-4300-ABB6-3DD810DD8B23",
+                    "SbatLevel",
+                    Some(b"sbat,1,2021030218\n"),
+                )?);
+            }
         }
 
         debug_print_log("RTMR0", &rtmr0_log);
@@ -567,7 +570,7 @@ mod tests {
             .table_loader("")
             .boot_order("")
             .path_boot_xxxx("")
-            .direct_boot(true)
+            .boot_mode(BootMode::Direct)
             .metadata_path(std::path::Path::new(""))
             .create_acpi_table(false)
             .maybe_ovmf_version(ovmf_version.and_then(crate::parse_ovmf_version))
@@ -623,7 +626,7 @@ mod tests {
     fn indirect_boot_variable_loads_if_exists() {
         let directory = tempfile::tempdir().unwrap();
         let mut machine = dummy_machine(None);
-        machine.direct_boot = false;
+        machine.boot_mode = BootMode::Indirect;
         machine.path_boot_xxxx = Some(directory.path().to_str().unwrap());
 
         assert_eq!(load_boot_variable_if_exists(0, &machine).unwrap(), None);
@@ -638,7 +641,7 @@ mod tests {
     #[test]
     fn indirect_boot_variable_rejects_empty_directory() {
         let mut machine = dummy_machine(None);
-        machine.direct_boot = false;
+        machine.boot_mode = BootMode::Indirect;
         machine.path_boot_xxxx = Some("");
 
         let error = load_boot_variable_if_exists(1, &machine).unwrap_err();
@@ -651,7 +654,7 @@ mod tests {
     #[test]
     fn parse_boot_order_rejects_empty_path_for_indirect_boot() {
         let mut machine = dummy_machine(None);
-        machine.direct_boot = false;
+        machine.boot_mode = BootMode::Indirect;
         machine.boot_order = Some("");
 
         let error = parse_boot_order(&machine).unwrap_err();
@@ -757,7 +760,7 @@ mod tests {
             .boot_order("")
             .path_boot_xxxx("")
             .maybe_smbios(Some("/nonexistent/path/smbios.bin"))
-            .direct_boot(true)
+            .boot_mode(BootMode::Direct)
             .metadata_path(std::path::Path::new(""))
             .create_acpi_table(false)
             .maybe_ovmf_version(crate::parse_ovmf_version("edk2-stable202505"))
