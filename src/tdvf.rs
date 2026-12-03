@@ -6,6 +6,7 @@
  */
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha384};
+use std::cell::OnceCell;
 
 use crate::num::read_le;
 use crate::secure_boot;
@@ -53,6 +54,7 @@ pub(crate) enum PageAddOrder {
 pub(crate) struct Tdvf {
     fw: Vec<u8>,
     sections: Vec<TdvfSection>,
+    secure_boot_supported: OnceCell<bool>,
 }
 
 /// Measures an EFI variable event.
@@ -313,7 +315,12 @@ impl Tdvf {
             sections.push(s);
         }
 
-        Ok(Tdvf { fw, sections })
+        Ok(Tdvf {
+            fw,
+            sections,
+            // Defer the BFV scan so callers that only need TDVF metadata or other measurements avoid that work.
+            secure_boot_supported: OnceCell::new(),
+        })
     }
 
     /// Computes MRTD from the TDVF sections, adding and extending their pages in the given order.
@@ -411,11 +418,7 @@ impl Tdvf {
             }
         }
 
-        let secure_variables = secure_boot::measured_variables(
-            self.section_data(TDVF_SECTION_BFV)
-                .context("Failed to find BFV section")?,
-            cfv,
-        )?;
+        let secure_variables = secure_boot::measured_variables(self.supports_secure_boot()?, cfv)?;
         for variable in &secure_variables {
             rtmr0_log.push(measure_tdx_efi_variable(
                 variable.vendor,
@@ -531,6 +534,21 @@ impl Tdvf {
         td_hob[48..56].copy_from_slice(&end_of_hob_list.to_le_bytes());
 
         Ok(measure_sha384(&td_hob))
+    }
+
+    /// Reports whether the firmware was built with Secure Boot support rather than whether that support is enabled by the variable store.
+    /// Caches successful detection on this TDVF instance so later queries can skip walking and decompressing the BFV.
+    pub(crate) fn supports_secure_boot(&self) -> Result<bool> {
+        if let Some(&supported) = self.secure_boot_supported.get() {
+            return Ok(supported);
+        }
+        let supported = secure_boot::detect_secure_boot_support(
+            self.section_data(TDVF_SECTION_BFV)
+                .context("Failed to find BFV section")?,
+        )?;
+
+        // Leave the cell empty if detection fails because an unreadable BFV does not establish either capability result.
+        Ok(*self.secure_boot_supported.get_or_init(|| supported))
     }
 
     /// Returns the firmware bytes of the first TDVF section of the given type.
@@ -658,6 +676,7 @@ mod tests {
                 sec_type: 0,
                 attributes: ATTRIBUTE_MR_EXTEND,
             }],
+            secure_boot_supported: OnceCell::new(),
         };
 
         // Write out the TDH.MEM.PAGE.ADD and TDH.MR.EXTEND records of one page as the TDX module hashes them.
@@ -787,6 +806,7 @@ mod tests {
                     attributes: 0,
                 },
             ],
+            secure_boot_supported: OnceCell::new(),
         };
 
         let acpi_s = acpi.to_str().unwrap();
@@ -874,6 +894,7 @@ mod tests {
                     attributes: 0,
                 },
             ],
+            secure_boot_supported: OnceCell::new(),
         };
 
         let acpi_s = acpi.to_str().unwrap();

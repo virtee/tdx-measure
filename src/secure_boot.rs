@@ -72,13 +72,40 @@ impl<'a> MeasuredVariable<'a> {
     }
 }
 
-/// Returns the Secure Boot variables in measurement order, given the TDVF BFV and CFV sections.
-/// Fails when Secure Boot ends up enabled, because image verification then adds `EV_EFI_VARIABLE_AUTHORITY` events to RTMR0 that are not modeled.
+/// Returns whether the firmware is built with `SECURE_BOOT_ENABLE` (`PcdSecureBootSupported`), given its TDVF BFV section.
+pub(crate) fn detect_secure_boot_support(bfv: &[u8]) -> Result<bool> {
+    // Walk the firmware volumes in the BFV to collect file GUIDs, since OVMF identifies its DXE modules by GUID.
+    let files = ffs::file_names(bfv).context("Failed to list the files in the firmware volumes")?;
+
+    // Require the DXE core as evidence that the scan reached DXE files before interpreting a missing driver.
+    ensure!(
+        files.presence(&encode_guid(DXE_CORE)?) == Presence::Found,
+        "Failed to find the DXE core in the firmware volumes; they may use an unsupported compression"
+    );
+
+    // OVMF includes SecureBootConfigDxe only in builds with Secure Boot support, but an undecoded section could hide it.
+    match files.presence(&encode_guid(SECURE_BOOT_CONFIG_DXE)?) {
+        Presence::Found => Ok(true),
+        Presence::Absent => {
+            info!("Firmware is built without Secure Boot support (no SecureBootConfigDxe)");
+            Ok(false)
+        }
+        Presence::Unknown(skipped) => bail!(
+            "Failed to tell whether the firmware supports Secure Boot: its firmware volumes contain sections \
+             that tdx-measure cannot decode ({})",
+            skipped.join(", ")
+        ),
+    }
+}
+
+/// Returns the Secure Boot variables in measurement order.
+/// Uses the caller's Secure Boot support check instead of scanning the firmware again.
+/// Returns an error when Secure Boot is enabled because tdx-measure cannot reproduce the RTMR0 events that record which authorities allowed EFI images to load.
 pub(crate) fn measured_variables<'a>(
-    bfv: &[u8],
+    secure_boot_supported: bool,
     cfv: &'a [u8],
 ) -> Result<Vec<MeasuredVariable<'a>>> {
-    let variables = derive_variables(bfv, cfv)?;
+    let variables = derive_variables(secure_boot_supported, cfv)?;
 
     // Log presence and byte length without dumping key material.
     for variable in &variables {
@@ -95,31 +122,13 @@ pub(crate) fn measured_variables<'a>(
 }
 
 /// Combines OVMF build-time Secure Boot support with the initial CFV store to derive what DXE measures.
-fn derive_variables<'a>(bfv: &[u8], cfv: &'a [u8]) -> Result<Vec<MeasuredVariable<'a>>> {
-    let files = ffs::file_names(bfv).context("Failed to list the files in the firmware volumes")?;
-
-    // Finding the DXE core confirms the walker reached DXE firmware before we interpret a missing driver as lack of Secure Boot support.
-    ensure!(
-        files.presence(&encode_guid(DXE_CORE)?) == Presence::Found,
-        "Failed to find the DXE core in the firmware volumes; they may use an unsupported compression"
-    );
-
-    // SecureBootConfigDxe identifies build-time Secure Boot support regardless of whether PK is enrolled.
-    let secure_boot_support = match files.presence(&encode_guid(SECURE_BOOT_CONFIG_DXE)?) {
-        Presence::Found => true,
-        Presence::Absent => {
-            info!("Firmware is built without Secure Boot support (no SecureBootConfigDxe)");
-            false
-        }
-        Presence::Unknown(skipped) => bail!(
-            "Failed to tell whether the firmware supports Secure Boot: its firmware volumes contain sections \
-             that tdx-measure cannot decode ({})",
-            skipped.join(", ")
-        ),
-    };
+fn derive_variables<'a>(
+    secure_boot_supported: bool,
+    cfv: &'a [u8],
+) -> Result<Vec<MeasuredVariable<'a>>> {
     let store =
         VariableStore::parse(cfv).context("Failed to parse the UEFI variable store in the CFV")?;
-    if !secure_boot_support {
+    if !secure_boot_supported {
         // Absent-variable measurements are independent of OVMF release only if no measured variable carries a non-empty value.
         ensure_cfv_stores_no_nonempty_measured_variable(&store)?;
         return Ok(SECURE_VARIABLES
@@ -199,6 +208,9 @@ mod tests {
     use crate::varstore::tests::{cfv, variable};
     use crate::varstore::{VAR_ADDED, VAR_ADDED_IN_DELETED_TRANSITION};
 
+    const SECURE_BOOT_SUPPORTED: bool = true;
+    const SECURE_BOOT_UNSUPPORTED: bool = false;
+
     /// Builds a minimal compressed BFV containing DXE Core and optionally SecureBootConfigDxe.
     fn firmware(secure_boot_support: bool) -> Vec<u8> {
         let mut files = vec![(DXE_CORE, section(0x10, b"PE"))];
@@ -227,7 +239,15 @@ mod tests {
             variable(VAR_ADDED, EFI_GLOBAL_VARIABLE, "SecureBoot", &[]),
             variable(VAR_ADDED, EFI_IMAGE_SECURITY_DATABASE, "dbt", &[]),
         ]);
-        let variables = measured_variables(&firmware(false), &store).unwrap();
+
+        // Run detection and derivation together to verify that a build without the driver produces absent variable payloads.
+        let variables = measured_variables(
+            detect_secure_boot_support(&firmware(SECURE_BOOT_UNSUPPORTED)).unwrap(),
+            &store,
+        )
+        .unwrap();
+
+        // Check that TDVF still measures these five variables in this order, with an empty payload for each absent variable.
         assert_eq!(
             entries(&variables),
             [
@@ -249,7 +269,11 @@ mod tests {
             (EFI_IMAGE_SECURITY_DATABASE, "dbt"),
         ] {
             let store = cfv(&[variable(VAR_ADDED, vendor, name, b"x")]);
-            let error = measured_variables(&firmware(false), &store).unwrap_err();
+            let error = measured_variables(
+                detect_secure_boot_support(&firmware(SECURE_BOOT_UNSUPPORTED)).unwrap(),
+                &store,
+            )
+            .unwrap_err();
             assert!(
                 error
                     .to_string()
@@ -280,7 +304,13 @@ mod tests {
             ),
             variable(VAR_ADDED, EFI_IMAGE_SECURITY_DATABASE, "dbt", b"dbt"),
         ]);
-        let variables = measured_variables(&firmware(true), &store).unwrap();
+
+        // Run detection and derivation together to verify that finding the driver makes the stored keys eligible for measurement.
+        let variables = measured_variables(
+            detect_secure_boot_support(&firmware(SECURE_BOOT_SUPPORTED)).unwrap(),
+            &store,
+        )
+        .unwrap();
         assert_eq!(
             entries(&variables),
             [
@@ -311,7 +341,7 @@ mod tests {
                 b"second",
             ),
         ]);
-        let error = measured_variables(&firmware(true), &store).unwrap_err();
+        let error = measured_variables(SECURE_BOOT_SUPPORTED, &store).unwrap_err();
         assert!(error.to_string().contains("Ambiguous variable"), "{error}");
     }
 
@@ -319,8 +349,10 @@ mod tests {
     #[test]
     fn enrolled_platform_key_is_rejected_unless_secure_boot_enable_is_off() {
         let pk = variable(VAR_ADDED, EFI_GLOBAL_VARIABLE, "PK", b"pk");
+
+        // Assume a capable build so this test isolates how PK and SecureBootEnable affect the effective policy.
         let error =
-            measured_variables(&firmware(true), &cfv(std::slice::from_ref(&pk))).unwrap_err();
+            measured_variables(SECURE_BOOT_SUPPORTED, &cfv(std::slice::from_ref(&pk))).unwrap_err();
         assert!(
             error.to_string().contains("Secure Boot is enabled"),
             "{error}"
@@ -333,7 +365,7 @@ mod tests {
             &[0],
         );
         let store = cfv(&[pk, disabled]);
-        let variables = measured_variables(&firmware(true), &store).unwrap();
+        let variables = measured_variables(SECURE_BOOT_SUPPORTED, &store).unwrap();
         assert_eq!(
             entries(&variables)[..2],
             [
@@ -347,7 +379,9 @@ mod tests {
     #[test]
     fn empty_dbt_is_skipped() {
         let store = cfv(&[variable(VAR_ADDED, EFI_IMAGE_SECURITY_DATABASE, "dbt", &[])]);
-        let variables = measured_variables(&firmware(true), &store).unwrap();
+
+        // Assume a capable build to exercise the rule that an empty dbt is omitted even when the variable exists.
+        let variables = measured_variables(SECURE_BOOT_SUPPORTED, &store).unwrap();
         assert_eq!(
             entries(&variables),
             [
@@ -366,7 +400,7 @@ mod tests {
         // A PE32 section, then an EFI_STANDARD_COMPRESSION section
         let mut dxe = section(0x10, b"PE32");
         dxe.extend(section(0x01, &[0, 0, 0, 0, 1, 0, 0, 0]));
-        let error = measured_variables(&volume(&[(DXE_CORE, dxe)]), &cfv(&[])).unwrap_err();
+        let error = detect_secure_boot_support(&volume(&[(DXE_CORE, dxe)])).unwrap_err();
         assert!(error.to_string().contains("cannot decode"), "{error}");
     }
 
@@ -374,6 +408,6 @@ mod tests {
     #[test]
     fn firmware_without_a_dxe_core_is_rejected() {
         let region = volume(&[(SECURE_BOOT_CONFIG_DXE, section(0x10, b"PE"))]);
-        assert!(measured_variables(&region, &cfv(&[])).is_err());
+        assert!(detect_secure_boot_support(&region).is_err());
     }
 }
