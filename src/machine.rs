@@ -34,6 +34,9 @@ pub struct Machine<'a> {
     pub create_acpi_table: bool,
     pub distribution: &'a str,
     pub qemu_version: Option<&'a str>,
+    /// See `DirectBoot::patch_kernel_header`.
+    #[builder(default = true)]
+    pub patch_kernel_header: bool,
 }
 
 impl Machine<'_> {
@@ -58,8 +61,13 @@ impl Machine<'_> {
                 .initrd
                 .ok_or_else(|| anyhow::anyhow!("Initrd path required for direct boot"))?;
 
-            rtmr1 =
-                kernel::measure_rtmr1_direct(kernel_path, initrd_path, self.memory_size, 0x28000)?;
+            rtmr1 = kernel::measure_rtmr1_direct(
+                kernel_path,
+                initrd_path,
+                self.memory_size,
+                0x28000,
+                self.patch_kernel_header,
+            )?;
             rtmr2 = kernel::measure_rtmr2_direct(initrd_path, self.kernel_cmdline)?;
         } else {
             // Indirect boot
@@ -122,7 +130,14 @@ impl Machine<'_> {
                 .ok_or_else(|| anyhow::anyhow!("Initrd path required for direct boot"))?;
 
             // WARN : Carefull, when measuring the runtime only, we only compute the measurement for memory size > 0xb0000000
-            rtmr1 = kernel::measure_rtmr1_direct(kernel_path, initrd_path, 0xb0000000, 0x28000)?;
+            // (only when the header is patched: an unpatched kernel does not depend on the memory size)
+            rtmr1 = kernel::measure_rtmr1_direct(
+                kernel_path,
+                initrd_path,
+                0xb0000000,
+                0x28000,
+                self.patch_kernel_header,
+            )?;
             rtmr2 = kernel::measure_rtmr2_direct(initrd_path, self.kernel_cmdline)?;
         } else {
             // Indirect boot

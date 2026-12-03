@@ -92,21 +92,52 @@ fn patch_kernel(
     Ok(kd)
 }
 
-/// Measures a QEMU-patched TDX kernel image from file paths (for direct boot).
+/// The kernel bytes OVMF measures.
+///
+/// With `patch_header`, the setup header QEMU patches and hands over as
+/// `FW_CFG_SETUP_DATA`. Without it, the file as given: QEMU >= 10.0 also
+/// exposes the unpatched kernel as `etc/boot/kernel` (qemu commit
+/// f2594d928444, "x86/loader: expose unpatched kernel"), and OVMF from
+/// edk2-stable202502 on loads the `etc/boot/*` named blobs before the
+/// traditional ones (edk2 commit 20df7c42bd44,
+/// "OvmfPkg/QemuKernelLoaderFsDxe: add support for named blobs").
+fn measured_kernel(
+    kernel_data: Vec<u8>,
+    initrd_size: u32,
+    mem_size: u64,
+    acpi_data_size: u32,
+    patch_header: bool,
+) -> Result<Vec<u8>> {
+    if !patch_header {
+        return Ok(kernel_data);
+    }
+    patch_kernel(&kernel_data, initrd_size, mem_size, acpi_data_size)
+        .context("Failed to patch kernel")
+}
+
+/// Measures a TDX kernel image from file paths (for direct boot).
 pub(crate) fn measure_rtmr1_direct(
     kernel_path: &str,
     initrd_path: &str,
     mem_size: u64,
     acpi_data_size: u32,
+    patch_header: bool,
 ) -> Result<Vec<u8>> {
     // Read kernel and initrd files
     let kernel_data = fs::read(kernel_path).context("Failed to read kernel file")?;
-    let initrd_data = fs::read(initrd_path).context("Failed to read initrd file")?;
-    let initrd_size = initrd_data.len() as u32;
+    let initrd_size = fs::metadata(initrd_path)
+        .context("Failed to read initrd file")?
+        .len()
+        .try_into()
+        .context("initrd is too large")?;
 
-    // Patch kernel to mimic QEMU's behavior
-    let kd = patch_kernel(&kernel_data, initrd_size, mem_size, acpi_data_size)
-        .context("Failed to patch kernel")?;
+    let kd = measured_kernel(
+        kernel_data,
+        initrd_size,
+        mem_size,
+        acpi_data_size,
+        patch_header,
+    )?;
     let kernel_hash = authenticode_sha384_hash(&kd).context("Failed to compute kernel hash")?;
 
     // Compute RTMR1 log
@@ -138,4 +169,37 @@ pub(crate) fn measure_rtmr2_direct(initrd_path: &str, kernel_cmdline: &str) -> R
 
     debug_print_log("RTMR2", &rtmr2_log);
     Ok(measure_log(&rtmr2_log))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::measured_kernel;
+
+    /// A bzImage-shaped buffer: boot protocol 2.15, LOADED_HIGH set.
+    fn kernel() -> Vec<u8> {
+        let mut k = vec![0u8; 0x2000];
+        k[0x206..0x208].copy_from_slice(&0x020f_u16.to_le_bytes());
+        k[0x211] = 0x01;
+        k
+    }
+
+    #[test]
+    fn unpatched_kernel_is_measured_as_given() {
+        let k = kernel();
+        let measured = measured_kernel(k.clone(), 0x1000, 8 << 30, 0x28000, false).unwrap();
+        assert_eq!(measured, k);
+    }
+
+    #[test]
+    fn patched_kernel_carries_qemu_header_fields() {
+        let k = kernel();
+        let measured = measured_kernel(k.clone(), 0x1000, 8 << 30, 0x28000, true).unwrap();
+        assert_ne!(measured, k);
+        assert_eq!(measured[0x210], 0xb0, "type_of_loader");
+        assert_eq!(
+            &measured[0x21c..0x220],
+            &0x1000_u32.to_le_bytes(),
+            "ramdisk_size"
+        );
+    }
 }
