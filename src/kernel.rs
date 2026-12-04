@@ -83,7 +83,7 @@ fn patch_kernel(
 
         // QEMU places the initrd below `below_4g_mem_size - acpi_data_size`.
         // Use checked subtraction to avoid u32 underflow when memory <= acpi_data_size.
-        // For example, a bare number like "4" without a unit suffix parses as 4 bytes.
+        // For example, "4B" or "0x4" parses as 4 bytes.
         let Some(max_initrd_addr) = below_4g_mem_size
             .checked_sub(acpi_data_size)
             .and_then(|available| available.checked_sub(1))
