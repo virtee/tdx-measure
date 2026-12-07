@@ -6,12 +6,9 @@
 use crate::util::utf16_encode;
 use crate::{
     measure_log, measure_sha384,
-    util::{authenticode_sha384_hash, debug_print_log},
+    util::{authenticode_sha384_hash, debug_print_log, read_file_data},
 };
 use anyhow::{bail, Context, Result};
-use log::debug;
-use std::fs;
-use std::path::Path;
 use std::process::Command;
 
 /// Helper function to download a file using guestfish
@@ -170,24 +167,6 @@ fn extract_gpt_event_data(qcow2_path: &str) -> Result<Vec<u8>> {
     Ok(gpt_event_data)
 }
 
-/// Reads the data from a file
-fn read_file_data(filename: &str) -> Result<Vec<u8>> {
-    let path = Path::new(filename);
-    if path.exists() {
-        match fs::read(path) {
-            Ok(data) => Ok(data),
-            Err(e) => {
-                debug!("Failed to read {}: {}", filename, e);
-                // Return empty data if file doesn't exist or can't be read
-                Ok(Vec::new())
-            }
-        }
-    } else {
-        debug!("File {} not found, using empty data", filename);
-        Ok(Vec::new())
-    }
-}
-
 /// Extracts the kernel version from the command line BOOT_IMAGE parameter
 fn extract_kernel_version_from_cmdline(cmdline: &str) -> Result<String> {
     // Look for BOOT_IMAGE parameter
@@ -268,4 +247,52 @@ pub fn measure_rtmr2_from_qcow2(
 
     debug_print_log("RTMR2", &rtmr2_log);
     Ok(measure_log(&rtmr2_log))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indirect_boot_mok_read_errors_are_reported() {
+        let directory = tempfile::tempdir().unwrap();
+
+        let empty_path = directory.path().join("empty.bin");
+        std::fs::write(&empty_path, []).unwrap();
+        let empty_arg = empty_path.to_str().unwrap();
+
+        let missing_path = directory.path().join("missing.bin");
+        let missing_arg = missing_path.to_str().unwrap();
+
+        let directory_as_file = directory.path().to_str().unwrap();
+
+        // Both missing paths and existing unreadable paths (such as a directory) must fail for every MOK input.
+        for bad_path in [missing_arg, directory_as_file] {
+            let expected_prefix = format!("Failed to load file {bad_path}:");
+            for (mok_list, mok_list_trusted, mok_list_x) in [
+                (bad_path, empty_arg, empty_arg),
+                (empty_arg, bad_path, empty_arg),
+                (empty_arg, empty_arg, bad_path),
+            ] {
+                let err = measure_rtmr2_from_qcow2(
+                    "unused.qcow2",
+                    "BOOT_IMAGE=/vmlinuz-test",
+                    mok_list,
+                    mok_list_trusted,
+                    mok_list_x,
+                )
+                .unwrap_err();
+                assert!(err.to_string().starts_with(&expected_prefix), "{err}");
+            }
+        }
+
+        // Present empty MOK files must pass MOK loading and proceed to command-line parsing.
+        let err = measure_rtmr2_from_qcow2("unused.qcow2", "", empty_arg, empty_arg, empty_arg)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Could not extract kernel version from command line"),
+            "{err}"
+        );
+    }
 }
