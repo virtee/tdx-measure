@@ -12,6 +12,9 @@
 //!
 //! The direct-runtime cases separately check RTMR2 from metadata and captured
 //! expectations without requiring a kernel image or full event logs.
+//! The tdvf-before-202411 case checks MRTD, RTMR0, RTMR1 and RTMR2 against a live TD
+//! capture with OVMF 2024.02-3+tdx1.0 and needs the inputs prepared by
+//! tests/fetch_tdvf_before_202411_runtime.sh.
 
 use std::path::{Path, PathBuf};
 
@@ -148,6 +151,112 @@ fn direct_runtime_rtmr2_matches_expected_json() {
     }
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct RuntimeCaptureExpected {
+    mrtd: String,
+    rtmr0: String,
+    rtmr0_events: Vec<String>,
+    rtmr1: String,
+    rtmr1_events: Vec<String>,
+    rtmr2: String,
+    rtmr2_events: Vec<String>,
+}
+
+#[test]
+fn tdvf_before_202411_matches_live_td_capture() {
+    let fixture = fixtures_dir().join("tdvf-before-202411");
+    let metadata_path = fixture.join("metadata-runtime.json");
+    let config: ImageConfig = serde_json::from_reader(
+        std::fs::File::open(&metadata_path).expect("read runtime metadata"),
+    )
+    .expect("parse runtime metadata");
+    let expected: RuntimeCaptureExpected = serde_json::from_reader(
+        std::fs::File::open(fixture.join("expected.json")).expect("read expected.json"),
+    )
+    .expect("parse expected.json");
+
+    // Check that the recorded event sequences reconstruct the captured registers before measuring from inputs.
+    assert_eq!(
+        replay_event_digests(&expected.rtmr0_events),
+        expected.rtmr0,
+        "replayed RTMR0"
+    );
+    assert_eq!(
+        replay_event_digests(&expected.rtmr1_events),
+        expected.rtmr1,
+        "replayed RTMR1"
+    );
+    assert_eq!(
+        replay_event_digests(&expected.rtmr2_events),
+        expected.rtmr2,
+        "replayed RTMR2"
+    );
+
+    let boot_config = config.boot_config.as_ref().expect("boot_config required");
+    let direct = config.direct.as_ref().expect("direct config required");
+    let bios = fixture.join(boot_config.bios.as_deref().expect("bios required"));
+    assert!(
+        bios.is_file(),
+        "{} missing — run `tests/fetch_ovmf.sh`",
+        bios.display()
+    );
+    // tests/fetch_tdvf_before_202411_runtime.sh downloads the kernel and initrd.
+    let kernel = fixture.join(direct.kernel.as_deref().expect("kernel required"));
+    let initrd = fixture.join(direct.initrd.as_deref().expect("initrd required"));
+    let acpi_path = fixture.join(
+        boot_config
+            .acpi_tables
+            .as_deref()
+            .expect("acpi_tables required"),
+    );
+    for input in [&kernel, &initrd] {
+        assert!(
+            input.is_file(),
+            "{} missing — run `tests/fetch_tdvf_before_202411_runtime.sh`",
+            input.display()
+        );
+    }
+
+    let machine = Machine::builder()
+        .maybe_cpu_count(boot_config.cpus)
+        .memory_size(config.memory_size().expect("memory size"))
+        .firmware(bios.to_str().expect("UTF-8 firmware path"))
+        .acpi_tables(acpi_path.to_str().expect("UTF-8 ACPI path"))
+        .kernel(kernel.to_str().expect("UTF-8 kernel path"))
+        .initrd(initrd.to_str().expect("UTF-8 initrd path"))
+        .maybe_kernel_cmdline(direct.cmdline.as_deref())
+        .boot_mode(BootMode::Direct)
+        .metadata_path(&metadata_path)
+        .create_acpi_table(false)
+        // The capture ran QEMU 8.2.2, which writes the initrd size and load address into the kernel setup header before OVMF hashes the kernel.
+        .qemu_release((8, 2))
+        // An OVMF version before 2024.11 also selects the page order of the capture's host stack, which adds all pages of a TDVF section before extending them.
+        .ovmf_version(parse_ovmf_version("2024.02-3+tdx1.0").expect("OVMF version"))
+        .build();
+    // Check the public measurement path against the captured registers without using the recorded event digests as inputs.
+    assert_eq!(
+        hex::encode(machine.measure_mrtd().unwrap()),
+        expected.mrtd,
+        "MRTD must reproduce the live TD capture"
+    );
+    assert_eq!(
+        hex::encode(machine.measure_rtmr0().unwrap()),
+        expected.rtmr0,
+        "RTMR0 must reproduce the live TD capture"
+    );
+    assert_eq!(
+        hex::encode(machine.measure_rtmr1().unwrap()),
+        expected.rtmr1,
+        "RTMR1 must reproduce the live TD capture"
+    );
+    // This firmware appends `initrd=initrd` to the command line that RTMR2 measures before the initrd.
+    assert_eq!(
+        hex::encode(machine.measure_rtmr2().unwrap()),
+        expected.rtmr2,
+        "RTMR2 must reproduce the live TD capture"
+    );
+}
+
 /// Reads metadata.json and returns the parsed config plus its path, for the caller to resolve fixture-relative fields and build a Machine to measure platform registers on.
 fn machine_for(fixture: &Path) -> (ImageConfig, PathBuf) {
     let raw = std::fs::read_to_string(fixture.join("metadata.json")).expect("read metadata.json");
@@ -160,6 +269,10 @@ fn shared_ovmf_present() {
     assert!(
         ovmf_path().is_file(),
         "tests/fixtures/OVMF.fd missing — run `tests/fetch_ovmf.sh`"
+    );
+    assert!(
+        fixtures_dir().join("OVMF-2024.02-3+tdx1.0.fd").is_file(),
+        "tests/fixtures/OVMF-2024.02-3+tdx1.0.fd missing — run `tests/fetch_ovmf.sh`"
     );
 }
 

@@ -1,0 +1,13 @@
+{
+    "boot_config": {
+        "cpus": 4,
+        "memory": "2G",
+        "bios": "../OVMF-2024.02-3+tdx1.0.fd",
+        "acpi_tables": "acpi_tables.bin"
+    },
+    "direct": {
+        "kernel": "vmlinuz-7.0.0-38-generic",
+        "initrd": "initrd.img-7.0.0-38-generic",
+        "cmdline": "root=/dev/sda1 console=ttyS0"
+    }
+}

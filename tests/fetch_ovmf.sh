@@ -2,7 +2,7 @@
 # Ensure the shared and versioned OVMF fixtures for the test suite are present.
 #
 # Usage: tests/fetch_ovmf.sh [--shared-only|--versioned-only]
-#   Fetch shared OVMF.fd (Ubuntu 25.04 edk2 package) to tests/fixtures/OVMF.fd.
+#   Fetch shared OVMF.fd (Ubuntu 25.04 edk2) and OVMF-2024.02-3+tdx1.0.fd (Canonical TDX PPA) to tests/fixtures/.
 #   Build versioned OVMF-edk2-stableYYYYMM.fd images from edk2 tags via ./Dockerfile.edk2-ovmf-build.
 #   Versions defined in the versions array below.
 #   With no argument, both steps run (the one-time local setup).
@@ -78,13 +78,19 @@ ensure_deb_firmware() {
     rm -rf "$tmp_deb" "$extract_dir"
 }
 
-# Fetch the shared Ubuntu OVMF fixture.
-ensure_shared_ovmf_fixture() {
+# Fetch the shared Ubuntu OVMF fixture and the firmware of the `tdvf-before-202411` fixture.
+# OVMF-2024.02-3+tdx1.0.fd comes from Canonical's ppa:kobuk-team/tdx-release build `2024.02-3+tdx1.0` for noble; the Launchpad librarian URL stays valid after the PPA supersedes the package.
+ensure_shared_ovmf_fixtures() {
     ensure_deb_firmware \
         https://archive.ubuntu.com/ubuntu/pool/main/e/edk2/ovmf_2025.02-3ubuntu2_all.deb \
         usr/share/ovmf/OVMF.fd \
         "$here/fixtures/OVMF.fd" \
         9e807cb2cd4313406a3aa4becc0836671a5c64ca7bdc08a45e15260184b446bf
+    ensure_deb_firmware \
+        https://launchpadlibrarian.net/737832988/ovmf_2024.02-3+tdx1.0_all.deb \
+        usr/share/ovmf/OVMF.fd \
+        "$here/fixtures/OVMF-2024.02-3+tdx1.0.fd" \
+        d0161803695d45108d105a4a56441595f00742ba177a6ba92ae6c3c288289dca
 }
 
 # Build one versioned upstream EDK2 OVMF fixture from fully pinned source and toolchain inputs.
@@ -171,7 +177,7 @@ ensure_versioned_ovmf_fixture() {
 
 # Prepare the shared firmware before processing every independently versioned upstream fixture.
 if [[ "$mode" == "all" || "$mode" == "--shared-only" ]]; then
-    ensure_shared_ovmf_fixture
+    ensure_shared_ovmf_fixtures
 fi
 if [[ "$mode" == "all" || "$mode" == "--versioned-only" ]]; then
     versioned_builds='[

@@ -112,12 +112,14 @@ jobs:
         key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
         restore-keys: |
           cargo-${{ runner.os }}-
-    - name: Cache shared OVMF.fd
+    - name: Cache shared OVMF fixtures
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
       with:
-        path: tests/fixtures/OVMF.fd
+        path: |
+          tests/fixtures/OVMF.fd
+          tests/fixtures/OVMF-2024.02-3+tdx1.0.fd
         key: ovmf-fd-${{ hashFiles('tests/fetch_ovmf.sh') }}
-    - name: Fetch shared OVMF.fd
+    - name: Fetch shared OVMF fixtures
       run: ./tests/fetch_ovmf.sh --shared-only
     - name: Cache direct-boot kernel
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
@@ -126,6 +128,15 @@ jobs:
         key: direct-boot-kernel-${{ hashFiles('tests/fetch_kernel.sh') }}
     - name: Fetch direct-boot kernel
       run: ./tests/fetch_kernel.sh
+    - name: Cache tdvf-before-202411 kernel and initrd
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      with:
+        path: |
+          tests/fixtures/tdvf-before-202411/vmlinuz-7.0.0-38-generic
+          tests/fixtures/tdvf-before-202411/initrd.img-7.0.0-38-generic
+        key: tdvf-before-202411-${{ hashFiles('tests/fetch_tdvf_before_202411_runtime.sh') }}
+    - name: Prepare tdvf-before-202411 fixture inputs
+      run: ./tests/fetch_tdvf_before_202411_runtime.sh
     - name: Restore versioned OVMF fixtures
       # Read-only: build-ovmf-edk2 is the only job that writes this cache entry.
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
@@ -186,12 +197,14 @@ jobs:
         key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
         restore-keys: |
           cargo-${{ runner.os }}-
-    - name: Cache shared OVMF.fd
+    - name: Cache shared OVMF fixtures
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
       with:
-        path: tests/fixtures/OVMF.fd
+        path: |
+          tests/fixtures/OVMF.fd
+          tests/fixtures/OVMF-2024.02-3+tdx1.0.fd
         key: ovmf-fd-${{ hashFiles('tests/fetch_ovmf.sh') }}
-    - name: Fetch shared OVMF.fd
+    - name: Fetch shared OVMF fixtures
       run: ./tests/fetch_ovmf.sh --shared-only
     - name: Restore versioned OVMF fixtures
       # Read-only: build-ovmf-edk2 is the only job that writes this cache entry.

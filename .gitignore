@@ -35,6 +35,7 @@ Thumbs.db
 *.out
 
 !tests/fixtures/direct-runtime/*.json
+!tests/fixtures/tdvf-before-202411/*.json
 
 # Python
 __pycache__/
