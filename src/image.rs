@@ -6,16 +6,185 @@
 use crate::util::utf16_encode;
 use crate::{
     measure_log, measure_sha384,
+    tdvf::{classify_load_option, LoadOptionTarget},
     util::{authenticode_sha384_hash, debug_print_log, read_file_data},
 };
 use anyhow::{bail, ensure, Context, Result};
+use std::collections::HashMap;
 use std::process::Command;
 
+/// Root directory on the ESP scanned by `fbx64.efi` for per-vendor `BOOTX64.CSV`/`BOOT.CSV` files.
+const EFI_DIR_PATH: &str = "/boot/efi/EFI";
+/// The removable-media loader that OVMF starts when no boot option names a file: shim, which runs `fbx64.efi` next
+/// to it to create the boot options from `BOOTX64.CSV` and start the first of them.
+const FALLBACK_SHIM_PATH: &str = "/boot/efi/EFI/BOOT/BOOTX64.EFI";
+const FALLBACK_PATH: &str = "/boot/efi/EFI/BOOT/fbx64.efi";
+/// The boot entries that `fbx64.efi` creates for the installed shim; it starts the first one.
+const FALLBACK_CSV_PATH: &str = "/boot/efi/EFI/ubuntu/BOOTX64.CSV";
+/// The installed shim, relative to the directory of `FALLBACK_CSV_PATH`.
+const INSTALLED_SHIM: &str = "shimx64.efi";
+/// Where OVMF without Secure Boot support saves the UEFI variables, including the boot options, on the ESP.
+const NV_VARS_PATH: &str = "/boot/efi/NvVars";
 /// Identifies the guest OS, see os-release(5).
 const OS_RELEASE_PATH: &str = "/etc/os-release";
 /// The `ID` and `VERSION_ID` of the only guest OS whose indirect boot tdx-measure models.
 /// Later Ubuntu releases measure boot events that tdx-measure does not model yet.
 const SUPPORTED_GUEST_OS: (&str, &str) = ("ubuntu", "24.04");
+
+/// Returns whether a regular file exists in the disk image
+fn guestfish_is_file(qcow2_path: &str, path: &str) -> Result<bool> {
+    let output = Command::new("guestfish")
+        .args(["--ro", "-a", qcow2_path, "-i", "is-file", path])
+        .output()
+        .with_context(|| format!("Failed to check for {path}"))?;
+    if !output.status.success() {
+        bail!(
+            "Failed to check for {path}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    match String::from_utf8_lossy(&output.stdout).trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => bail!("Unexpected guestfish is-file output for {path}: {other}"),
+    }
+}
+
+/// `EFI_GLOBAL_VARIABLE` GUID (`8BE4DF61-93CA-11D2-AA0D-00E098032B8C`) in EFI mixed-endian byte order.
+const EFI_GLOBAL_VARIABLE_GUID: [u8; 16] = [
+    0x61, 0xDF, 0xE4, 0x8B, 0xCA, 0x93, 0xD2, 0x11, 0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C,
+];
+/// `EFI_LOAD_OPTION.Attributes` flags (UEFI spec section 3.1.3).
+const LOAD_OPTION_ACTIVE: u32 = 0x0000_0001;
+const LOAD_OPTION_CATEGORY: u32 = 0x0000_1F00;
+const LOAD_OPTION_CATEGORY_BOOT: u32 = 0x0000_0000;
+
+/// Returns whether the ESP holds a saved non-fallback boot option in OVMF's `NvVars` store.
+pub fn esp_has_saved_boot_option(qcow2_path: &str) -> Result<bool> {
+    if !guestfish_is_file(qcow2_path, NV_VARS_PATH)? {
+        return Ok(false);
+    }
+    let data = guestfish_download(qcow2_path, NV_VARS_PATH)
+        .with_context(|| format!("Failed to read {NV_VARS_PATH} from {qcow2_path}"))?;
+    nv_vars_has_saved_boot_option(&data)
+        .with_context(|| format!("Failed to parse {NV_VARS_PATH} in {qcow2_path}"))
+}
+
+/// Parses an EDK2 `SerializeVariablesLib` (`NvVars`) store and returns whether `BootOrder` starts an active
+/// boot-category `Boot####` entry that does not boot through shim's removable-media fallback.
+///
+/// An empty store contains no variables and returns `Ok(false)`.
+pub(crate) fn nv_vars_has_saved_boot_option(data: &[u8]) -> Result<bool> {
+    let mut pos = 0;
+    let mut boot_order: Option<Vec<u16>> = None;
+    let mut boot_options: HashMap<u16, &[u8]> = HashMap::new();
+
+    while pos < data.len() {
+        let take = |pos: &mut usize, len: usize, field: &str| -> Result<&[u8]> {
+            let end = pos
+                .checked_add(len)
+                .filter(|&end| end <= data.len())
+                .with_context(|| format!("Truncated NvVars while reading {field}"))?;
+            let slice = &data[*pos..end];
+            *pos = end;
+            Ok(slice)
+        };
+        let take_u32 = |pos: &mut usize, field: &str| -> Result<u32> {
+            let bytes = take(pos, 4, field)?;
+            Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+        };
+
+        let name_size = take_u32(&mut pos, "VariableNameSize")? as usize;
+        ensure!(
+            name_size >= 2 && name_size.is_multiple_of(2),
+            "Invalid NvVars VariableNameSize {name_size}"
+        );
+        let name_bytes = take(&mut pos, name_size, "VariableName")?;
+        let name_u16: Vec<u16> = name_bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let Some((&0, name_body)) = name_u16.split_last() else {
+            bail!("NvVars VariableName is not NUL-terminated");
+        };
+        let name =
+            String::from_utf16(name_body).context("Invalid UTF-16 in NvVars VariableName")?;
+
+        let guid = take(&mut pos, 16, "VendorGuid")?;
+        let _attributes = take_u32(&mut pos, "Attributes")?;
+        let data_size = take_u32(&mut pos, "DataSize")? as usize;
+        let value = take(&mut pos, data_size, "Data")?;
+
+        if guid != EFI_GLOBAL_VARIABLE_GUID {
+            continue;
+        }
+        if name == "BootOrder" {
+            ensure!(
+                value.len().is_multiple_of(2),
+                "BootOrder in NvVars has odd byte length {}",
+                value.len()
+            );
+            boot_order = Some(
+                value
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect(),
+            );
+        } else if let Some(hex_num) = name.strip_prefix("Boot") {
+            if hex_num.len() == 4
+                && hex_num
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())
+            {
+                let num = u16::from_str_radix(hex_num, 16).unwrap();
+                boot_options.insert(num, value);
+            }
+        }
+    }
+
+    let Some(order) = boot_order else {
+        return Ok(false);
+    };
+    let mut first_active: Option<(u16, LoadOptionTarget)> = None;
+    let mut saved_non_fallback: Option<u16> = None;
+    for num in order {
+        let Some(&option) = boot_options.get(&num) else {
+            continue;
+        };
+        ensure!(
+            option.len() >= 4,
+            "Boot{num:04X} in NvVars is shorter than EFI_LOAD_OPTION.Attributes"
+        );
+        let attrs = u32::from_le_bytes(option[0..4].try_into().unwrap());
+        let target = classify_load_option(option)
+            .with_context(|| format!("Failed to parse Boot{num:04X} in NvVars"))?;
+        if saved_non_fallback.is_none() && !matches!(target, LoadOptionTarget::Fallback) {
+            saved_non_fallback = Some(num);
+        }
+        if first_active.is_none()
+            && attrs & LOAD_OPTION_ACTIVE != 0
+            && (attrs & LOAD_OPTION_CATEGORY) == LOAD_OPTION_CATEGORY_BOOT
+        {
+            first_active = Some((num, target));
+        }
+    }
+    match first_active {
+        Some((_, LoadOptionTarget::InstalledShim)) => Ok(true),
+        Some((num, LoadOptionTarget::Unsupported(path))) => bail!(
+            "Boot{num:04X} in NvVars starts {path:?}, not the installed Ubuntu shim or the removable-media loader; \
+             tdx-measure does not model that boot chain"
+        ),
+        Some((_, LoadOptionTarget::Fallback)) | None => {
+            if let Some(other) = saved_non_fallback {
+                bail!(
+                    "Unsupported mixed persisted boot options in NvVars: OVMF would start shim's fallback, \
+                     but Boot{other:04X} is already saved in BootOrder and measured into RTMR0 before booting"
+                );
+            }
+            Ok(false)
+        }
+    }
+}
 
 /// Fails unless the disk image holds Ubuntu 24.04, the only guest OS whose indirect boot tdx-measure models.
 pub fn ensure_supported_guest_os(qcow2_path: &str) -> Result<()> {
@@ -226,6 +395,7 @@ fn extract_kernel_version_from_cmdline(cmdline: &str) -> Result<String> {
 
 fn build_rtmr1_indirect_log(
     gpt_hash: Vec<u8>,
+    fallback_hashes: &[Vec<u8>],
     shim_hash: Vec<u8>,
     grub_hash: Vec<u8>,
     separator_in_rtmr0: bool,
@@ -236,6 +406,7 @@ fn build_rtmr1_indirect_log(
         rtmr1_log.push(measure_sha384(&[0x00, 0x00, 0x00, 0x00])); // Separator
     }
     rtmr1_log.push(gpt_hash);
+    rtmr1_log.extend_from_slice(fallback_hashes);
     rtmr1_log.push(shim_hash);
     rtmr1_log.push(grub_hash);
     rtmr1_log.push(measure_sha384(b"Exit Boot Services Invocation"));
@@ -243,8 +414,92 @@ fn build_rtmr1_indirect_log(
     rtmr1_log
 }
 
-/// Main function to measure RTMR1 from a qcow2 disk image
-pub fn measure_rtmr1_from_qcow2(qcow2_path: &str, separator_in_rtmr0: bool) -> Result<Vec<u8>> {
+/// Validated fallback PE hashes measured into RTMR1 during a shim fallback boot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FallbackChain {
+    hashes: Vec<Vec<u8>>,
+}
+
+/// Lists paths relative to `/boot/efi/EFI` inside the disk image.
+fn guestfish_list_efi_files(qcow2_path: &str) -> Result<Vec<String>> {
+    let output = Command::new("guestfish")
+        .args(["--ro", "-a", qcow2_path, "-i", "find", EFI_DIR_PATH])
+        .output()
+        .with_context(|| format!("Failed to list {EFI_DIR_PATH}"))?;
+    if !output.status.success() {
+        bail!(
+            "Failed to list {EFI_DIR_PATH}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect())
+}
+
+/// Validates `EFI/ubuntu/BOOTX64.CSV`, ensures no competing fallback CSV exists in another vendor directory,
+/// and hashes `BOOTX64.EFI` and `fbx64.efi` from `qcow2_path`.
+/// Run during shared indirect-boot preparation so every image-backed fallback measurement
+/// (RTMR0, RTMR1, RTMR2) verifies the fallback chain before emitting doubled events.
+pub(crate) fn read_fallback_chain(qcow2_path: &str) -> Result<FallbackChain> {
+    read_fallback_chain_with(
+        || guestfish_list_efi_files(qcow2_path),
+        |path| guestfish_download(qcow2_path, path),
+    )
+}
+
+/// Fails if any non-`BOOT`, non-`ubuntu` directory under `/boot/efi/EFI` holds a `BOOTX64.CSV` or `BOOT.CSV`.
+/// `fbx64.efi` scans every non-`BOOT` directory under `\EFI\`, so another directory's CSV could run first.
+fn ensure_no_competing_fallback_csv(efi_entries: &[String]) -> Result<()> {
+    for entry in efi_entries {
+        let trimmed = entry.trim().trim_start_matches('/');
+        let mut parts = trimmed.split('/');
+        let (Some(dir), Some(file), None) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if dir.eq_ignore_ascii_case("BOOT") || dir.eq_ignore_ascii_case("ubuntu") {
+            continue;
+        }
+        if file.eq_ignore_ascii_case("BOOTX64.CSV") || file.eq_ignore_ascii_case("BOOT.CSV") {
+            bail!(
+                "Competing fallback CSV {EFI_DIR_PATH}/{dir}/{file} found; \
+                 fbx64.efi scans every non-BOOT directory under EFI, so tdx-measure cannot assume \
+                 {FALLBACK_CSV_PATH} supplies the first boot entry"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn read_fallback_chain_with(
+    list_efi_files: impl FnOnce() -> Result<Vec<String>>,
+    mut read_file: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<FallbackChain> {
+    ensure_no_competing_fallback_csv(&list_efi_files()?)?;
+    let csv = read_file(FALLBACK_CSV_PATH)
+        .with_context(|| format!("Shim's fallback boot needs {FALLBACK_CSV_PATH}"))?;
+    ensure_fallback_starts_installed_shim(&csv)
+        .with_context(|| format!("Unsupported {FALLBACK_CSV_PATH}"))?;
+    let mut hashes = Vec::with_capacity(2);
+    for path in [FALLBACK_SHIM_PATH, FALLBACK_PATH] {
+        let data = read_file(path).with_context(|| format!("Shim's fallback boot needs {path}"))?;
+        let hash = authenticode_sha384_hash(&data)
+            .with_context(|| format!("Failed to compute the hash of {path}"))?;
+        hashes.push(hash);
+    }
+    Ok(FallbackChain { hashes })
+}
+
+/// Main function to measure RTMR1 from a qcow2 disk image.
+/// With `shim_fallback`, OVMF starts `BOOTX64.EFI`, which starts `fbx64.efi`, which starts the installed shim;
+/// pass an already validated [`FallbackChain`] to avoid re-reading the fallback files from `qcow2_path`.
+pub fn measure_rtmr1_from_qcow2(
+    qcow2_path: &str,
+    separator_in_rtmr0: bool,
+    shim_fallback: bool,
+    fallback_chain: Option<&FallbackChain>,
+) -> Result<Vec<u8>> {
     // Extract bootloader files
     let gpt_data = extract_gpt_event_data(qcow2_path)?;
     let shim_data = guestfish_download(qcow2_path, "/boot/efi/EFI/ubuntu/shimx64.efi")?;
@@ -255,19 +510,92 @@ pub fn measure_rtmr1_from_qcow2(qcow2_path: &str, separator_in_rtmr0: bool) -> R
     let shim_hash = authenticode_sha384_hash(&shim_data).context("Failed to compute shim hash")?;
     let grub_hash = authenticode_sha384_hash(&grub_data).context("Failed to compute grub hash")?;
 
-    let rtmr1_log = build_rtmr1_indirect_log(gpt_hash, shim_hash, grub_hash, separator_in_rtmr0);
+    let loaded_fallback;
+    let fallback_hashes: &[Vec<u8>] = if shim_fallback {
+        match fallback_chain {
+            Some(chain) => &chain.hashes,
+            None => {
+                loaded_fallback = read_fallback_chain(qcow2_path)?;
+                &loaded_fallback.hashes
+            }
+        }
+    } else {
+        &[]
+    };
+
+    let rtmr1_log = build_rtmr1_indirect_log(
+        gpt_hash,
+        fallback_hashes,
+        shim_hash,
+        grub_hash,
+        separator_in_rtmr0,
+    );
 
     debug_print_log("RTMR1", &rtmr1_log);
     Ok(measure_log(&rtmr1_log))
 }
 
-/// Measures RTMR2 using actual MOK variable data extracted from shim
+/// Fails unless `fbx64.efi` starts the installed shim without arguments, given its `BOOTX64.CSV`, since RTMR1 and RTMR2 measure that shim and the Grub and kernel it starts by default.
+/// Like shim's `try_boot_csv`, the file is UTF-16LE with an optional BOM and holds `file,label,arguments,comment` lines, skipping lines with an empty file or label.
+fn ensure_fallback_starts_installed_shim(csv: &[u8]) -> Result<()> {
+    ensure!(csv.len().is_multiple_of(2), "Not UTF-16");
+    let csv: Vec<u16> = csv
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&c| c != 0)
+        .collect();
+    let csv = String::from_utf16_lossy(csv.strip_prefix(&[0xfeff]).unwrap_or(&csv));
+    for line in csv.split(['\r', '\n']).filter(|line| !line.is_empty()) {
+        let mut fields = line.split(',');
+        let file = fields.next().unwrap_or_default();
+        let label = fields
+            .next()
+            .with_context(|| format!("Malformed line {line:?}"))?;
+        let arguments = fields.next().unwrap_or_default();
+        if file.is_empty() || label.is_empty() {
+            continue;
+        }
+        ensure!(
+            file.eq_ignore_ascii_case(INSTALLED_SHIM) && arguments.is_empty(),
+            "fbx64.efi would start {file:?} with arguments {arguments:?}, not {INSTALLED_SHIM}"
+        );
+        return Ok(());
+    }
+    bail!("No boot entry")
+}
+
+/// Builds the RTMR2 event log for indirect boot, measuring the MOK variables twice on shim fallback before the command line and initrd.
+fn build_rtmr2_indirect_log(
+    mok_list: &[u8],
+    mok_list_x: &[u8],
+    mok_list_trusted: &[u8],
+    cmdline: &str,
+    initrd: &[u8],
+    shim_fallback: bool,
+) -> Vec<Vec<u8>> {
+    let mok_events = [
+        measure_sha384(mok_list),
+        measure_sha384(mok_list_x),
+        measure_sha384(mok_list_trusted),
+    ];
+    let mut rtmr2_log = mok_events.to_vec();
+    if shim_fallback {
+        rtmr2_log.extend_from_slice(&mok_events);
+    }
+    rtmr2_log.push(measure_sha384(&utf16_encode(cmdline)));
+    rtmr2_log.push(measure_sha384(initrd));
+    rtmr2_log
+}
+
+/// Measures RTMR2 using actual MOK variable data extracted from shim.
+/// Each shim instance measures the MOK variables, so they appear twice with `shim_fallback`.
 pub fn measure_rtmr2_from_qcow2(
     qcow2_path: &str,
     cmdline: &str,
     ref_mok_list: &str,
     ref_mok_list_trusted: &str,
     ref_mok_list_x: &str,
+    shim_fallback: bool,
 ) -> Result<Vec<u8>> {
     // Extract reference MOK variables
     let ref_mok_list_data = read_file_data(ref_mok_list)?;
@@ -281,14 +609,14 @@ pub fn measure_rtmr2_from_qcow2(
     // Extract initrd
     let initrd_data = guestfish_download(qcow2_path, &initrd_path)?;
 
-    // Compute RTMR2 log
-    let rtmr2_log = vec![
-        measure_sha384(&ref_mok_list_data),
-        measure_sha384(&ref_mok_list_x_data),
-        measure_sha384(&ref_mok_list_trusted_data),
-        measure_sha384(&utf16_encode(cmdline)),
-        measure_sha384(&initrd_data),
-    ];
+    let rtmr2_log = build_rtmr2_indirect_log(
+        &ref_mok_list_data,
+        &ref_mok_list_x_data,
+        &ref_mok_list_trusted_data,
+        cmdline,
+        &initrd_data,
+        shim_fallback,
+    );
 
     debug_print_log("RTMR2", &rtmr2_log);
     Ok(measure_log(&rtmr2_log))
@@ -297,6 +625,142 @@ pub fn measure_rtmr2_from_qcow2(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn utf16(s: &str) -> Vec<u8> {
+        s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    fn serialize_nv_var(name: &str, guid: &[u8; 16], attrs: u32, value: &[u8]) -> Vec<u8> {
+        let mut name_bytes = utf16(name);
+        name_bytes.extend_from_slice(&[0, 0]);
+        let mut out = Vec::new();
+        out.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&name_bytes);
+        out.extend_from_slice(guid);
+        out.extend_from_slice(&attrs.to_le_bytes());
+        out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        out.extend_from_slice(value);
+        out
+    }
+
+    fn synthetic_load_option(attrs: u32, file_path: Option<&str>) -> Vec<u8> {
+        let mut dp = Vec::new();
+        if let Some(path) = file_path {
+            let mut path_bytes = utf16(path);
+            path_bytes.extend_from_slice(&[0, 0]);
+            dp.extend_from_slice(&[0x04, 0x04]);
+            dp.extend_from_slice(&((4 + path_bytes.len()) as u16).to_le_bytes());
+            dp.extend_from_slice(&path_bytes);
+        } else {
+            dp.extend_from_slice(&[0x01, 0x01, 0x06, 0x00, 0x00, 0x00]); // PCI node
+        }
+        dp.extend_from_slice(&[0x7F, 0xFF, 0x04, 0x00]); // End entire device path
+        let mut opt = Vec::new();
+        opt.extend_from_slice(&attrs.to_le_bytes());
+        opt.extend_from_slice(&(dp.len() as u16).to_le_bytes());
+        opt.extend_from_slice(&[0, 0]); // empty UTF-16 description
+        opt.extend_from_slice(&dp);
+        opt
+    }
+
+    #[test]
+    fn nv_vars_requires_saved_non_fallback_boot_option() {
+        let g = &EFI_GLOBAL_VARIABLE_GUID;
+        let other_guid = [0u8; 16];
+        let ui_app = synthetic_load_option(LOAD_OPTION_ACTIVE | 0x0100, None);
+        let disk_opt = synthetic_load_option(LOAD_OPTION_ACTIVE, None);
+        let shim_opt = synthetic_load_option(LOAD_OPTION_ACTIVE, Some(r"\EFI\ubuntu\shimx64.efi"));
+        let inactive_shim = synthetic_load_option(0, Some(r"\EFI\ubuntu\shimx64.efi"));
+
+        // An empty NvVars store must not be treated as proof of a persisted boot option.
+        assert!(!nv_vars_has_saved_boot_option(&[]).unwrap());
+
+        // Non-boot variables alone do not suppress fallback.
+        let non_boot = serialize_nv_var("MTC", &other_guid, 7, &[1, 0, 0, 0]);
+        assert!(!nv_vars_has_saved_boot_option(&non_boot).unwrap());
+
+        // Only firmware/removable-media entries in BootOrder still fall back.
+        let mut ovmf_only = Vec::new();
+        ovmf_only.extend(serialize_nv_var("Boot0000", g, 7, &ui_app));
+        ovmf_only.extend(serialize_nv_var("Boot0002", g, 7, &disk_opt));
+        ovmf_only.extend(serialize_nv_var(
+            "BootOrder",
+            g,
+            7,
+            &[0x00, 0x00, 0x02, 0x00],
+        ));
+        assert!(!nv_vars_has_saved_boot_option(&ovmf_only).unwrap());
+
+        // A saved active shim option in BootOrder (even after CATEGORY_APP entries) selects no-fallback.
+        let mut with_shim = ovmf_only.clone();
+        with_shim.extend(serialize_nv_var("Boot0004", g, 7, &shim_opt));
+        with_shim.extend(serialize_nv_var(
+            "BootOrder",
+            g,
+            7,
+            &[0x00, 0x00, 0x04, 0x00, 0x02, 0x00],
+        ));
+        assert!(nv_vars_has_saved_boot_option(&with_shim).unwrap());
+
+        // An explicit removable-media loader entry alone still falls back.
+        let removable_opt =
+            synthetic_load_option(LOAD_OPTION_ACTIVE, Some(r"\EFI\BOOT\BOOTX64.EFI"));
+        let mut removable_only = Vec::new();
+        removable_only.extend(serialize_nv_var("Boot0002", g, 7, &removable_opt));
+        removable_only.extend(serialize_nv_var("BootOrder", g, 7, &[0x02, 0x00]));
+        assert!(!nv_vars_has_saved_boot_option(&removable_only).unwrap());
+
+        // An active entry pointing at an unsupported bootloader target is rejected.
+        let grub_opt = synthetic_load_option(LOAD_OPTION_ACTIVE, Some(r"\EFI\ubuntu\grubx64.efi"));
+        let mut grub_first = Vec::new();
+        grub_first.extend(serialize_nv_var("Boot0004", g, 7, &grub_opt));
+        grub_first.extend(serialize_nv_var("BootOrder", g, 7, &[0x04, 0x00]));
+        let err = nv_vars_has_saved_boot_option(&grub_first).unwrap_err();
+        assert!(err.to_string().contains("grubx64.efi"), "{err}");
+
+        // Mixed persisted states where OVMF would start fallback while BootOrder already holds
+        // a saved non-fallback option (inactive or ordered after fallback) are rejected because
+        // OVMF measures that pre-existing option into RTMR0 before booting.
+        let mut inactive = Vec::new();
+        inactive.extend(serialize_nv_var("Boot0004", g, 7, &inactive_shim));
+        inactive.extend(serialize_nv_var("Boot0002", g, 7, &disk_opt));
+        inactive.extend(serialize_nv_var(
+            "BootOrder",
+            g,
+            7,
+            &[0x04, 0x00, 0x02, 0x00],
+        ));
+        let err = nv_vars_has_saved_boot_option(&inactive).unwrap_err();
+        assert!(err.to_string().contains("mixed persisted"), "{err}");
+
+        let mut disk_first = Vec::new();
+        disk_first.extend(serialize_nv_var("Boot0002", g, 7, &disk_opt));
+        disk_first.extend(serialize_nv_var("Boot0004", g, 7, &shim_opt));
+        disk_first.extend(serialize_nv_var(
+            "BootOrder",
+            g,
+            7,
+            &[0x02, 0x00, 0x04, 0x00],
+        ));
+        let err = nv_vars_has_saved_boot_option(&disk_first).unwrap_err();
+        assert!(err.to_string().contains("mixed persisted"), "{err}");
+
+        let mut removable_first = Vec::new();
+        removable_first.extend(serialize_nv_var("Boot0002", g, 7, &removable_opt));
+        removable_first.extend(serialize_nv_var("Boot0004", g, 7, &shim_opt));
+        removable_first.extend(serialize_nv_var(
+            "BootOrder",
+            g,
+            7,
+            &[0x02, 0x00, 0x04, 0x00],
+        ));
+        let err = nv_vars_has_saved_boot_option(&removable_first).unwrap_err();
+        assert!(err.to_string().contains("mixed persisted"), "{err}");
+
+        // Truncated NvVars fails cleanly.
+        assert!(nv_vars_has_saved_boot_option(&[0x04, 0x00]).is_err());
+        assert!(nv_vars_has_saved_boot_option(&with_shim[..with_shim.len() - 1]).is_err());
+    }
 
     #[test]
     fn only_ubuntu_24_04_guests_are_supported() {
@@ -330,6 +794,95 @@ mod tests {
     }
 
     #[test]
+    fn fallback_must_start_the_installed_shim_without_arguments() {
+        // Ubuntu 24.04's /usr/lib/shim/BOOTX64.CSV (shim-signed 1.58+15.8-0ubuntu1), which grub-install copies to the ESP.
+        let ubuntu = hex::decode("7300680069006d007800360034002e006500660069002c007500620075006e00740075002c002c0054006800690073002000690073002000740068006500200062006f006f007400200065006e00740072007900200066006f00720020007500620075006e00740075000a00").unwrap();
+        ensure_fallback_starts_installed_shim(&ubuntu).unwrap();
+        ensure_fallback_starts_installed_shim(&utf16("\u{feff}shimx64.efi,ubuntu,,\n")).unwrap();
+        ensure_fallback_starts_installed_shim(&utf16("\r\n,skipped,,\nSHIMX64.EFI,ubuntu"))
+            .unwrap();
+        for csv in [
+            utf16("grubx64.efi,ubuntu,,\n"),
+            utf16("shimx64.efi,ubuntu,\\EFI\\ubuntu\\mmx64.efi,\n"),
+            utf16("shimx64.efi\n"),
+            utf16("\u{feff}\r\n"),
+            vec![b's'],
+        ] {
+            assert!(ensure_fallback_starts_installed_shim(&csv).is_err());
+        }
+    }
+
+    #[test]
+    fn read_fallback_chain_validates_csv_and_required_loaders() {
+        let pe = crate::pe_kernel::synthetic_pe_kernel();
+        let valid_csv = utf16("shimx64.efi,ubuntu,,\n");
+        let grub_csv = utf16("grubx64.efi,ubuntu,,\n");
+        let ubuntu_only = || {
+            Ok(vec![
+                "BOOT".to_string(),
+                "BOOT/BOOTX64.EFI".to_string(),
+                "BOOT/BOOTX64.CSV".to_string(),
+                "ubuntu".to_string(),
+                "ubuntu/BOOTX64.CSV".to_string(),
+            ])
+        };
+
+        let chain = read_fallback_chain_with(ubuntu_only, |path| match path {
+            FALLBACK_CSV_PATH => Ok(valid_csv.clone()),
+            FALLBACK_SHIM_PATH | FALLBACK_PATH => Ok(pe.clone()),
+            other => bail!("unexpected path {other}"),
+        })
+        .unwrap();
+        assert_eq!(chain.hashes.len(), 2);
+
+        // Competing BOOTX64.CSV or BOOT.CSV in another non-BOOT vendor directory is rejected.
+        for competing in ["debian/BOOTX64.CSV", "custom/boot.csv"] {
+            let err = read_fallback_chain_with(
+                || {
+                    Ok(vec![
+                        "ubuntu/BOOTX64.CSV".to_string(),
+                        competing.to_string(),
+                    ])
+                },
+                |path| match path {
+                    FALLBACK_CSV_PATH => Ok(valid_csv.clone()),
+                    _ => Ok(pe.clone()),
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("Competing fallback CSV"),
+                "{competing}: {err:#}"
+            );
+        }
+
+        // CSV starting grubx64.efi instead of shimx64.efi is rejected.
+        let err = read_fallback_chain_with(ubuntu_only, |path| match path {
+            FALLBACK_CSV_PATH => Ok(grub_csv.clone()),
+            _ => Ok(pe.clone()),
+        })
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("grubx64.efi"),
+            "unexpected error: {err:#}"
+        );
+
+        // Missing fbx64.efi or BOOTX64.EFI is rejected.
+        for missing in [FALLBACK_SHIM_PATH, FALLBACK_PATH] {
+            let err = read_fallback_chain_with(ubuntu_only, |path| match path {
+                p if p == missing => bail!("not found"),
+                FALLBACK_CSV_PATH => Ok(valid_csv.clone()),
+                _ => Ok(pe.clone()),
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains(missing),
+                "unexpected error for {missing}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
     fn indirect_boot_mok_read_errors_are_reported() {
         let directory = tempfile::tempdir().unwrap();
 
@@ -356,6 +909,7 @@ mod tests {
                     mok_list,
                     mok_list_trusted,
                     mok_list_x,
+                    false,
                 )
                 .unwrap_err();
                 assert!(err.to_string().starts_with(&expected_prefix), "{err}");
@@ -363,8 +917,9 @@ mod tests {
         }
 
         // Present empty MOK files must pass MOK loading and proceed to command-line parsing.
-        let err = measure_rtmr2_from_qcow2("unused.qcow2", "", empty_arg, empty_arg, empty_arg)
-            .unwrap_err();
+        let err =
+            measure_rtmr2_from_qcow2("unused.qcow2", "", empty_arg, empty_arg, empty_arg, false)
+                .unwrap_err();
         assert!(
             err.to_string()
                 .contains("Could not extract kernel version from command line"),
@@ -389,7 +944,7 @@ mod tests {
         ];
 
         assert_eq!(
-            build_rtmr1_indirect_log(gpt.clone(), shim.clone(), grub.clone(), false),
+            build_rtmr1_indirect_log(gpt.clone(), &[], shim.clone(), grub.clone(), false),
             expected,
             "the boot-services separator belongs after the EFI application marker"
         );
@@ -397,9 +952,75 @@ mod tests {
         // Remove the separator at its expected position so the RTMR0 case must preserve every other RTMR1 event in order.
         expected.remove(1);
         assert_eq!(
-            build_rtmr1_indirect_log(gpt, shim, grub, true),
+            build_rtmr1_indirect_log(gpt, &[], shim, grub, true),
             expected,
             "only the boot-services separator should be omitted from RTMR1"
+        );
+    }
+
+    #[test]
+    fn indirect_rtmr1_log_inserts_fallback_binaries_between_gpt_and_installed_shim() {
+        let gpt = measure_sha384(b"gpt");
+        let bootx64 = measure_sha384(b"BOOTX64.EFI");
+        let fbx64 = measure_sha384(b"fbx64.efi");
+        let shim = measure_sha384(b"shim");
+        let grub = measure_sha384(b"grub");
+
+        let log = build_rtmr1_indirect_log(
+            gpt.clone(),
+            &[bootx64.clone(), fbx64.clone()],
+            shim.clone(),
+            grub.clone(),
+            false,
+        );
+        assert_eq!(
+            log,
+            vec![
+                measure_sha384(b"Calling EFI Application from Boot Option"),
+                measure_sha384(&[0x00, 0x00, 0x00, 0x00]),
+                gpt,
+                bootx64,
+                fbx64,
+                shim,
+                grub,
+                measure_sha384(b"Exit Boot Services Invocation"),
+                measure_sha384(b"Exit Boot Services Returned with Success"),
+            ]
+        );
+    }
+
+    #[test]
+    fn indirect_rtmr2_log_doubles_mok_events_on_shim_fallback() {
+        let normal = build_rtmr2_indirect_log(
+            b"list",
+            b"listx",
+            b"trusted",
+            "root=/dev/vda",
+            b"initrd",
+            false,
+        );
+        let fallback = build_rtmr2_indirect_log(
+            b"list",
+            b"listx",
+            b"trusted",
+            "root=/dev/vda",
+            b"initrd",
+            true,
+        );
+
+        let mok = [
+            measure_sha384(b"list"),
+            measure_sha384(b"listx"),
+            measure_sha384(b"trusted"),
+        ];
+        let tail = [
+            measure_sha384(&utf16_encode("root=/dev/vda")),
+            measure_sha384(b"initrd"),
+        ];
+        assert_eq!(normal, [mok.as_slice(), tail.as_slice()].concat());
+        assert_eq!(
+            fallback,
+            [mok.as_slice(), mok.as_slice(), tail.as_slice()].concat()
         );
     }
 }

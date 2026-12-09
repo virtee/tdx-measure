@@ -229,6 +229,73 @@ jobs:
       # (GitHub Actions standard hosted runners don't expose /dev/kvm).
       run: cargo test --release --test regen -- --ignored --nocapture
 
+  shim-fallback:
+    # Indirect-boot measurements, with and without shim's fallback boot, against
+    # the values of live TDs (tests/fixtures/shim-fallback/). The inputs are
+    # pinned, so no TD is booted, but tests/shim_fallback.rs is gated behind
+    # `--ignored` because tdx-measure reads the boot chain with guestfish from
+    # the Ubuntu 24.04 cloud image that tests/fetch_fixtures.sh --shim-fallback downloads.
+    needs: [build, build-ovmf-edk2]
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4.3.1
+    - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6  # v1.16.1
+    - name: Cache cargo deps
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      with:
+        path: |
+          ~/.cargo/registry/index/
+          ~/.cargo/registry/cache/
+          ~/.cargo/git/db/
+          target/
+        key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: |
+          cargo-${{ runner.os }}-
+    - name: Install guestfish and qemu-img
+      # supermin builds the guestfish appliance from the host kernel, which Ubuntu installs readable by root only.
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends libguestfs-tools qemu-utils
+        sudo chmod 0644 /boot/vmlinuz-*
+    - name: Let guestfish use KVM if the runner has it
+      # Without /dev/kvm, guestfish falls back to TCG, which is slower but gives the same results.
+      run: |
+        if [[ -e /dev/kvm ]]; then
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+        fi
+    - name: Restore versioned OVMF fixtures
+      # Read-only: build-ovmf-edk2 is the only job that writes this cache entry.
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      with:
+        path: tests/fixtures/upstream-edk2-*/
+        key: ovmf-edk2-${{ hashFiles('tests/fetch_fixtures.sh', 'tests/Dockerfile.edk2-ovmf-build') }}
+    - name: Verify versioned OVMF fixtures restored
+      run: |
+        for bios in tests/fixtures/upstream-edk2-202511/OVMF-edk2-stable202511.fd tests/fixtures/upstream-edk2-202511-secure-boot/OVMF-edk2-stable202511.fd; do
+          [[ -f "$bios" ]] || { echo "missing $bios; build-ovmf-edk2 cache restore failed" >&2; exit 1; }
+        done
+    - name: Cache the cloud image
+      # Key on the fetch script, which pins the image URL and digest.
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      with:
+        path: tests/fixtures/shim-fallback/ubuntu-24.04-server-cloudimg-amd64.img
+        key: shim-fallback-image-${{ hashFiles('tests/fetch_fixtures.sh') }}
+    - name: Prepare shim-fallback fixture inputs
+      run: ./tests/fetch_fixtures.sh --shim-fallback
+    - name: Download CLI binary
+      # Consumes the artifact uploaded by the `build` job; no local rebuild.
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+      with:
+        name: tdx-measure-cli
+        path: target/release/
+    - name: Make CLI executable
+      # upload-artifact@v4's zip layer drops the +x bit; restore it.
+      run: chmod +x target/release/tdx-measure
+    - name: Run shim-fallback fixture tests
+      run: cargo test --release --test shim_fallback -- --ignored --nocapture
+
   release:
     needs: build
     runs-on: ubuntu-latest

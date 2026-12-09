@@ -4,8 +4,8 @@
  * Copyright (c) 2025 Intel Corporation
  * SPDX-License-Identifier: Apache-2.0
  */
-use anyhow::{anyhow, bail, Context, Result};
-use log::warn;
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use log::{debug, warn};
 use sha2::{Digest, Sha384};
 use std::cell::OnceCell;
 
@@ -33,7 +33,7 @@ const TDVF_SECTION_TD_HOB: u32 = 0x02;
 const TDVF_SECTION_TEMP_MEM: u32 = 0x03;
 
 #[derive(Debug)]
-struct TdvfSection {
+pub(crate) struct TdvfSection {
     data_offset: u32,
     raw_data_size: u32,
     memory_address: u64,
@@ -207,6 +207,148 @@ fn parse_boot_order(machine: &Machine) -> Result<(Vec<u8>, Vec<u16>)> {
     }
 }
 
+const MEDIA_DEVICE_PATH: u8 = 0x04;
+const MEDIA_FILEPATH_DP: u8 = 0x04;
+const END_DEVICE_PATH_TYPE: u8 = 0x7F;
+const END_INSTANCE_DEVICE_PATH_SUBTYPE: u8 = 0x01;
+const END_ENTIRE_DEVICE_PATH_SUBTYPE: u8 = 0xFF;
+
+/// Returns the file path that an `EFI_LOAD_OPTION` (`Boot####` variable) names in its first device path instance, joining `MEDIA_FILEPATH_DP` nodes with `/` as gnu-efi's `DevicePathToStr` prints them, or `None` when it names no file.
+/// The options OVMF generates start firmware applications (`FvFile()`) or devices, so only OS, `fbx64.efi`, or manual entries name a file.
+fn load_option_file_path(option: &[u8]) -> Result<Option<String>> {
+    let file_path_list_len = read_le::<u16>(option, 4, "FilePathListLength")? as usize;
+    // The description is a NUL-terminated UTF-16 string.
+    let mut offset = 6;
+    while read_le::<u16>(option, offset, "Description")? != 0 {
+        offset += 2;
+    }
+    offset += 2;
+    let end = offset
+        .checked_add(file_path_list_len)
+        .context("FilePathList length overflows")?;
+    let path = option
+        .get(offset..end)
+        .context("FilePathList extends beyond the load option")?;
+
+    let mut file_path: Option<String> = None;
+    let mut in_first_instance = true;
+    let mut node = 0;
+    while node < path.len() {
+        let len = read_le::<u16>(path, node + 2, "device path node length")? as usize;
+        ensure!(len >= 4, "Invalid device path node length {len}");
+        let next = node
+            .checked_add(len)
+            .filter(|&n| n <= path.len())
+            .context("Device path node overruns the FilePathList")?;
+        let data = &path[node + 4..next];
+        match (path[node], path[node + 1]) {
+            (MEDIA_DEVICE_PATH, MEDIA_FILEPATH_DP) if in_first_instance => {
+                let name: Vec<u16> = data
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .take_while(|&c| c != 0)
+                    .collect();
+                let name = String::from_utf16_lossy(&name);
+                file_path = Some(match file_path {
+                    Some(prefix) => format!("{prefix}/{name}"),
+                    None => name,
+                });
+            }
+            (END_DEVICE_PATH_TYPE, END_INSTANCE_DEVICE_PATH_SUBTYPE) => in_first_instance = false,
+            (END_DEVICE_PATH_TYPE, END_ENTIRE_DEVICE_PATH_SUBTYPE) => return Ok(file_path),
+            _ => {}
+        }
+        node = next;
+    }
+    bail!("Device path has no end node")
+}
+
+/// Returns whether shim, started from `file_path`, runs `fbx64.efi`, matching shim's case-insensitive `\EFI\BOOT\BOOT*.EFI` check.
+fn is_removable_media_path(file_path: &str) -> bool {
+    let path = file_path.to_ascii_uppercase();
+    [
+        "\\EFI\\BOOT\\BOOT",
+        "\\EFI\\BOOT\\/BOOT",
+        "EFI\\BOOT\\BOOT",
+        "EFI\\BOOT\\/BOOT",
+    ]
+    .iter()
+    .any(|prefix| path.starts_with(prefix))
+        && path.ends_with(".EFI")
+}
+
+/// Returns whether `file_path` names Ubuntu's installed shim (`\EFI\ubuntu\shimx64.efi`).
+fn is_installed_shim_path(file_path: &str) -> bool {
+    let mut parts = file_path
+        .split(['\\', '/'])
+        .filter(|segment| !segment.is_empty());
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(efi), Some(ubuntu), Some(shim), None)
+            if efi.eq_ignore_ascii_case("EFI")
+                && ubuntu.eq_ignore_ascii_case("ubuntu")
+                && shim.eq_ignore_ascii_case("shimx64.efi")
+    )
+}
+
+/// What a `Boot####` load option starts in Ubuntu's indirect boot chain.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LoadOptionTarget {
+    /// No file path (device/firmware entry) or the removable-media loader (`\EFI\BOOT\BOOT*.EFI`), which runs `fbx64.efi`.
+    Fallback,
+    /// Ubuntu's installed shim (`\EFI\ubuntu\shimx64.efi`), booted directly without fallback.
+    InstalledShim,
+    /// Another EFI file whose boot chain tdx-measure does not model.
+    Unsupported(String),
+}
+
+/// Classifies what a `Boot####` load option starts from its first device path instance.
+pub(crate) fn classify_load_option(option: &[u8]) -> Result<LoadOptionTarget> {
+    match load_option_file_path(option)? {
+        None => Ok(LoadOptionTarget::Fallback),
+        Some(path) if is_removable_media_path(&path) => Ok(LoadOptionTarget::Fallback),
+        Some(path) if is_installed_shim_path(&path) => Ok(LoadOptionTarget::InstalledShim),
+        Some(path) => Ok(LoadOptionTarget::Unsupported(path)),
+    }
+}
+
+/// Returns whether OVMF starts shim as the removable-media loader through this boot option so that shim runs `fbx64.efi`.
+pub fn load_option_starts_fallback(option: &[u8]) -> Result<bool> {
+    Ok(load_option_file_path(option)?.is_none_or(|path| is_removable_media_path(&path)))
+}
+
+/// Returns the BootOrder data and Boot#### payloads that OVMF measures on indirect boot.
+/// On a shim fallback boot, entries created by `fbx64.efi` are excluded because they did not exist when OVMF measured RTMR0.
+fn measured_boot_options(
+    machine: &Machine,
+    boot_entries: &[u16],
+    shim_fallback: bool,
+) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
+    let mut boot_order_data = Vec::new();
+    let mut boot_options = Vec::new();
+    for &boot_entry_num in boot_entries {
+        let boot_data = load_boot_variable_if_exists(boot_entry_num, machine)?;
+        if shim_fallback && boot_data.is_none() {
+            warn!(
+                "Boot{boot_entry_num:04X} is in BootOrder but not captured in path_boot_xxxx; it stays in the \
+                 measured BootOrder, although shim's fallback may have created it"
+            );
+        }
+        if let (true, Some(data)) = (shim_fallback, &boot_data) {
+            // fbx64.efi creates options naming the installed shim, so removable-media options already existed when OVMF measured BootOrder.
+            if !load_option_starts_fallback(data)
+                .with_context(|| format!("Failed to parse Boot{boot_entry_num:04X}"))?
+            {
+                debug!("Boot{boot_entry_num:04X} is created by shim's fallback; not measured");
+                continue;
+            }
+        }
+        boot_order_data.extend_from_slice(&boot_entry_num.to_le_bytes());
+        boot_options.extend(boot_data);
+    }
+    Ok((boot_order_data, boot_options))
+}
+
 /// Loads a captured `Boot####` file when present, skipping missing captures and propagating other I/O errors.
 fn load_boot_variable_if_exists(boot_entry_num: u16, machine: &Machine) -> Result<Option<Vec<u8>>> {
     let path_boot_xxxx = machine
@@ -378,14 +520,15 @@ impl Tdvf {
     }
 
     /// Computes the predicted RTMR0 value by extending the event digests in firmware order.
-    pub fn rtmr0(&self, machine: &Machine) -> Result<Vec<u8>> {
-        let rtmr0_log = self.build_rtmr0_log(machine)?;
+    /// `shim_fallback` tells whether shim boots through its fallback (`fbx64.efi`), see [`Machine::detect_shim_fallback`].
+    pub fn rtmr0(&self, machine: &Machine, shim_fallback: bool) -> Result<Vec<u8>> {
+        let rtmr0_log = self.build_rtmr0_log(machine, shim_fallback)?;
         debug_print_log("RTMR0", &rtmr0_log);
         Ok(measure_log(&rtmr0_log))
     }
 
     /// Builds the ordered event digests for RTMR0 without extending them into a register value.
-    fn build_rtmr0_log(&self, machine: &Machine) -> Result<Vec<Vec<u8>>> {
+    fn build_rtmr0_log(&self, machine: &Machine, shim_fallback: bool) -> Result<Vec<Vec<u8>>> {
         let separator_in_rtmr0 = ovmf_measures_separator_in_rtmr0(machine.ovmf_version)?;
         // Calculate measurement of the TD Hand-Off Block (TD-HOB)
         let memory_size = machine
@@ -441,22 +584,17 @@ impl Tdvf {
         // Load boot order data and entries
         let (boot_order_data, boot_entries) = parse_boot_order(machine)?;
 
-        rtmr0_log.push(measure_sha384(&boot_order_data));
+        let (boot_order_data, boot_options) = match machine.boot_mode {
+            BootMode::Direct => (
+                boot_order_data,
+                direct_boot_boot_variable_payloads(machine.ovmf_version)?,
+            ),
+            BootMode::Indirect => measured_boot_options(machine, &boot_entries, shim_fallback)?,
+        };
 
-        match machine.boot_mode {
-            BootMode::Direct => {
-                for boot_data in direct_boot_boot_variable_payloads(machine.ovmf_version)? {
-                    rtmr0_log.push(measure_sha384(&boot_data));
-                }
-            }
-            BootMode::Indirect => {
-                for boot_entry_num in boot_entries {
-                    if let Some(boot_data) = load_boot_variable_if_exists(boot_entry_num, machine)?
-                    {
-                        rtmr0_log.push(measure_sha384(&boot_data));
-                    }
-                }
-            }
+        rtmr0_log.push(measure_sha384(&boot_order_data));
+        for boot_data in boot_options {
+            rtmr0_log.push(measure_sha384(&boot_data));
         }
 
         // Record the boot-services separator when firmware measures it into RTMR0.
@@ -464,13 +602,16 @@ impl Tdvf {
             rtmr0_log.push(measure_sha384(&[0x00, 0x00, 0x00, 0x00]));
         }
 
-        // Add SbatLevel for indirect boot
+        // Add SbatLevel for indirect boot; each shim instance measures it, and fbx64.efi starts a second one.
         if machine.boot_mode.is_indirect() {
-            rtmr0_log.push(measure_tdx_efi_variable(
-                "605DAB50-E046-4300-ABB6-3DD810DD8B23",
-                "SbatLevel",
-                Some(b"sbat,1,2021030218\n"),
-            )?);
+            let shim_runs = if shim_fallback { 2 } else { 1 };
+            for _ in 0..shim_runs {
+                rtmr0_log.push(measure_tdx_efi_variable(
+                    "605DAB50-E046-4300-ABB6-3DD810DD8B23",
+                    "SbatLevel",
+                    Some(b"sbat,1,2021030218\n"),
+                )?);
+            }
         }
 
         Ok(rtmr0_log)
@@ -551,6 +692,24 @@ impl Tdvf {
         Ok(*self.secure_boot_supported.get_or_init(|| supported))
     }
 
+    /// Fails if the firmware's CFV preloads `BootOrder` or `Boot####` variables.
+    /// TDVF copies the CFV variable store into memory even when `NvVars` persistence is disabled, so preloaded boot options can cause OVMF to boot directly instead of via shim's fallback.
+    pub(crate) fn ensure_cfv_has_no_boot_options(&self) -> Result<()> {
+        let cfv = self
+            .section_data(TDVF_SECTION_TD_CFV)
+            .context("Failed to find TD CFV section")?;
+        let store = crate::varstore::VariableStore::parse(cfv)
+            .context("Failed to parse the UEFI variable store in the CFV")?;
+        let boot_vars = store.boot_variable_names()?;
+        ensure!(
+            boot_vars.is_empty(),
+            "The firmware's CFV preloads boot variables ({}), so shim fallback cannot be inferred safely; \
+             set indirect.shim_fallback explicitly or use a firmware without preloaded boot options",
+            boot_vars.join(", ")
+        );
+        Ok(())
+    }
+
     /// Returns the firmware bytes of the first TDVF section of the given type.
     fn section_data(&self, sec_type: u32) -> Result<&[u8]> {
         let section = self
@@ -605,7 +764,7 @@ impl MemoryAcceptor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn zero_section_firmware() -> Vec<u8> {
@@ -714,6 +873,262 @@ mod tests {
         );
     }
 
+    /// Boot options captured in a TD booting the Ubuntu 24.04 cloud image with OVMF without Secure Boot support.
+    const UI_APP_OPTION: &str = "090100002c0055006900410070007000000004071400c9bdb87cebf8344faaea3ee4af6516a10406140021aa2c4614760345836e8ab6f46623317fff0400";
+    /// A PCI device path, followed by optional data.
+    const MISC_DEVICE_OPTION: &str = "010000001600550045004600490020004d006900730063002000440065007600690063006500000002010c00d041030a000000000101060000017fff04004eac0881119f594d850ee21a522c59b2";
+    /// HD(1,GPT,...)/\EFI\ubuntu\shimx64.efi, created by fbx64.efi.
+    const UBUNTU_OPTION: &str = "0100000062005500620075006e0074007500000004012a000f00000000280000000000000050030000000000a790ea0a7c0a2e449b54fc530089e27a0202040434005c004500460049005c007500620075006e00740075005c007300680069006d007800360034002e0065006600690000007fff0400";
+
+    /// Builds a minimal synthetic TDVF firmware containing a BFV (with DxeCore and optionally SecureBootConfigDxe)
+    /// and an empty valid CFV.
+    pub(crate) fn synthetic_tdvf_image(secure_boot_supported: bool) -> (Vec<u8>, Vec<TdvfSection>) {
+        synthetic_tdvf_image_with_cfv_vars(secure_boot_supported, &[])
+    }
+
+    pub(crate) fn synthetic_tdvf_image_with_cfv_vars(
+        secure_boot_supported: bool,
+        cfv_vars: &[Vec<u8>],
+    ) -> (Vec<u8>, Vec<TdvfSection>) {
+        let mut files = vec![(
+            "D6A2CB7F-6A18-4E2F-B43B-9920A733700A",
+            crate::ffs::tests::section(0x10, b"PE"),
+        )];
+        if secure_boot_supported {
+            files.push((
+                "F0E6A44F-7195-41C3-AC64-54F202CD0A21",
+                crate::ffs::tests::section(0x10, b"PE"),
+            ));
+        }
+        let bfv = crate::ffs::tests::volume(&files);
+        let cfv = crate::varstore::tests::cfv(cfv_vars);
+        let mut fw = bfv.clone();
+        let cfv_offset = fw.len() as u32;
+        fw.extend_from_slice(&cfv);
+        let sections = vec![
+            TdvfSection {
+                data_offset: 0,
+                raw_data_size: bfv.len() as u32,
+                memory_address: 0,
+                memory_data_size: bfv.len() as u64,
+                sec_type: TDVF_SECTION_BFV,
+                attributes: 0,
+            },
+            TdvfSection {
+                data_offset: cfv_offset,
+                raw_data_size: cfv.len() as u32,
+                memory_address: 0,
+                memory_data_size: cfv.len() as u64,
+                sec_type: TDVF_SECTION_TD_CFV,
+                attributes: 0,
+            },
+        ];
+        (fw, sections)
+    }
+
+    pub(crate) fn synthetic_tdvf(fw: Vec<u8>, sections: Vec<TdvfSection>) -> Tdvf {
+        Tdvf {
+            fw,
+            sections,
+            secure_boot_supported: OnceCell::new(),
+        }
+    }
+
+    /// Returns a load option naming a file by the given `MEDIA_FILEPATH_DP` nodes, on no particular device.
+    fn file_path_option(nodes: &[&str]) -> Vec<u8> {
+        let mut path = Vec::new();
+        for node in nodes {
+            let name: Vec<u8> = node
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            path.extend([MEDIA_DEVICE_PATH, MEDIA_FILEPATH_DP]);
+            path.extend((4 + name.len() as u16).to_le_bytes());
+            path.extend(name);
+        }
+        path.extend([END_DEVICE_PATH_TYPE, END_ENTIRE_DEVICE_PATH_SUBTYPE, 4, 0]);
+        let mut option = 1u32.to_le_bytes().to_vec();
+        option.extend((path.len() as u16).to_le_bytes());
+        option.extend([b'x', 0, 0, 0]);
+        option.extend(path);
+        option
+    }
+
+    #[test]
+    fn boot_options_name_the_file_path_of_their_file_nodes() {
+        for (option, file_path) in [
+            (hex::decode(UI_APP_OPTION).unwrap(), None),
+            (hex::decode(MISC_DEVICE_OPTION).unwrap(), None),
+            (
+                hex::decode(UBUNTU_OPTION).unwrap(),
+                Some(r"\EFI\ubuntu\shimx64.efi"),
+            ),
+            (
+                file_path_option(&[r"\EFI\BOOT\", "BOOTX64.EFI"]),
+                Some(r"\EFI\BOOT\/BOOTX64.EFI"),
+            ),
+        ] {
+            assert_eq!(
+                load_option_file_path(&option).unwrap().as_deref(),
+                file_path
+            );
+        }
+        let truncated = hex::decode(UBUNTU_OPTION).unwrap();
+        assert!(load_option_file_path(&truncated[..truncated.len() - 4]).is_err());
+
+        let option = |path_nodes: &[u8]| {
+            let mut option = vec![1, 0, 0, 0];
+            option.extend((path_nodes.len() as u16).to_le_bytes());
+            option.extend([b'x', 0, 0, 0]);
+            option.extend(path_nodes);
+            option
+        };
+        // A PCI node whose length overruns the FilePathList, or with no end node.
+        assert!(load_option_file_path(&option(&[1, 1, 7, 0, 0, 0])).is_err());
+        assert!(load_option_file_path(&option(&[1, 1, 6, 0, 0, 0])).is_err());
+
+        // A MEDIA_FILEPATH_DP in a second device-path instance (after END_INSTANCE 0x7F/0x01) does not identify the boot image, so it must be ignored when classifying FilePathList[0].
+        let mut second_instance_file = vec![1, 1, 6, 0, 0, 0]; // PCI node (instance 1)
+        second_instance_file.extend([0x7F, 0x01, 4, 0]); // END_INSTANCE
+        second_instance_file.extend([0x04, 0x04, 8, 0, b'a', 0, 0, 0]); // MEDIA_FILEPATH_DP (instance 2)
+        second_instance_file.extend([0x7F, 0xFF, 4, 0]); // END_ENTIRE
+        assert_eq!(
+            load_option_file_path(&option(&second_instance_file)).unwrap(),
+            None
+        );
+        assert!(load_option_starts_fallback(&option(&second_instance_file)).unwrap());
+
+        // Instance 0 is removable-media loader, instance 1 is auxiliary file path.
+        let removable_utf16: Vec<u8> = r"\EFI\BOOT\BOOTX64.EFI"
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut two_instance_removable = vec![MEDIA_DEVICE_PATH, MEDIA_FILEPATH_DP];
+        two_instance_removable.extend((4 + removable_utf16.len() as u16).to_le_bytes());
+        two_instance_removable.extend(removable_utf16);
+        two_instance_removable.extend([
+            0x7F, 0x01, 4, 0, // END_INSTANCE
+            0x04, 0x04, 8, 0, b'b', 0, 0, 0, // MEDIA_FILEPATH_DP (instance 2)
+            0x7F, 0xFF, 4, 0, // END_ENTIRE
+        ]);
+        assert_eq!(
+            load_option_file_path(&option(&two_instance_removable))
+                .unwrap()
+                .as_deref(),
+            Some(r"\EFI\BOOT\BOOTX64.EFI")
+        );
+        assert!(load_option_starts_fallback(&option(&two_instance_removable)).unwrap());
+
+        // Trailing truncated bytes after a MEDIA_FILEPATH_DP node must still fail validation.
+        let mut truncated_after_file = vec![0x04, 0x04, 8, 0, b'a', 0, 0, 0];
+        truncated_after_file.extend([1, 1, 6, 0]); // claims 6 bytes, only 4 present
+        assert!(load_option_file_path(&option(&truncated_after_file)).is_err());
+    }
+
+    #[test]
+    fn shim_falls_back_when_started_from_the_removable_media_path() {
+        for (path, removable) in [
+            (r"\EFI\BOOT\BOOTX64.EFI", true),
+            (r"\efi\boot\bootx64.efi", true),
+            (r"EFI\BOOT\BOOTX64.EFI", true),
+            (r"\EFI\BOOT\/BOOTX64.EFI", true),
+            (r"\EFI\BOOT\BOOTX64.EFI.bak", false),
+            (r"\EFI\BOOT\fbx64.efi", false),
+            (r"\EFI\ubuntu\shimx64.efi", false),
+        ] {
+            assert_eq!(is_removable_media_path(path), removable, "{path}");
+        }
+        for (option, target) in [
+            (
+                hex::decode(MISC_DEVICE_OPTION).unwrap(),
+                LoadOptionTarget::Fallback,
+            ),
+            (
+                file_path_option(&[r"\EFI\BOOT\BOOTX64.EFI"]),
+                LoadOptionTarget::Fallback,
+            ),
+            (
+                hex::decode(UBUNTU_OPTION).unwrap(),
+                LoadOptionTarget::InstalledShim,
+            ),
+            (
+                file_path_option(&[r"\EFI\ubuntu\", "shimx64.efi"]),
+                LoadOptionTarget::InstalledShim,
+            ),
+            (
+                file_path_option(&[r"\EFI\ubuntu\grubx64.efi"]),
+                LoadOptionTarget::Unsupported(r"\EFI\ubuntu\grubx64.efi".to_string()),
+            ),
+        ] {
+            assert_eq!(classify_load_option(&option).unwrap(), target);
+            assert_eq!(
+                load_option_starts_fallback(&option).unwrap(),
+                target == LoadOptionTarget::Fallback
+            );
+        }
+    }
+
+    #[test]
+    fn shim_fallback_boot_measures_only_the_firmware_boot_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let removable = file_path_option(&[r"\EFI\BOOT\BOOTX64.EFI"]);
+        for (num, option) in [
+            (0, hex::decode(UI_APP_OPTION).unwrap()),
+            (1, hex::decode(MISC_DEVICE_OPTION).unwrap()),
+            (3, hex::decode(UBUNTU_OPTION).unwrap()),
+            (4, removable.clone()),
+        ] {
+            std::fs::write(dir.path().join(format!("Boot{num:04X}.bin")), option).unwrap();
+        }
+        let path = dir.path().to_str().unwrap();
+        let machine = Machine {
+            path_boot_xxxx: Some(path),
+            boot_mode: BootMode::Indirect,
+            ..dummy_machine(None)
+        };
+        // Boot0002 has no capture and stays in the boot order.
+        let entries = [3, 0, 1, 4, 2];
+
+        let (order, options) = measured_boot_options(&machine, &entries, true).unwrap();
+        assert_eq!(order, [0, 0, 1, 0, 4, 0, 2, 0]);
+        assert_eq!(
+            options,
+            [
+                hex::decode(UI_APP_OPTION).unwrap(),
+                hex::decode(MISC_DEVICE_OPTION).unwrap(),
+                removable,
+            ]
+        );
+
+        let (order, options) = measured_boot_options(&machine, &entries, false).unwrap();
+        assert_eq!(order, [3, 0, 0, 0, 1, 0, 4, 0, 2, 0]);
+        assert_eq!(options.len(), 4);
+    }
+
+    #[test]
+    fn load_boot_variable_propagates_non_not_found_io_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory at Boot0000.bin triggers a non-NotFound I/O error on read.
+        std::fs::create_dir(dir.path().join("Boot0000.bin")).unwrap();
+        let path = dir.path().to_str().unwrap();
+        let machine = Machine {
+            path_boot_xxxx: Some(path),
+            boot_mode: BootMode::Indirect,
+            ..dummy_machine(None)
+        };
+        assert!(load_boot_variable_if_exists(0, &machine).is_err());
+
+        // An empty path_boot_xxxx is rejected without probing the filesystem root.
+        let empty = Machine {
+            path_boot_xxxx: Some(""),
+            boot_mode: BootMode::Indirect,
+            ..dummy_machine(None)
+        };
+        assert!(load_boot_variable_if_exists(0, &empty).is_err());
+    }
+
     fn dummy_machine(ovmf_version: Option<&str>) -> Machine<'static> {
         Machine::builder()
             .cpu_count(4)
@@ -778,36 +1193,8 @@ mod tests {
         std::fs::write(&loader, b"loader").unwrap();
         std::fs::write(&boot_order, []).unwrap();
 
-        let bfv = crate::ffs::tests::volume(&[(
-            "D6A2CB7F-6A18-4E2F-B43B-9920A733700A",
-            crate::ffs::tests::section(0x10, b"PE"),
-        )]);
-        let cfv = crate::varstore::tests::cfv(&[]);
-        let mut fw = bfv.clone();
-        let cfv_offset = fw.len() as u32;
-        fw.extend_from_slice(&cfv);
-        let tdvf = Tdvf {
-            fw,
-            sections: vec![
-                TdvfSection {
-                    data_offset: 0,
-                    raw_data_size: bfv.len() as u32,
-                    memory_address: 0,
-                    memory_data_size: bfv.len() as u64,
-                    sec_type: TDVF_SECTION_BFV,
-                    attributes: 0,
-                },
-                TdvfSection {
-                    data_offset: cfv_offset,
-                    raw_data_size: cfv.len() as u32,
-                    memory_address: 0,
-                    memory_data_size: cfv.len() as u64,
-                    sec_type: TDVF_SECTION_TD_CFV,
-                    attributes: 0,
-                },
-            ],
-            secure_boot_supported: OnceCell::new(),
-        };
+        let (fw, sections) = synthetic_tdvf_image(false);
+        let tdvf = synthetic_tdvf(fw, sections);
 
         let acpi_s = acpi.to_str().unwrap();
         let rsdp_s = rsdp.to_str().unwrap();
@@ -834,10 +1221,13 @@ mod tests {
         };
 
         let old_log = tdvf
-            .build_rtmr0_log(&build_indirect("2024.02-3+tdx1.0"))
+            .build_rtmr0_log(&build_indirect("2024.02-3+tdx1.0"), false)
             .unwrap();
         let new_log = tdvf
-            .build_rtmr0_log(&build_indirect("edk2-stable202411"))
+            .build_rtmr0_log(&build_indirect("edk2-stable202411"), false)
+            .unwrap();
+        let fallback_log = tdvf
+            .build_rtmr0_log(&build_indirect("edk2-stable202411"), true)
             .unwrap();
 
         let separator = measure_sha384(&[0x00, 0x00, 0x00, 0x00]);
@@ -854,6 +1244,11 @@ mod tests {
         assert_eq!(old_log[old_log.len() - 1], sbat);
         assert_eq!(new_log[new_log.len() - 1], sbat);
         assert_ne!(new_log[new_log.len() - 2], separator);
+
+        // Shim fallback runs a second shim instance, so SbatLevel is measured twice.
+        assert_eq!(fallback_log.len(), new_log.len() + 1);
+        assert_eq!(fallback_log[fallback_log.len() - 2], sbat);
+        assert_eq!(fallback_log[fallback_log.len() - 1], sbat);
     }
 
     #[test]
@@ -866,36 +1261,8 @@ mod tests {
         std::fs::write(&rsdp, b"rsdp").unwrap();
         std::fs::write(&loader, b"loader").unwrap();
 
-        let bfv = crate::ffs::tests::volume(&[(
-            "D6A2CB7F-6A18-4E2F-B43B-9920A733700A",
-            crate::ffs::tests::section(0x10, b"PE"),
-        )]);
-        let cfv = crate::varstore::tests::cfv(&[]);
-        let mut fw = bfv.clone();
-        let cfv_offset = fw.len() as u32;
-        fw.extend_from_slice(&cfv);
-        let tdvf = Tdvf {
-            fw,
-            sections: vec![
-                TdvfSection {
-                    data_offset: 0,
-                    raw_data_size: bfv.len() as u32,
-                    memory_address: 0,
-                    memory_data_size: bfv.len() as u64,
-                    sec_type: TDVF_SECTION_BFV,
-                    attributes: 0,
-                },
-                TdvfSection {
-                    data_offset: cfv_offset,
-                    raw_data_size: cfv.len() as u32,
-                    memory_address: 0,
-                    memory_data_size: cfv.len() as u64,
-                    sec_type: TDVF_SECTION_TD_CFV,
-                    attributes: 0,
-                },
-            ],
-            secure_boot_supported: OnceCell::new(),
-        };
+        let (fw, sections) = synthetic_tdvf_image(false);
+        let tdvf = synthetic_tdvf(fw, sections);
 
         let acpi_s = acpi.to_str().unwrap();
         let rsdp_s = rsdp.to_str().unwrap();
@@ -920,10 +1287,10 @@ mod tests {
         };
 
         let old_log = tdvf
-            .build_rtmr0_log(&build_direct("2024.02-3+tdx1.0"))
+            .build_rtmr0_log(&build_direct("2024.02-3+tdx1.0"), false)
             .unwrap();
         let new_log = tdvf
-            .build_rtmr0_log(&build_direct("edk2-stable202411"))
+            .build_rtmr0_log(&build_direct("edk2-stable202411"), false)
             .unwrap();
         let separator = measure_sha384(&[0x00, 0x00, 0x00, 0x00]);
 

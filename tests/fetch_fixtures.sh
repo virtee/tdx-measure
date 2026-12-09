@@ -1,26 +1,27 @@
 #!/usr/bin/env bash
 # Ensure the fixture inputs that the test suite needs but the repository does not commit are present.
 #
-# Usage: tests/fetch_fixtures.sh [--download-only|--build-only]
+# Usage: tests/fetch_fixtures.sh [--download-only|--build-only|--shim-fallback]
 #   Download shared OVMF.fd (Ubuntu 25.04 edk2) and OVMF-2024.02-3+tdx1.0.fd (Canonical TDX PPA) to tests/fixtures/.
 #   Download the guest kernel and initrd of the tdvf-before-202411 fixture to tests/fixtures/tdvf-before-202411/.
 #   Build versioned OVMF-edk2-stableYYYYMM.fd images from edk2 tags via ./Dockerfile.edk2-ovmf-build.
 #   Build OVMF with Secure Boot support and save the setup-mode OVMF-edk2-stableYYYYMM.fd and key-enrolled OVMF-edk2-stableYYYYMM.ms.fd in tests/fixtures/upstream-edk2-YYYYMM-secure-boot/.
 #   Versions defined in the versions array below.
-#   With no argument, both steps run (the one-time local setup).
+#   With no argument, both steps above run (the one-time local setup for the fast test suite).
 #   --download-only skips the Docker-based versioned build, for CI jobs that must not depend on Docker.
 #   --build-only skips the downloads, for a dedicated CI job that only builds versioned firmware.
+#   --shim-fallback downloads the Ubuntu 24.04 cloud image and builds the NvVars overlays for tests/shim_fallback.rs in tests/fixtures/shim-fallback/.
 #
-# Requires jq, wget and dpkg-deb; the versioned build also requires Docker.
+# Requires wget and dpkg-deb for downloads, jq and Docker for versioned builds, and wget, python3, qemu-img and guestfish for --shim-fallback.
 # Idempotent: skips work only when the target file and, for a versioned build, its validated build marker match.
 
 set -euo pipefail
 
 mode="${1:-all}"
 case "$mode" in
-    all|--download-only|--build-only) ;;
+    all|--download-only|--build-only|--shim-fallback) ;;
     *)
-        echo "usage: $0 [--download-only|--build-only]" >&2
+        echo "usage: $0 [--download-only|--build-only|--shim-fallback]" >&2
         exit 1
         ;;
 esac
@@ -28,8 +29,8 @@ esac
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/.." && pwd)"
 
-# Require jq before fetching or building fixture artifacts.
-if ! command -v jq > /dev/null; then
+# Require jq before building versioned firmware from the JSON table below.
+if [[ "$mode" == "all" || "$mode" == "--build-only" ]] && ! command -v jq > /dev/null; then
     echo "jq is required; install it before running $0" >&2
     exit 1
 fi
@@ -124,6 +125,68 @@ ensure_tdvf_before_202411_inputs() {
         "" \
         "$here/fixtures/tdvf-before-202411/initrd.img-7.0.0-38-generic" \
         3c74ee3cb4b9fbaa7ae05ca812b9325d385f56b8f3f6fd4ab983aa603df4590d
+}
+
+# Prepare the uncommitted inputs of the `shim-fallback` fixture: the pinned Ubuntu 24.04 cloud image and NvVars overlays.
+ensure_shim_fallback_inputs() {
+    local dir="$here/fixtures/shim-fallback"
+    local image="ubuntu-24.04-server-cloudimg-amd64.img"
+
+    for tool in python3 qemu-img guestfish; do
+        if ! command -v "$tool" > /dev/null; then
+            echo "$tool is required for --shim-fallback; install it before running $0" >&2
+            exit 1
+        fi
+    done
+
+    # Download the dated release rather than Canonical's changing `current` image, and verify it before use.
+    ensure_download \
+        "https://cloud-images.ubuntu.com/releases/noble/release-20261017/$image" \
+        "" \
+        "$dir/$image" \
+        04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
+
+    # The first boot with firmware without Secure Boot support saves BootOrder and Boot#### in EDK2's serialized NvVars store on the ESP.
+    # Build a representative NvVars file from the captured boot variables and write it to later-boot.qcow2.
+    # The overlays name the base image by a relative path, so the checkout can move.
+    local nvvars
+    nvvars="$(mktemp "$dir/NvVars.XXXXXX")"
+    trap 'rm -f "$nvvars"' EXIT
+    python3 - "$dir/captures" "$nvvars" << 'EOF'
+import pathlib
+import struct
+import sys
+import uuid
+
+captures = pathlib.Path(sys.argv[1])
+out = pathlib.Path(sys.argv[2])
+efi_global_guid = uuid.UUID("8BE4DF61-93CA-11D2-AA0D-00E098032B8C").bytes_le
+attrs = 0x7  # EFI_VARIABLE_NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS
+
+buf = bytearray()
+for name in ("Boot0000", "Boot0001", "Boot0002", "Boot0003", "Boot0004", "BootOrder"):
+    value = (captures / f"{name}.bin").read_bytes()
+    name_utf16 = (name + "\0").encode("utf-16-le")
+    buf.extend(struct.pack("<I", len(name_utf16)))
+    buf.extend(name_utf16)
+    buf.extend(efi_global_guid)
+    buf.extend(struct.pack("<II", attrs, len(value)))
+    buf.extend(value)
+out.write_bytes(buf)
+EOF
+
+    rm -f "$dir/later-boot.qcow2"
+    (cd "$dir" && qemu-img create -q -f qcow2 -b "$image" -F qcow2 later-boot.qcow2)
+    guestfish -a "$dir/later-boot.qcow2" -i upload "$nvvars" /boot/efi/NvVars
+    rm -f "$nvvars"
+    trap - EXIT
+    echo "$dir/later-boot.qcow2 ready"
+
+    # Also create an overlay with an empty NvVars store so tests verify that its presence alone does not disable fallback.
+    rm -f "$dir/empty-nvvars.qcow2"
+    (cd "$dir" && qemu-img create -q -f qcow2 -b "$image" -F qcow2 empty-nvvars.qcow2)
+    guestfish -a "$dir/empty-nvvars.qcow2" -i touch /boot/efi/NvVars
+    echo "$dir/empty-nvvars.qcow2 ready"
 }
 
 # Build one versioned upstream EDK2 OVMF fixture from fully pinned source and toolchain inputs.
@@ -300,4 +363,7 @@ if [[ "$mode" == "all" || "$mode" == "--build-only" ]]; then
     while read -r edk2_version edk2_commit ubuntu_snapshot debian_patch_version debian_patch_sha256 expected_firmware_sha256 build_with_secure_boot expected_enrolled_sha256; do
         ensure_versioned_ovmf_fixture "$edk2_version" "$edk2_commit" "$ubuntu_snapshot" "$debian_patch_version" "$debian_patch_sha256" "$expected_firmware_sha256" "$build_with_secure_boot" "$expected_enrolled_sha256"
     done < <(jq -r '.[] | [.edk2_version, .edk2_commit, .ubuntu_snapshot, .debian_patch_version, .debian_patch_sha256, .expected_firmware_sha256, .secure_boot, .expected_enrolled_sha256] | @tsv' <<< "$versioned_builds")
+fi
+if [[ "$mode" == "--shim-fallback" ]]; then
+    ensure_shim_fallback_inputs
 fi

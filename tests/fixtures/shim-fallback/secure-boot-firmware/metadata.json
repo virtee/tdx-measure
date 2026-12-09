@@ -1,0 +1,19 @@
+{
+    "boot_config": {
+        "cpus": 32,
+        "memory": "16G",
+        "bios": "../../upstream-edk2-202511-secure-boot/OVMF-edk2-stable202511.fd",
+        "acpi_tables": "../../q35-32vcpu-16g-tables/acpi_tables.bin",
+        "boot_order": "../captures/BootOrder.bin",
+        "path_boot_xxxx": "../captures",
+        "smbios": "../captures/smbios_tables.bin"
+    },
+    "indirect": {
+        "qcow2": "../ubuntu-24.04-server-cloudimg-amd64.img",
+        "cmdline": "BOOT_IMAGE=/vmlinuz-6.8.0-147-generic root=LABEL=cloudimg-rootfs ro console=tty1 console=ttyS0",
+        "mok_list": "../captures/MokListRT.bin",
+        "mok_list_trusted": "../captures/MokListTrustedRT.bin",
+        "mok_list_x": "../captures/MokListXRT.bin",
+        "sbat_level": "../captures/SbatLevelRT.bin"
+    }
+}

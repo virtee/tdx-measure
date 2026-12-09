@@ -17,3 +17,10 @@ upstream-edk2-*/.edk2-version
 
 # The direct-boot kernel is 17 MB and reproducible; let tests/fetch_kernel.sh download it.
 direct-boot-kernel/vmlinuz
+
+# shim-fallback commits the captures that metadata.json names; tests/fetch_fixtures.sh --shim-fallback downloads the cloud image and builds the NvVars overlays.
+!shim-fallback/captures/*.bin
+!shim-fallback/*/metadata.json
+!shim-fallback/*/expected.json
+shim-fallback/*.img
+shim-fallback/*.qcow2
