@@ -28,6 +28,10 @@ mod smbios;
 mod tdvf;
 mod util;
 
+#[cfg(test)]
+#[path = "../tests/support/pe_kernel.rs"]
+mod pe_kernel;
+
 /// The upstream release that introduced the second direct-boot Boot#### event.
 pub const OVMF_BOOT_EVENTS_VERSION: (u16, u8) = (2025, 5);
 

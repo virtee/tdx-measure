@@ -1,0 +1,6 @@
+{
+    "direct": {
+        "initrd": "invalid-initrd.img",
+        "cmdline": "root=/dev/vda1 ro console=hvc0 earlyprintk=ttyS0 earlyprintk l1tf=off nokaslr efi=debug mce=off accept_memory=lazy crashkernel=1G-4G:256M,4G-64G:384M,64G-:512M"
+    }
+}

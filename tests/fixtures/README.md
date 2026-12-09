@@ -1,8 +1,9 @@
 # tdx-measure test fixtures
 
-Each subdirectory here is one self-contained test fixture covering a different QEMU shape.
-The integration tests at `tests/parse.rs` walk every directory and re-run the measurement pipeline against the bytes inside.
+The platform fixtures cover different QEMU shapes.
+The integration tests at `tests/parse.rs` walk directories containing `metadata.json` and re-run the measurement pipeline against the bytes inside.
 The (slower, gated) tests at `tests/regen.rs` additionally drive `--create-acpi-tables` end-to-end to make sure the dumper still produces those exact bytes.
+Separate direct-runtime tests use the captured RTMR2 expectations and case-specific metadata described below.
 
 ## On-disk layout
 
@@ -22,6 +23,10 @@ tests/fixtures/
 │   ├── OVMF-edk2-stable202505.fd # versioned firmware; built locally, not committed
 │   ├── smbios_tables.bin         # SMBIOS table blob measured into RTMR0; committed
 │   └── … (same layout)
+├── direct-runtime/
+│   ├── SOURCE-OF-TRUTH.md        # runtime capture provenance and guest configuration
+│   ├── metadata-<case>.json      # direct-boot inputs for each initrd case
+│   └── expected-<case>.json      # captured RTMR2 and event digests
 └── README.md                    # (this file)
 ```
 
@@ -69,11 +74,42 @@ The fixtures fall into two flavours depending on where the ground-truth bytes in
 | `runtime-capture` | runtime-captured | Bytes extracted from a live Intel TDX guest (Tinfoil cvmimage, 8 vCPU / 16 GiB, q35 with HPET and a typical set of `virtio-scsi` / `e1000` / `vhost-vsock` devices). The regen test against this fixture is the only one that catches drift between our patched-QEMU dumper and what an actual TD exposes at runtime. |
 | `upstream-edk2-202502` | runtime-captured | Bytes extracted from a live Intel TDX guest (32 vCPU / 16 GiB, q35 with `kernel_irqchip=split`) booted with `-bios OVMF-edk2-stable202502.fd`; see `SOURCE-OF-TRUTH.md` for the exact QEMU command. `acpi_tables.bin` was extracted in-guest via `extract_config_files.py`. Exercises MRTD/CFV measurement against a real OVMF binary built from upstream EDK2. |
 | `upstream-edk2-202505` | runtime-captured | Bytes extracted from a live Intel TDX guest (32 vCPU / 16 GiB, q35 with `kernel_irqchip=split`) booted with `-bios OVMF-edk2-stable202505.fd`; see `SOURCE-OF-TRUTH.md` for the exact QEMU command. `acpi_tables.bin` and `smbios_tables.bin` were both extracted in-guest via `extract_config_files.py`. `edk2-stable202505` is the first upstream release that measures the SMBIOS table into RTMR0, registers two direct-boot entries (`Boot0000` BootManagerMenuApp + `Boot0001` EFI Firmware Setup) instead of one, and measures the fw_cfg `BootMenu`/`bootorder` items into RTMR0, so this fixture is the only one exercising all three of those measurement paths for direct boot. |
+| `direct-runtime` | runtime-captured | RTMR2 and ordered CCEL event digests captured from a live Ubuntu 24.04 Intel TDX guest (1 vCPU / 16 GiB, QEMU 8.1.90 with Intel TDX patches, pre-`edk2-stable202508` OVMF) for `no-initrd`, `empty-initrd`, and `invalid-initrd`; see `SOURCE-OF-TRUTH.md` for the capture configuration. Omits `metadata.json` and `acpi_tables.bin` so `tests/regen_fixtures.sh` skips it; temporary empty/invalid initrd files are generated at test runtime. |
 
 Adding a new tool-generated fixture: `mkdir tests/fixtures/<name>/` + a new `metadata.json`, then `tests/regen_fixtures.sh` populates the rest.
 
 Adding a new runtime-captured fixture: drop in the externally-extracted `acpi_tables.bin` first, then write `metadata.json` describing the QEMU shape that produced it.
 `tests/regen_fixtures.sh` will then verify the dumper's round-trip on it (i.e. the regen output must equal the externally-captured bytes); if you change the dumper and the runtime-captured fixture starts failing, that's the dumper drifting from real-TD behaviour.
+
+## Direct-runtime cases
+
+`direct-runtime` covers `no-initrd`, `empty-initrd`, and `invalid-initrd`.
+Each case has `metadata-<case>.json` and `expected-<case>.json`.
+Case-specific metadata names keep these runtime-only inputs out of platform fixture discovery and ACPI regeneration.
+
+The metadata preserves the captured command line and initrd filenames (`empty-initrd.img`, `invalid-initrd.img`).
+It intentionally omits the kernel: the direct-runtime test in `tests/parse.rs` only measures RTMR2 and needs no kernel image.
+That test generates the zero-byte `empty-initrd.img` and two-byte `invalid-initrd.img` (`\x00\x00`) files in a temporary directory at runtime rather than loading committed binaries.
+It selects the pre-2025.08 OVMF behavior (`ovmf_version: (2025, 2)`), which appends ` initrd=initrd` only for a nonempty initrd.
+
+`expected-<case>.json` pins the replayed `rtmr2` value from the capture and the ordered RTMR2 digests as `rtmr2_events`.
+The integration test replays these saved digests and compares the computed RTMR2 against the pinned value; the full event logs are not needed.
+These are runtime ground truth, not output to regenerate with the measurement tool; see `direct-runtime/SOURCE-OF-TRUTH.md` for the capture configuration.
+
+- Absent and zero-byte initrds produce the same RTMR2, containing only the command-line event for this nonempty command line.
+- The invalid initrd is still measured as bytes: RTMR2 extends the modified command-line digest followed by the initrd digest, irrespective of whether Linux can unpack it.
+- The `src/kernel.rs` regression test uses a small synthetic PE kernel and a temporary empty initrd file to cover RTMR1 separately.
+  The kernel is generated at test runtime by the shared `synthetic_pe_kernel()` helper in `tests/support/pe_kernel.rs` and written to a temporary file, not checked into the repository.
+  The test checks that RTMR1 extends the Authenticode digest of the expected QEMU 9 kernel header for an empty initrd.
+  Separate header tests cover absent and nonempty initrds and the QEMU and OVMF versions that bypass patching.
+
+The synthetic-kernel test does not reproduce the kernel hashes from the live guest.
+These tests require no firmware, real kernel image, Docker, or KVM:
+
+```bash
+cargo test --test parse direct_runtime
+cargo test --lib kernel::tests::direct_runtime
+```
 
 ## Refresh / setup
 

@@ -9,12 +9,16 @@
 //! New fixtures are picked up automatically by globbing the fixtures dir; see
 //! tests/fixtures/README.md for the on-disk layout and tests/regen_fixtures.sh
 //! for how the bytes were produced.
+//!
+//! The direct-runtime cases separately check RTMR2 from metadata and captured
+//! expectations without requiring a kernel image or full event logs.
 
 use std::path::{Path, PathBuf};
 
 #[path = "support/pe_kernel.rs"]
 mod pe_kernel;
 
+use sha2::{Digest, Sha384};
 use tdx_measure::{
     ovmf_exposes_smbios_measurement, parse_ovmf_version, ImageConfig, Machine, MeasurementSelection,
 };
@@ -58,6 +62,89 @@ fn discover_fixtures() -> Vec<PathBuf> {
 struct Expected {
     mrtd: String,
     rtmr0: String,
+}
+
+const DIRECT_RUNTIME_CASES: [&str; 3] = ["no-initrd", "empty-initrd", "invalid-initrd"];
+
+#[derive(Debug, serde::Deserialize)]
+struct DirectRuntimeExpected {
+    rtmr2: String,
+    rtmr2_events: Vec<String>,
+}
+
+/// Loads pinned RTMR2 expectations for a direct-runtime fixture case.
+fn direct_runtime_expected(fixture: &Path, case: &str) -> DirectRuntimeExpected {
+    serde_json::from_reader(
+        std::fs::File::open(fixture.join(format!("expected-{case}.json")))
+            .expect("read runtime expectations"),
+    )
+    .expect("parse runtime expectations")
+}
+
+/// Extends ordered SHA-384 event digests from an initial all-zero RTMR2.
+fn replay_event_digests(digests: &[String]) -> String {
+    let mut replayed = vec![0u8; 48];
+    for digest in digests {
+        let digest = hex::decode(digest).expect("SHA-384 event digest");
+        assert_eq!(digest.len(), 48);
+        replayed = Sha384::new()
+            .chain_update(&replayed)
+            .chain_update(digest)
+            .finalize()
+            .to_vec();
+    }
+    hex::encode(replayed)
+}
+
+#[test]
+fn direct_runtime_rtmr2_matches_expected_json() {
+    let fixture = fixtures_dir().join("direct-runtime");
+    let initrd_dir = tempfile::tempdir().expect("create temporary initrd directory");
+
+    // Recreate the captured initrd inputs at runtime so only metadata and digests need to be checked in.
+    std::fs::write(initrd_dir.path().join("empty-initrd.img"), b"")
+        .expect("write temporary empty initrd");
+    std::fs::write(initrd_dir.path().join("invalid-initrd.img"), [0u8; 2])
+        .expect("write temporary invalid initrd");
+    for case in DIRECT_RUNTIME_CASES {
+        let metadata_path = fixture.join(format!("metadata-{case}.json"));
+        let config: ImageConfig = serde_json::from_reader(
+            std::fs::File::open(&metadata_path).expect("read runtime metadata"),
+        )
+        .expect("parse runtime metadata");
+        let expected = direct_runtime_expected(&fixture, case);
+
+        // Check that the recorded event sequence reconstructs the captured register before measuring from inputs.
+        assert_eq!(
+            replay_event_digests(&expected.rtmr2_events),
+            expected.rtmr2,
+            "replayed RTMR2 for {case}"
+        );
+        let direct = config.direct.as_ref().expect("direct config required");
+        let initrd = direct
+            .initrd
+            .as_ref()
+            .map(|path| initrd_dir.path().join(path));
+        let machine = Machine::builder()
+            .maybe_initrd(
+                initrd
+                    .as_ref()
+                    .map(|path| path.to_str().expect("UTF-8 initrd path")),
+            )
+            .maybe_kernel_cmdline(direct.cmdline.as_deref())
+            .direct_boot(true)
+            .metadata_path(&metadata_path)
+            .create_acpi_table(false)
+            // The captured firmware predates the OVMF change from appending to prefixing the initrd argument.
+            .ovmf_version((2025, 2))
+            .build();
+        // Check the public measurement path against the same captured RTMR2 without using the recorded event digests as inputs.
+        assert_eq!(
+            hex::encode(machine.measure_rtmr2().unwrap()),
+            expected.rtmr2,
+            "RTMR2 mismatch for {case}"
+        );
+    }
 }
 
 /// Reads metadata.json and returns the parsed config plus its path, for the caller to resolve fixture-relative fields and build a Machine to measure platform registers on.
