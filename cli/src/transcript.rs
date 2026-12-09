@@ -770,9 +770,23 @@ fn write_boot_variables(
             for boot_entry in boot_entries {
                 let name = format!("Boot{:04X}", boot_entry);
                 let path = format!("{}/{}.bin", boot_xxxx_dir, name);
-                let data = fs::read(&path)
-                    .with_context(|| format!("Failed to read {} from {}", name, path))?;
-                write_boot_option_analysis(output, &name, &data)?;
+                match fs::read(&path) {
+                    Ok(data) => write_boot_option_analysis(output, &name, &data)?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        writeln!(output, "--- {} Analysis ---", name).unwrap();
+                        writeln!(
+                            output,
+                            "{} is not captured in path_boot_xxxx (kept in BootOrder).",
+                            name
+                        )
+                        .unwrap();
+                        writeln!(output).unwrap();
+                    }
+                    Err(e) => {
+                        return Err(e)
+                            .with_context(|| format!("Failed to read {} from {}", name, path));
+                    }
+                }
             }
         }
     }
@@ -1124,5 +1138,36 @@ mod tests {
         assert_eq!(descriptions, vec!["  Description: \"UiApp\""]);
         assert!(!transcript.contains("Boot0001"));
         assert!(!transcript.contains("BootManagerMenuApp"));
+    }
+
+    #[test]
+    fn indirect_boot_transcript_tolerates_missing_and_propagates_read_errors() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let boot_order = dir.path().join("BootOrder.bin");
+        std::fs::write(&boot_order, [0x00, 0x00, 0x01, 0x00]).unwrap();
+        let mut paths = empty_paths();
+        paths.boot_order = Some(boot_order.display().to_string());
+        paths.path_boot_xxxx = Some(dir.path().display().to_string());
+
+        // Missing Boot0000.bin and Boot0001.bin are noted without failing transcript generation.
+        let mut output = Vec::new();
+        write_boot_variables(&mut output, &paths, BootMode::Indirect, None).unwrap();
+        let transcript = String::from_utf8(output).unwrap();
+        assert!(transcript.contains("Boot0000 is not captured in path_boot_xxxx"));
+        assert!(transcript.contains("Boot0001 is not captured in path_boot_xxxx"));
+
+        // Non-NotFound read errors (e.g. a directory at Boot0001.bin) must propagate.
+        std::fs::create_dir(dir.path().join("Boot0001.bin")).unwrap();
+        let mut output = Vec::new();
+        let error =
+            write_boot_variables(&mut output, &paths, BootMode::Indirect, None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Failed to read Boot0001 from {}/Boot0001.bin",
+                dir.path().display()
+            )
+        );
     }
 }

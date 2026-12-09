@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 use anyhow::{anyhow, bail, Context, Result};
+use log::warn;
 use sha2::{Digest, Sha384};
 use std::cell::OnceCell;
 
@@ -206,7 +207,7 @@ fn parse_boot_order(machine: &Machine) -> Result<(Vec<u8>, Vec<u16>)> {
     }
 }
 
-/// Loads the data for an indirect-boot variable from its corresponding file.
+/// Loads a captured `Boot####` file when present, skipping missing captures and propagating other I/O errors.
 fn load_boot_variable_if_exists(boot_entry_num: u16, machine: &Machine) -> Result<Option<Vec<u8>>> {
     let path_boot_xxxx = machine
         .path_boot_xxxx
@@ -217,14 +218,13 @@ fn load_boot_variable_if_exists(boot_entry_num: u16, machine: &Machine) -> Resul
             )
         })?;
     let filename = format!("{}/Boot{:04X}.bin", path_boot_xxxx, boot_entry_num);
-    // Return None for any file read error, but preserve successfully read empty data.
-    match read_file_data(&filename) {
+    match fs_err::read(&filename) {
         Ok(data) => Ok(Some(data)),
-        Err(err) => {
-            // File doesn't exist or can't be read, so skip this boot entry.
-            log::warn!("Skipping boot variable measurement: {err}");
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            warn!("Skipping boot variable measurement: {filename} not found");
             Ok(None)
         }
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -962,6 +962,38 @@ mod tests {
             "e964af9f1f839315e19b8011f0299c2f9eedd1a7286c1f115d50520efa87e0dd60f483bb50db3e47e27301737ea319f7",
             "pre-2024.11 direct RTMR0 event sequence must reproduce the live TD capture"
         );
+    }
+
+    #[test]
+    fn load_boot_variable_skips_missing_and_propagates_read_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let boot_dir = dir.path().to_str().unwrap();
+
+        // Create a readable capture for Boot0000 and leave Boot0001 absent.
+        std::fs::write(dir.path().join("Boot0000.bin"), b"payload").unwrap();
+
+        // A directory at Boot0002's path triggers a read error regardless of file permissions.
+        std::fs::create_dir(dir.path().join("Boot0002.bin")).unwrap();
+
+        let machine = Machine {
+            path_boot_xxxx: Some(boot_dir),
+            ..dummy_machine(None)
+        };
+
+        // Reading Boot0000 returns the captured bytes unchanged.
+        assert_eq!(
+            load_boot_variable_if_exists(0, &machine)
+                .unwrap()
+                .as_deref(),
+            Some(&b"payload"[..])
+        );
+
+        // Reading the missing Boot0001 capture returns None.
+        assert_eq!(load_boot_variable_if_exists(1, &machine).unwrap(), None);
+
+        // Reading Boot0002 propagates the directory read error to the caller.
+        let error = load_boot_variable_if_exists(2, &machine).unwrap_err();
+        assert!(error.to_string().contains("Boot0002.bin"), "{error}");
     }
 
     #[test]
