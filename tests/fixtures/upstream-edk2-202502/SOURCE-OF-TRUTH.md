@@ -1,7 +1,7 @@
 # `upstream-edk2-202502` fixture source of truth
 
 This fixture records the ACPI tables captured from a live Intel TDX guest and the configuration and expected measurements used to test them.
-The captured `acpi_tables.bin`, test configuration `metadata.json`, and measurement expectations `expected.json` are committed to the repository.
+The test configuration `metadata.json` and measurement expectations `expected.json` are committed to the repository, and the captured `acpi_tables.bin` is shared with other fixtures in [`../q35-32vcpu-16g-tables`](../q35-32vcpu-16g-tables/SOURCE-OF-TRUTH.md).
 The required firmware binary, `OVMF-edk2-stable202502.fd`, is not committed and must be built locally before using the fixture.
 
 `acpi_tables.bin` contains the raw QEMU `fw_cfg` ACPI tables payload extracted from a live Intel TDX guest.

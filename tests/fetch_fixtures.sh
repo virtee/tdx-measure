@@ -5,6 +5,7 @@
 #   Download shared OVMF.fd (Ubuntu 25.04 edk2) and OVMF-2024.02-3+tdx1.0.fd (Canonical TDX PPA) to tests/fixtures/.
 #   Download the guest kernel and initrd of the tdvf-before-202411 fixture to tests/fixtures/tdvf-before-202411/.
 #   Build versioned OVMF-edk2-stableYYYYMM.fd images from edk2 tags via ./Dockerfile.edk2-ovmf-build.
+#   Build OVMF with Secure Boot support and save the setup-mode OVMF-edk2-stableYYYYMM.fd and key-enrolled OVMF-edk2-stableYYYYMM.ms.fd in tests/fixtures/upstream-edk2-YYYYMM-secure-boot/.
 #   Versions defined in the versions array below.
 #   With no argument, both steps run (the one-time local setup).
 #   --download-only skips the Docker-based versioned build, for CI jobs that must not depend on Docker.
@@ -133,16 +134,31 @@ ensure_versioned_ovmf_fixture() {
     local debian_patch_version="$4"
     local debian_patch_sha256="$5"
     local expected_firmware_sha256="$6"
-    local suffix="${edk2_version#edk2-stable}"
+    local build_with_secure_boot="$7"
+    local expected_enrolled_sha256="$8"
+    local fixture_suffix="${edk2_version#edk2-stable}"
+
+    if [[ "$build_with_secure_boot" != "true" && "$build_with_secure_boot" != "false" ]]; then
+        echo "invalid secure_boot setting for '$edk2_version'; expected true or false" >&2
+        exit 1
+    fi
 
     # Keep fixture directory names stable and reject unsupported release identifiers.
-    if [[ "$suffix" == "$edk2_version" || ! "$suffix" =~ ^[0-9]{6}$ ]]; then
+    if [[ "$fixture_suffix" == "$edk2_version" || ! "$fixture_suffix" =~ ^[0-9]{6}$ ]]; then
         echo "invalid edk2 version '$edk2_version'; expected the form edk2-stableYYYYMM" >&2
         exit 1
     fi
 
-    local out_dir="$here/fixtures/upstream-edk2-${suffix}"
+    # A Secure Boot build is a separate fixture of the same edk2 version; OVMF.fd is its setup-mode firmware and OVMF.ms.fd the key-enrolled one.
+    local secure_boot_enable=FALSE
+    if [[ "$build_with_secure_boot" == "true" ]]; then
+        fixture_suffix+="-secure-boot"
+        secure_boot_enable=TRUE
+    fi
+
+    local out_dir="$here/fixtures/upstream-edk2-${fixture_suffix}"
     local out="$out_dir/OVMF-${edk2_version}.fd"
+    local enrolled_out="$out_dir/OVMF-${edk2_version}.ms.fd"
     local version_marker="$out_dir/.edk2-version"
     local build_input_sha256
 
@@ -157,8 +173,10 @@ ensure_versioned_ovmf_fixture() {
         && [[ "$(awk -F= '$1 == "debian_patch_version" { print $2 }' "$version_marker")" == "$debian_patch_version" ]] \
         && [[ "$(awk -F= '$1 == "debian_patch_sha256" { print $2 }' "$version_marker")" == "$debian_patch_sha256" ]] \
         && [[ "$(awk -F= '$1 == "build_input_sha256" { print $2 }' "$version_marker")" == "$build_input_sha256" ]] \
+        && [[ "$(awk -F= '$1 == "secure_boot" { print $2 }' "$version_marker")" == "$build_with_secure_boot" ]] \
         && [[ "$(awk -F= '$1 == "firmware_sha256" { print $2 }' "$version_marker")" == "$expected_firmware_sha256" ]] \
-        && [[ "$(sha256sum "$out" | awk '{print $1}')" == "$expected_firmware_sha256" ]]; then
+        && [[ "$(sha256sum "$out" | awk '{print $1}')" == "$expected_firmware_sha256" ]] \
+        && { [[ "$build_with_secure_boot" != "true" ]] || { [[ -f "$enrolled_out" ]] && [[ "$(sha256sum "$enrolled_out" | awk '{print $1}')" == "$expected_enrolled_sha256" ]]; }; }; then
         echo "$out already present and matches validated build inputs"
         return 0
     fi
@@ -169,7 +187,7 @@ ensure_versioned_ovmf_fixture() {
     fi
 
     mkdir -p "$out_dir"
-    local image_tag="tdx-measure-edk2-ovmf:${suffix}"
+    local image_tag="tdx-measure-edk2-ovmf:${fixture_suffix}"
 
     # Pass every version-specific pin to the shared Dockerfile rather than relying on mutable defaults.
     docker build \
@@ -178,21 +196,42 @@ ensure_versioned_ovmf_fixture() {
         --build-arg "UBUNTU_SNAPSHOT=${ubuntu_snapshot}" \
         --build-arg "DEBIAN_PATCH_VERSION=${debian_patch_version}" \
         --build-arg "DEBIAN_PATCH_SHA256=${debian_patch_sha256}" \
+        --build-arg "SECURE_BOOT_ENABLE=${secure_boot_enable}" \
         --tag "$image_tag" \
         --file "$here/Dockerfile.edk2-ovmf-build" \
         "$repo"
 
-    # Copy the firmware from the minimal build image into the fixture-specific output directory.
-    docker run --rm --user "$(id -u):$(id -g)" --volume "$out_dir:/output" "$image_tag"
-    mv -f "$out_dir/OVMF.fd" "$out"
+    # Extract to a temporary directory and verify all digests before publishing files into the fixture directory.
+    local tmp_out
+    tmp_out="$(mktemp -d)"
+    trap 'rm -rf "$tmp_out"' EXIT
+    docker run --rm --user "$(id -u):$(id -g)" --volume "$tmp_out:/output" "$image_tag"
 
     # Ensure the newly built firmware is byte-for-byte identical to the accepted fixture artifact.
     local firmware_sha256
-    firmware_sha256="$(sha256sum "$out" | awk '{print $1}')"
+    firmware_sha256="$(sha256sum "$tmp_out/OVMF.fd" | awk '{print $1}')"
     if [[ "$firmware_sha256" != "$expected_firmware_sha256" ]]; then
         echo "$out sha256 mismatch: got $firmware_sha256, expected $expected_firmware_sha256" >&2
         exit 1
     fi
+
+    # Verify the enrolled image separately because the rejection test uses it instead of the setup-mode image.
+    if [[ "$build_with_secure_boot" == "true" ]]; then
+        local enrolled_sha256
+        enrolled_sha256="$(sha256sum "$tmp_out/OVMF.ms.fd" | awk '{print $1}')"
+        if [[ "$enrolled_sha256" != "$expected_enrolled_sha256" ]]; then
+            echo "$enrolled_out sha256 mismatch: got $enrolled_sha256, expected $expected_enrolled_sha256" >&2
+            exit 1
+        fi
+    fi
+
+    # Install the images only after all required digests match so a mismatch cannot leave a mixed pair.
+    mv -f "$tmp_out/OVMF.fd" "$out"
+    if [[ "$build_with_secure_boot" == "true" ]]; then
+        mv -f "$tmp_out/OVMF.ms.fd" "$enrolled_out"
+    fi
+    trap - EXIT
+    rm -rf "$tmp_out"
 
     # Record the complete verified identity required to reuse this generated artifact safely.
     {
@@ -202,6 +241,7 @@ ensure_versioned_ovmf_fixture() {
         echo "debian_patch_version=$debian_patch_version"
         echo "debian_patch_sha256=$debian_patch_sha256"
         echo "build_input_sha256=$build_input_sha256"
+        echo "secure_boot=$build_with_secure_boot"
         echo "firmware_sha256=$firmware_sha256"
     } > "$version_marker"
     echo "$out ready (built from $edk2_version, sha256=$firmware_sha256)"
@@ -220,7 +260,9 @@ if [[ "$mode" == "all" || "$mode" == "--build-only" ]]; then
             "ubuntu_snapshot": "20260903T000000Z",
             "debian_patch_version": "2025.11-3ubuntu7",
             "debian_patch_sha256": "543fb34c9be9b4a2846dc76d59657f7d47469bf42adf6e0801c95714791b9cfe",
-            "expected_firmware_sha256": "b3a9f412e59dbaa4d183dbf270ffe9b4199c4c5d18530f581949825d22576f04"
+            "secure_boot": false,
+            "expected_firmware_sha256": "b3a9f412e59dbaa4d183dbf270ffe9b4199c4c5d18530f581949825d22576f04",
+            "expected_enrolled_sha256": ""
         },
         {
             "edk2_version": "edk2-stable202505",
@@ -228,12 +270,34 @@ if [[ "$mode" == "all" || "$mode" == "--build-only" ]]; then
             "ubuntu_snapshot": "20260903T000000Z",
             "debian_patch_version": "2025.11-3ubuntu7",
             "debian_patch_sha256": "543fb34c9be9b4a2846dc76d59657f7d47469bf42adf6e0801c95714791b9cfe",
-            "expected_firmware_sha256": "1bb4c8406bc3311c7216930507d54c40085a351ffe5244698993b7f303448889"
+            "secure_boot": false,
+            "expected_firmware_sha256": "1bb4c8406bc3311c7216930507d54c40085a351ffe5244698993b7f303448889",
+            "expected_enrolled_sha256": ""
+        },
+        {
+            "edk2_version": "edk2-stable202511",
+            "edk2_commit": "46548b1adac82211d8d11da12dd914f41e7aa775",
+            "ubuntu_snapshot": "20260903T000000Z",
+            "debian_patch_version": "2025.11-3ubuntu7",
+            "debian_patch_sha256": "543fb34c9be9b4a2846dc76d59657f7d47469bf42adf6e0801c95714791b9cfe",
+            "secure_boot": false,
+            "expected_firmware_sha256": "47b9df8e3bab0e5c5e940351013a597b11633a4af042da668b21abf829785772",
+            "expected_enrolled_sha256": ""
+        },
+        {
+            "edk2_version": "edk2-stable202511",
+            "edk2_commit": "46548b1adac82211d8d11da12dd914f41e7aa775",
+            "ubuntu_snapshot": "20260903T000000Z",
+            "debian_patch_version": "2025.11-3ubuntu7",
+            "debian_patch_sha256": "543fb34c9be9b4a2846dc76d59657f7d47469bf42adf6e0801c95714791b9cfe",
+            "secure_boot": true,
+            "expected_firmware_sha256": "17dd7c5a1c129e1f480b3b5b540df6324b3b888d4419ed2b6ec24d8636f70848",
+            "expected_enrolled_sha256": "bc635804f2ebe3d66ecbbdec5907eab68437dffd92657a313f0eeaf2d324b6d3"
         }
     ]'
 
     # Extract each named build input in the argument order consumed by the build function.
-    while read -r edk2_version edk2_commit ubuntu_snapshot debian_patch_version debian_patch_sha256 expected_firmware_sha256; do
-        ensure_versioned_ovmf_fixture "$edk2_version" "$edk2_commit" "$ubuntu_snapshot" "$debian_patch_version" "$debian_patch_sha256" "$expected_firmware_sha256"
-    done < <(jq -r '.[] | [.edk2_version, .edk2_commit, .ubuntu_snapshot, .debian_patch_version, .debian_patch_sha256, .expected_firmware_sha256] | @tsv' <<< "$versioned_builds")
+    while read -r edk2_version edk2_commit ubuntu_snapshot debian_patch_version debian_patch_sha256 expected_firmware_sha256 build_with_secure_boot expected_enrolled_sha256; do
+        ensure_versioned_ovmf_fixture "$edk2_version" "$edk2_commit" "$ubuntu_snapshot" "$debian_patch_version" "$debian_patch_sha256" "$expected_firmware_sha256" "$build_with_secure_boot" "$expected_enrolled_sha256"
+    done < <(jq -r '.[] | [.edk2_version, .edk2_commit, .ubuntu_snapshot, .debian_patch_version, .debian_patch_sha256, .expected_firmware_sha256, .secure_boot, .expected_enrolled_sha256] | @tsv' <<< "$versioned_builds")
 fi

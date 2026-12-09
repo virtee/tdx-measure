@@ -50,6 +50,17 @@ fn fixtures_to_regen() -> Vec<PathBuf> {
     out
 }
 
+/// Reads `boot_config.acpi_tables` from a fixture's metadata.json, the path of the captured tables relative to the fixture.
+/// Several runtime-captured fixtures share one copy of their tables outside their own directory.
+fn fixture_acpi_tables(fixture: &Path) -> PathBuf {
+    let raw = std::fs::read_to_string(fixture.join("metadata.json")).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let acpi_tables = json["boot_config"]["acpi_tables"]
+        .as_str()
+        .expect("boot_config.acpi_tables required");
+    fixture.join(acpi_tables)
+}
+
 /// Reads `boot_config.qemu.accel` from a fixture's metadata.json, defaulting to
 /// `"kvm"` if the block is absent (the Canonical-fallback path).
 fn fixture_accel(fixture: &Path) -> String {
@@ -69,7 +80,11 @@ fn host_has_kvm() -> bool {
 /// Every other fixture uses the shared `OVMF.fd`, built from the Ubuntu `2025.02-3ubuntu2.2` package pinned in tests/fetch_fixtures.sh.
 fn ovmf_version_for_fixture(name: &str) -> String {
     match name.strip_prefix("upstream-edk2-") {
-        Some(suffix) => format!("edk2-stable{suffix}"),
+        // `upstream-edk2-<YYYYMM>-secure-boot` measures the Secure Boot build of the same tag.
+        Some(suffix) => format!(
+            "edk2-stable{}",
+            suffix.strip_suffix("-secure-boot").unwrap_or(suffix)
+        ),
         None => "2025.02-3ubuntu2.2".to_string(),
     }
 }
@@ -91,12 +106,13 @@ fn create_acpi_tables_reproduces_each_fixture_byte_for_byte() {
             continue;
         }
 
-        let captured = fixture.join("acpi_tables.bin");
+        // The tool writes the regenerated tables to the path that metadata.json declares.
+        let captured = fixture_acpi_tables(&fixture);
         let expected_bytes = std::fs::read(&captured).expect("read captured acpi_tables.bin");
 
         // Move the captured file aside so the tool can write a fresh one in
         // its place; the comparison happens after.
-        let stash = fixture.join("acpi_tables.bin.stash");
+        let stash = captured.with_extension("bin.stash");
         std::fs::rename(&captured, &stash).expect("stash captured bytes");
 
         // `canonical-defaults` is tested against ubuntu:25.04 (Canonical fallback).

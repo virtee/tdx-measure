@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Regenerate `acpi_tables.bin` + `expected.json` for every fixture under
-# tests/fixtures/. Run this when:
+# Refresh generated fixture data and verify the live-TD measurement references.
+# Run this when:
 #   - the QEMU pin in src/lib.rs is bumped, or
 #   - a fixture's metadata.json is edited.
 #
@@ -49,12 +49,16 @@ distro_for() {
     esac
 }
 
-# `upstream-edk2-<YYYYMM>` fixtures pin their own versioned firmware built from the matching `edk2-stableYYYYMM` tag (see tests/fixtures/README.md).
+# `upstream-edk2-<YYYYMM>` fixtures pin their own versioned firmware built from the matching `edk2-stableYYYYMM` tag (see tests/fixtures/README.md);
+# `upstream-edk2-<YYYYMM>-secure-boot` uses the Secure Boot build of the same tag.
 # Every other fixture uses the shared OVMF.fd, built from the Ubuntu `2025.02-3ubuntu2.2` package pinned in tests/fetch_fixtures.sh.
 ovmf_version_for() {
     case "$1" in
-        upstream-edk2-*) echo "edk2-stable${1#upstream-edk2-}" ;;
-        *)               echo "2025.02-3ubuntu2.2" ;;
+        upstream-edk2-*)
+            local suffix="${1#upstream-edk2-}"
+            echo "edk2-stable${suffix%-secure-boot}"
+            ;;
+        *) echo "2025.02-3ubuntu2.2" ;;
     esac
 }
 
@@ -74,10 +78,27 @@ for dir in "$fixtures"/*/; do
     distro="$(distro_for "$name")"
     ovmf_version="$(ovmf_version_for "$name")"
 
-    # A fixture whose `acpi_tables.bin` came from a live TD (via
-    # `extract_config_files.py`) ships a `SOURCE-OF-TRUTH.md`. Those bytes are
-    # the authoritative reference for the dumper round-trip, so we never
-    # overwrite them — just refresh `expected.json`.
+    case "$name" in
+        upstream-edk2-202511 | upstream-edk2-202511-secure-boot)
+            echo "=== $name (checking live-TD expected.json) ==="
+            if ! actual="$("$tdx_measure" "$dir/metadata.json" --platform-only --json \
+                --distribution "$distro" --ovmf-version "$ovmf_version")"; then
+                echo "FAIL $name: tdx-measure failed; expected.json left unchanged" >&2
+                fail+=1
+            elif ! jq -es --slurpfile expected "$dir/expected.json" \
+                'length == 1 and ($expected | length) == 1 and (.[0] | type) == "object" and .[0] == $expected[0]' \
+                <<< "$actual" > /dev/null; then
+                echo "FAIL $name: measurements do not match live-TD expected.json; file left unchanged" >&2
+                fail+=1
+            else
+                ok+=1
+            fi
+            continue
+            ;;
+    esac
+
+    # A fixture whose `acpi_tables.bin` came from a live TD ships a `SOURCE-OF-TRUTH.md`.
+    # Those bytes are the authoritative reference for the dumper round-trip, so never overwrite them.
     if [[ -f "$dir/SOURCE-OF-TRUTH.md" ]]; then
         echo "=== $name (runtime-captured; preserving acpi_tables.bin) ==="
         rm -f "$dir/expected.json"
@@ -107,5 +128,5 @@ for dir in "$fixtures"/*/; do
         > "$dir/expected.json"
     ok+=1
 done
-echo "Done: $ok regenerated, $fail failed"
+echo "Done: $ok regenerated or verified, $fail failed"
 exit $fail
