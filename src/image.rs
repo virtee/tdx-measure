@@ -31,6 +31,54 @@ const OS_RELEASE_PATH: &str = "/etc/os-release";
 /// Later Ubuntu releases measure boot events that tdx-measure does not model yet.
 const SUPPORTED_GUEST_OS: (&str, &str) = ("ubuntu", "24.04");
 
+const DEFAULT_BLOCK_SIZE: u64 = 512;
+/// `sizeof (EFI_PARTITION_TABLE_HEADER)`, the part of the GPT header that is measured.
+const GPT_HEADER_SIZE: usize = 92;
+/// `sizeof (EFI_PARTITION_ENTRY)`
+const GPT_ENTRY_MIN_SIZE: usize = 128;
+/// Bounds the partition entries read from the disk; 16 MiB fits up to 128 Ki entries of 128 bytes.
+const GPT_ENTRIES_MAX_SIZE: usize = 16 << 20;
+
+/// Reads `len` bytes at byte `offset` of the raw disk in the disk image using `program`.
+fn guestfish_pread_device_with(
+    program: &str,
+    qcow2_path: &str,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u8>> {
+    let output = Command::new(program)
+        .args([
+            "--ro",
+            "-a",
+            qcow2_path,
+            "run",
+            ":",
+            "pread-device",
+            "/dev/sda",
+            &len.to_string(),
+            &offset.to_string(),
+        ])
+        .output()
+        .with_context(|| format!("Failed to read {len} bytes at {offset} from {qcow2_path}"))?;
+    if !output.status.success() {
+        bail!(
+            "Failed to read {len} bytes at {offset} from {qcow2_path}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    ensure!(
+        output.stdout.len() == len,
+        "Failed to read {len} bytes at {offset} from {qcow2_path}: got {} bytes",
+        output.stdout.len()
+    );
+    Ok(output.stdout)
+}
+
+/// Reads `len` bytes at byte `offset` of the raw disk in the disk image.
+fn guestfish_pread_device(qcow2_path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+    guestfish_pread_device_with("guestfish", qcow2_path, offset, len)
+}
+
 /// Returns whether a regular file exists in the disk image
 fn guestfish_is_file(qcow2_path: &str, path: &str) -> Result<bool> {
     let output = Command::new("guestfish")
@@ -258,117 +306,79 @@ fn guestfish_download(qcow2_path: &str, source_path: &str) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-/// Extracts GPT event data in the format used by EV_EFI_GPT_EVENT
-fn extract_gpt_event_data(qcow2_path: &str) -> Result<Vec<u8>> {
-    // Extract GPT header from LBA 1 (skip MBR at LBA 0)
-    let output = Command::new("guestfish")
-        .args([
-            "--ro",
-            "-a",
-            qcow2_path,
-            "run",
-            ":",
-            "pread-device",
-            "/dev/sda",
-            "512",
-            "512", // Read LBA 1 (GPT header)
-        ])
-        .output()
-        .context("Failed to extract GPT header")?;
+/// Extracts GPT event data in the format used by EV_EFI_GPT_EVENT from a raw-disk reader.
+fn extract_gpt_event_data_from(
+    block_size: u64,
+    mut read_device: impl FnMut(u64, usize) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    // Extract GPT header from LBA 1 (skip MBR at LBA 0).
+    let gpt_header =
+        read_device(block_size, GPT_HEADER_SIZE).context("Failed to extract GPT header")?;
 
-    if !output.status.success() {
-        bail!(
-            "Failed to extract GPT header: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    ensure!(gpt_header.len() == GPT_HEADER_SIZE, "Truncated GPT header");
+    ensure!(
+        &gpt_header[0..8] == b"EFI PART",
+        "Invalid GPT signature at LBA 1, taking {block_size}-byte logical blocks"
+    );
 
-    let gpt_header = output.stdout;
-
-    // Parse GPT header
-    if gpt_header.len() < 92 {
-        bail!("GPT header too short");
-    }
-
-    // Check GPT signature
-    if &gpt_header[0..8] != b"EFI PART" {
-        bail!("Invalid GPT signature");
-    }
-
-    // Read partition entry info from GPT header
+    // Read partition entry info from GPT header, checking bounds as EDK2's PartitionDxe does before reading the entries.
     let partition_entry_lba = u64::from_le_bytes(gpt_header[72..80].try_into().unwrap());
     let num_entries = u32::from_le_bytes(gpt_header[80..84].try_into().unwrap()) as usize;
     let entry_size = u32::from_le_bytes(gpt_header[84..88].try_into().unwrap()) as usize;
+    ensure!(num_entries > 0, "GPT has no partition entries");
+    ensure!(
+        entry_size >= GPT_ENTRY_MIN_SIZE && entry_size.is_power_of_two(),
+        "Invalid GPT partition entry size {entry_size}"
+    );
+    let entries_offset = partition_entry_lba
+        .checked_mul(block_size)
+        .with_context(|| format!("Invalid GPT partition entry LBA {partition_entry_lba}"))?;
+    let entries_size = num_entries
+        .checked_mul(entry_size)
+        .filter(|&size| size <= GPT_ENTRIES_MAX_SIZE)
+        .with_context(|| {
+            format!("GPT partition entries too large: {num_entries} entries of {entry_size} bytes")
+        })?;
+    // Read whole blocks, which hold all partition entries.
+    let entries_length = entries_size.next_multiple_of(block_size as usize);
 
-    // Calculate how many sectors we need to read for all partition entries
-    let entries_size = num_entries * entry_size;
-    let sectors_needed = entries_size.div_ceil(512); // Round up to sector boundary
+    let all_entries =
+        read_device(entries_offset, entries_length).context("Failed to extract GPT entries")?;
+    ensure!(
+        all_entries.len() == entries_length,
+        "Truncated GPT partition entries: got {} bytes, expected {entries_length}",
+        all_entries.len()
+    );
 
-    // Extract partition entries
-    let entries_offset = partition_entry_lba * 512;
-    let entries_length = sectors_needed * 512;
-
-    let output = Command::new("guestfish")
-        .args([
-            "--ro",
-            "-a",
-            qcow2_path,
-            "run",
-            ":",
-            "pread-device",
-            "/dev/sda",
-            &entries_length.to_string(),
-            &entries_offset.to_string(),
-        ])
-        .output()
-        .context("Failed to extract GPT entries")?;
-
-    if !output.status.success() {
-        bail!(
-            "Failed to extract GPT entries: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    let all_entries = output.stdout;
-
-    // Filter valid partition entries (non-zero PartitionTypeGUID)
+    // Filter valid partition entries (non-zero PartitionTypeGUID).
     let mut valid_entries = Vec::new();
     for i in 0..num_entries {
         let entry_offset = i * entry_size;
-        if entry_offset + entry_size > all_entries.len() {
-            break;
-        }
-
         let entry = &all_entries[entry_offset..entry_offset + entry_size];
 
-        // Check if PartitionTypeGUID is non-zero (first 16 bytes)
-        let is_valid = !entry[0..16].iter().all(|&b| b == 0);
-
-        if is_valid {
+        // Check if PartitionTypeGUID is non-zero (first 16 bytes).
+        if !entry[0..16].iter().all(|&b| b == 0) {
             valid_entries.push(entry.to_vec());
         }
     }
 
-    // Build the EFI_GPT_DATA structure:
-    // 1. GPT Header (92 bytes)
-    // 2. NumberOfPartitions (8 bytes as UINT64)
-    // 3. Valid partition entries (128 bytes each)
+    // Build the EFI_GPT_DATA structure: GPT header (92B), NumberOfPartitions (UINT64), and valid partition entries.
     let mut gpt_event_data = Vec::new();
-
-    // Add GPT header (92 bytes)
-    gpt_event_data.extend_from_slice(&gpt_header[0..92]);
-
-    // Add NumberOfPartitions as 64-bit value
+    gpt_event_data.extend_from_slice(&gpt_header[0..GPT_HEADER_SIZE]);
     let num_valid_partitions = valid_entries.len() as u64;
     gpt_event_data.extend_from_slice(&num_valid_partitions.to_le_bytes());
-
-    // Add valid partition entries
     for entry in valid_entries {
         gpt_event_data.extend_from_slice(&entry);
     }
 
     Ok(gpt_event_data)
+}
+
+/// Extracts GPT event data in the format used by EV_EFI_GPT_EVENT.
+fn extract_gpt_event_data(qcow2_path: &str) -> Result<Vec<u8>> {
+    extract_gpt_event_data_from(DEFAULT_BLOCK_SIZE, |offset, len| {
+        guestfish_pread_device(qcow2_path, offset, len)
+    })
 }
 
 /// Extracts the kernel version from the command line BOOT_IMAGE parameter
@@ -1022,5 +1032,108 @@ mod tests {
             fallback,
             [mok.as_slice(), mok.as_slice(), tail.as_slice()].concat()
         );
+    }
+
+    #[test]
+    fn gpt_headers_with_invalid_or_truncated_data_are_rejected() {
+        let mut valid_header = vec![0u8; GPT_HEADER_SIZE];
+        valid_header[0..8].copy_from_slice(b"EFI PART");
+        valid_header[72..80].copy_from_slice(&2u64.to_le_bytes());
+        valid_header[80..84].copy_from_slice(&4u32.to_le_bytes());
+        valid_header[84..88].copy_from_slice(&128u32.to_le_bytes());
+
+        // Truncated GPT header must be rejected before slicing.
+        let err =
+            extract_gpt_event_data_from(DEFAULT_BLOCK_SIZE, |_, _| Ok(vec![0u8; 4])).unwrap_err();
+        assert!(err.to_string().contains("Truncated GPT header"), "{err}");
+
+        // Invalid signature must be rejected.
+        let mut bad_sig = valid_header.clone();
+        bad_sig[0..8].copy_from_slice(b"NOTAGPT!");
+        assert!(
+            extract_gpt_event_data_from(DEFAULT_BLOCK_SIZE, |_, _| Ok(bad_sig.clone())).is_err()
+        );
+
+        // Invalid entry count, entry size, and overflowing LBA/array size must be rejected.
+        for (entry_lba, num_entries, entry_size) in [
+            (2u64, 0u32, 128u32),
+            (2, 4, 64),
+            (2, 4, 136),
+            (2, u32::MAX, 128),
+            (u64::MAX, 4, 128),
+        ] {
+            let mut header = vec![0u8; GPT_HEADER_SIZE];
+            header[0..8].copy_from_slice(b"EFI PART");
+            header[72..80].copy_from_slice(&entry_lba.to_le_bytes());
+            header[80..84].copy_from_slice(&num_entries.to_le_bytes());
+            header[84..88].copy_from_slice(&entry_size.to_le_bytes());
+            assert!(
+                extract_gpt_event_data_from(DEFAULT_BLOCK_SIZE, |offset, _| {
+                    if offset == DEFAULT_BLOCK_SIZE {
+                        Ok(header.clone())
+                    } else {
+                        Ok(vec![0u8; 512])
+                    }
+                })
+                .is_err(),
+                "({entry_lba}, {num_entries}, {entry_size})"
+            );
+        }
+
+        // Truncated partition entries array must be rejected rather than silently dropping entries.
+        let err = extract_gpt_event_data_from(DEFAULT_BLOCK_SIZE, |offset, _| {
+            if offset == DEFAULT_BLOCK_SIZE {
+                Ok(valid_header.clone())
+            } else {
+                Ok(vec![0u8; 128])
+            }
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Truncated GPT partition entries"),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guestfish_pread_device_requires_exact_byte_count() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_stub = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        // Stub verifies the exact guestfish invocation and emits the requested byte count.
+        let exact = make_stub(
+            "guestfish-exact",
+            r#"test "$1" = "--ro" && test "$2" = "-a" && test "$3" = "disk.qcow2" && test "$4" = "run" && test "$5" = ":" && test "$6" = "pread-device" && test "$7" = "/dev/sda" && test "$8" = "8" && test "$9" = "512" || exit 2
+printf '12345678'"#,
+        );
+        let data =
+            guestfish_pread_device_with(exact.to_str().unwrap(), "disk.qcow2", 512, 8).unwrap();
+        assert_eq!(data, b"12345678");
+
+        // Short read must fail with a byte-count diagnostic.
+        let short = make_stub("guestfish-short", "printf '1234'");
+        let err =
+            guestfish_pread_device_with(short.to_str().unwrap(), "disk.qcow2", 512, 8).unwrap_err();
+        assert!(err.to_string().contains("got 4 bytes"), "{err}");
+
+        // Over-long read must also fail with a byte-count diagnostic.
+        let long = make_stub("guestfish-long", "printf '123456789'");
+        let err =
+            guestfish_pread_device_with(long.to_str().unwrap(), "disk.qcow2", 512, 8).unwrap_err();
+        assert!(err.to_string().contains("got 9 bytes"), "{err}");
+
+        // Non-zero guestfish exit must propagate stderr.
+        let failing = make_stub("guestfish-fail", "echo 'boom' >&2; exit 1");
+        let err = guestfish_pread_device_with(failing.to_str().unwrap(), "disk.qcow2", 512, 8)
+            .unwrap_err();
+        assert!(err.to_string().contains("boom"), "{err}");
     }
 }
