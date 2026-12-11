@@ -5,12 +5,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 use crate::docker::QemuPkg;
-use crate::tdvf::{ovmf_measures_separator_in_rtmr0, page_add_order, Tdvf};
+use crate::tdvf::{
+    boot_current_starts_fallback, ovmf_measures_separator_in_rtmr0, page_add_order, Tdvf,
+};
 use crate::{image, kernel, TdxMeasurements};
 use anyhow::{Context, Result};
 use fs_err as fs;
 use log::{debug, info, warn};
 use std::path::Path;
+
+/// Why shim fallback detection without Secure Boot support needs the disk image.
+const NV_VARS_NEED_DISK: &str = "The firmware lacks Secure Boot support, so whether shim boots through its \
+    fallback depends on NvVars on the ESP of the disk image; provide indirect.qcow2, or set indirect.boot_current \
+    or indirect.shim_fallback";
 
 /// Measurements to compute.
 /// Skipped measurement registers are returned as empty vectors.
@@ -90,6 +97,8 @@ pub struct Machine<'a> {
     pub sbat_level: Option<&'a str>,
     /// Overrides whether shim boots through its fallback on indirect boot, see [`Machine::detect_shim_fallback`].
     pub shim_fallback: Option<bool>,
+    /// The BootCurrent variable captured in the TD, which tells whether shim booted through its fallback.
+    pub boot_current: Option<&'a str>,
     pub boot_mode: BootMode,
     pub metadata_path: &'a Path,
     pub create_acpi_table: bool,
@@ -451,6 +460,9 @@ impl Machine<'_> {
     /// - on every boot with firmware built with Secure Boot support, even when Secure Boot is disabled, and
     /// - otherwise, on the first boot while the ESP has no `NvVars`.
     ///
+    /// A captured BootCurrent tells it for the boot it is captured from: shim fell back iff the boot option it names
+    /// names no file, so OVMF started the removable-media loader, or names that loader itself.
+    ///
     /// `tdvf` is the parsed firmware when the caller already has it.
     pub(crate) fn detect_shim_fallback(&self, tdvf: Option<&Tdvf>) -> Result<bool> {
         if self.boot_mode.is_direct() {
@@ -460,13 +472,19 @@ impl Machine<'_> {
             info!("Shim fallback boot (configured): {shim_fallback}");
             return Ok(shim_fallback);
         }
+        if let Some(boot_current) = self.boot_current.filter(|p| !p.is_empty()) {
+            let shim_fallback =
+                boot_current_starts_fallback(self.path_boot_xxxx.unwrap_or(""), boot_current)?;
+            info!("Shim fallback boot (from BootCurrent): {shim_fallback}");
+            return Ok(shim_fallback);
+        }
         let parsed_tdvf;
         let tdvf = match tdvf {
             Some(tdvf) => tdvf,
             None => {
                 let firmware = self.firmware.filter(|path| !path.is_empty()).context(
                     "The firmware is required to tell whether shim boots through its fallback; \
-                     provide boot_config.bios or set indirect.shim_fallback",
+                     provide boot_config.bios, or set indirect.boot_current or indirect.shim_fallback",
                 )?;
                 let fw_data = fs::read(firmware)?;
                 parsed_tdvf = Tdvf::parse(fw_data).context("Failed to parse TDVF metadata")?;
@@ -478,10 +496,10 @@ impl Machine<'_> {
         // so preloaded BootOrder/Boot#### options in the CFV invalidate automatic fallback detection.
         tdvf.ensure_cfv_has_no_boot_options()?;
         let shim_fallback = shim_falls_back(secure_boot_supported, || {
-            let qcow2_path = self.qcow2.filter(|path| !path.is_empty()).context(
-                "The firmware lacks Secure Boot support, so whether shim boots through its fallback depends on \
-                 NvVars on the ESP of the disk image; provide indirect.qcow2 or set indirect.shim_fallback",
-            )?;
+            let qcow2_path = self
+                .qcow2
+                .filter(|path| !path.is_empty())
+                .context(NV_VARS_NEED_DISK)?;
             let has_saved_option = image::esp_has_saved_boot_option(qcow2_path)?;
             warn!(
                 "Measuring the {} boot of {qcow2_path}, as its ESP {} a saved boot option in NvVars: the firmware \
@@ -542,8 +560,9 @@ mod tests {
         // Detection needs the firmware, which RTMR1 and RTMR2 do not need otherwise.
         let err = indirect(None).detect_shim_fallback(None).unwrap_err();
         assert!(
-            err.to_string()
-                .contains("provide boot_config.bios or set indirect.shim_fallback"),
+            err.to_string().contains(
+                "provide boot_config.bios, or set indirect.boot_current or indirect.shim_fallback"
+            ),
             "unexpected error: {err}"
         );
     }
@@ -643,8 +662,59 @@ mod tests {
             .detect_shim_fallback(Some(&plain_tdvf))
             .unwrap_err();
         assert!(
-            err.to_string()
-                .contains("provide indirect.qcow2 or set indirect.shim_fallback"),
+            err.to_string().contains(
+                "provide indirect.qcow2, or set indirect.boot_current or indirect.shim_fallback"
+            ),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn detect_shim_fallback_uses_boot_current_before_firmware() {
+        let dir = tempfile::tempdir().unwrap();
+        // Boot0002: MISC_DEVICE_OPTION (no file -> fallback); Boot0003: UBUNTU_OPTION (installed shim -> no fallback).
+        let misc = hex::decode(
+            "010000001600550045004600490020004d006900730063002000440065007600690063006500000002010c00d041030a000000000101060000017fff04004eac0881119f594d850ee21a522c59b2",
+        )
+        .unwrap();
+        let ubuntu = hex::decode(
+            "0100000062005500620075006e0074007500000004012a000f00000000280000000000000050030000000000a790ea0a7c0a2e449b54fc530089e27a0202040434005c004500460049005c007500620075006e00740075005c007300680069006d007800360034002e0065006600690000007fff0400",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("Boot0002.bin"), &misc).unwrap();
+        std::fs::write(dir.path().join("Boot0003.bin"), &ubuntu).unwrap();
+        let path_boot_xxxx = dir.path().to_str().unwrap();
+        let boot_current = dir.path().join("BootCurrent.bin");
+        let boot_current_str = boot_current.to_str().unwrap();
+
+        let make = |shim_fallback, boot_current| Machine {
+            boot_mode: BootMode::Indirect,
+            firmware: None,
+            path_boot_xxxx: Some(path_boot_xxxx),
+            shim_fallback,
+            boot_current,
+            ..direct_boot_machine()
+        };
+
+        std::fs::write(&boot_current, 2u16.to_le_bytes()).unwrap();
+        assert!(make(None, Some(boot_current_str))
+            .detect_shim_fallback(None)
+            .unwrap());
+
+        std::fs::write(&boot_current, 3u16.to_le_bytes()).unwrap();
+        assert!(!make(None, Some(boot_current_str))
+            .detect_shim_fallback(None)
+            .unwrap());
+
+        // Explicit shim_fallback takes precedence over boot_current.
+        assert!(make(Some(true), Some(boot_current_str))
+            .detect_shim_fallback(None)
+            .unwrap());
+
+        // Empty boot_current is treated as unset and falls through to the missing-firmware error.
+        let err = make(None, Some("")).detect_shim_fallback(None).unwrap_err();
+        assert!(
+            err.to_string().contains("indirect.boot_current"),
             "unexpected error: {err}"
         );
     }

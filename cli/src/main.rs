@@ -162,6 +162,7 @@ struct ResolvedBootInputs {
     initrd: Option<String>,
     // Indirect boot specific
     qcow2: Option<String>,
+    boot_current: Option<String>,
     mok_list: Option<String>,
     mok_list_trusted: Option<String>,
     mok_list_x: Option<String>,
@@ -207,6 +208,9 @@ impl ResolvedBootInputs {
             kernel: resolve_path(direct_boot.and_then(|direct| direct.kernel.as_deref())),
             initrd: resolve_path(direct_boot.and_then(|direct| direct.initrd.as_deref())),
             qcow2: resolve_path(indirect_boot.and_then(|indirect| indirect.qcow2.as_deref())),
+            boot_current: resolve_path(
+                indirect_boot.and_then(|indirect| indirect.boot_current.as_deref()),
+            ),
             mok_list: resolve_path(indirect_boot.and_then(|indirect| indirect.mok_list.as_deref())),
             mok_list_trusted: resolve_path(
                 indirect_boot.and_then(|indirect| indirect.mok_list_trusted.as_deref()),
@@ -247,6 +251,7 @@ impl ResolvedBootInputs {
             .maybe_kernel(self.kernel.as_deref())
             .maybe_initrd(self.initrd.as_deref())
             .maybe_qcow2(self.qcow2.as_deref())
+            .maybe_boot_current(self.boot_current.as_deref())
             .maybe_mok_list(self.mok_list.as_deref())
             .maybe_mok_list_trusted(self.mok_list_trusted.as_deref())
             .maybe_mok_list_x(self.mok_list_x.as_deref())
@@ -735,6 +740,18 @@ fn validate_rtmr0_inputs(
                     kind: RequirementKind::File,
                 });
             }
+            // A given BootCurrent capture tells the shim fallback, unless shim_fallback overrides it.
+            let boot_current = paths
+                .boot_current
+                .as_deref()
+                .filter(|path| !path.is_empty());
+            if let (None, Some(boot_current)) = (paths.shim_fallback, boot_current) {
+                inputs.push(InputRequirement {
+                    field: "indirect.boot_current",
+                    value: Some(boot_current),
+                    kind: RequirementKind::File,
+                });
+            }
         }
     }
     validate_requirements("RTMR0", &inputs, error_msgs);
@@ -800,14 +817,37 @@ fn validate_rtmr1_memory(
     }
 }
 
-/// Returns the firmware requirement of indirect-boot RTMR1 and RTMR2 without `indirect.shim_fallback`, since detecting the shim fallback then reads the firmware.
-/// RTMR0 needs the firmware anyway, and also the disk image when the firmware lacks Secure Boot support, which only measuring tells.
-fn shim_fallback_firmware_requirement(paths: &ResolvedBootInputs) -> Option<InputRequirement<'_>> {
-    paths.shim_fallback.is_none().then_some(InputRequirement {
-        field: "boot_config.bios (or set indirect.shim_fallback)",
-        value: paths.firmware.as_deref(),
-        kind: RequirementKind::File,
-    })
+/// Returns what detecting the shim fallback of indirect boot reads for RTMR1 and RTMR2, which need none of it otherwise.
+/// `indirect.shim_fallback` needs nothing, `indirect.boot_current` needs the Boot#### capture it names, and otherwise the firmware tells.
+/// RTMR0 reads the firmware and the Boot#### captures anyway, and also the disk image when the firmware lacks Secure Boot support, which only measuring tells.
+fn shim_fallback_requirements(paths: &ResolvedBootInputs) -> Vec<InputRequirement<'_>> {
+    if paths.shim_fallback.is_some() {
+        return vec![];
+    }
+    // An empty BootCurrent path counts as unset, as when measuring.
+    match paths
+        .boot_current
+        .as_deref()
+        .filter(|path| !path.is_empty())
+    {
+        Some(boot_current) => vec![
+            InputRequirement {
+                field: "indirect.boot_current",
+                value: Some(boot_current),
+                kind: RequirementKind::File,
+            },
+            InputRequirement {
+                field: "boot_config.path_boot_xxxx (with indirect.boot_current)",
+                value: paths.path_boot_xxxx.as_deref(),
+                kind: RequirementKind::Directory,
+            },
+        ],
+        None => vec![InputRequirement {
+            field: "boot_config.bios (or set indirect.boot_current or indirect.shim_fallback)",
+            value: paths.firmware.as_deref(),
+            kind: RequirementKind::File,
+        }],
+    }
 }
 
 /// Validates metadata inputs required to compute RTMR1 for the selected boot mode.
@@ -834,7 +874,7 @@ fn validate_rtmr1_inputs(paths: &ResolvedBootInputs, boot_mode: BootMode, error_
                 value: paths.qcow2.as_deref(),
                 kind: RequirementKind::File,
             }];
-            inputs.extend(shim_fallback_firmware_requirement(paths));
+            inputs.extend(shim_fallback_requirements(paths));
             validate_requirements("RTMR1 in indirect boot", &inputs, error_msgs);
         }
     }
@@ -885,7 +925,7 @@ fn validate_rtmr2_inputs(paths: &ResolvedBootInputs, boot_mode: BootMode, error_
                     kind: RequirementKind::File,
                 },
             ];
-            inputs.extend(shim_fallback_firmware_requirement(paths));
+            inputs.extend(shim_fallback_requirements(paths));
             validate_requirements("RTMR2 in indirect boot", &inputs, error_msgs);
         }
     }
@@ -2916,7 +2956,7 @@ mod tests {
             (
                 "rtmr1",
                 serde_json::json!({"indirect": {}}),
-                "Error calculating RTMR1 in indirect boot: provide in metadata.json: indirect.qcow2, boot_config.bios (or set indirect.shim_fallback)",
+                "Error calculating RTMR1 in indirect boot: provide in metadata.json: indirect.qcow2, boot_config.bios (or set indirect.boot_current or indirect.shim_fallback)",
             ),
             (
                 "rtmr2",
@@ -2959,8 +2999,8 @@ mod tests {
                 .to_string();
             assert_eq!(
                 error,
-                "Error calculating RTMR1 in indirect boot: provide in metadata.json: indirect.qcow2, boot_config.bios (or set indirect.shim_fallback)\n\
-                 Error calculating RTMR2 in indirect boot: provide in metadata.json: indirect.cmdline, indirect.qcow2, indirect.mok_list, indirect.mok_list_trusted, indirect.mok_list_x, boot_config.bios (or set indirect.shim_fallback)"
+                "Error calculating RTMR1 in indirect boot: provide in metadata.json: indirect.qcow2, boot_config.bios (or set indirect.boot_current or indirect.shim_fallback)\n\
+                 Error calculating RTMR2 in indirect boot: provide in metadata.json: indirect.cmdline, indirect.qcow2, indirect.mok_list, indirect.mok_list_trusted, indirect.mok_list_x, boot_config.bios (or set indirect.boot_current or indirect.shim_fallback)"
             );
         }
     }
@@ -3433,7 +3473,7 @@ mod tests {
     }
 
     #[test]
-    fn indirect_rtmr1_and_rtmr2_need_the_firmware_or_shim_fallback() {
+    fn indirect_rtmr1_and_rtmr2_need_the_firmware_boot_current_or_shim_fallback() {
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
         let missing = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/missing.fd");
         let metadata = |boot_config: serde_json::Value, shim_fallback: Option<bool>| {
@@ -3467,7 +3507,7 @@ mod tests {
                 .to_string();
             assert_eq!(
                 error,
-                format!("{context}: provide in metadata.json: boot_config.bios (or set indirect.shim_fallback)")
+                format!("{context}: provide in metadata.json: boot_config.bios (or set indirect.boot_current or indirect.shim_fallback)")
             );
             let error =
                 validate_metadata(metadata(serde_json::json!({"bios": missing}), None), &flags)
@@ -3476,13 +3516,27 @@ mod tests {
             assert_eq!(
                 error,
                 format!(
-                    "{context}: file does not exist: boot_config.bios (or set indirect.shim_fallback) ({})",
+                    "{context}: file does not exist: boot_config.bios (or set indirect.boot_current or indirect.shim_fallback) ({})",
                     missing.display()
                 )
             );
 
             validate_metadata(metadata(serde_json::json!({"bios": file}), None), &flags).unwrap();
             validate_metadata(metadata(serde_json::json!({}), Some(true)), &flags).unwrap();
+
+            // A captured BootCurrent tells the shim fallback from the Boot#### capture that it names instead of the firmware.
+            let mut with_boot_current = metadata(serde_json::json!({}), None);
+            with_boot_current["indirect"]["boot_current"] = serde_json::json!(file);
+            let error = validate_metadata(with_boot_current.clone(), &flags)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error,
+                format!("{context}: provide in metadata.json: boot_config.path_boot_xxxx (with indirect.boot_current)")
+            );
+            with_boot_current["boot_config"]["path_boot_xxxx"] =
+                serde_json::json!(Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+            validate_metadata(with_boot_current, &flags).unwrap();
         }
     }
 

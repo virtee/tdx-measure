@@ -317,6 +317,33 @@ pub fn load_option_starts_fallback(option: &[u8]) -> Result<bool> {
     Ok(load_option_file_path(option)?.is_none_or(|path| is_removable_media_path(&path)))
 }
 
+/// Returns whether shim booted through its fallback, given the path to a captured BootCurrent variable and the `path_boot_xxxx` directory.
+pub(crate) fn boot_current_starts_fallback(
+    path_boot_xxxx: &str,
+    boot_current: &str,
+) -> Result<bool> {
+    let data = fs_err::read(boot_current)?;
+    let boot_entry_num = u16::from_le_bytes(
+        data.as_slice()
+            .try_into()
+            .with_context(|| format!("BootCurrent in {boot_current} must be a UINT16"))?,
+    );
+    ensure!(
+        !path_boot_xxxx.is_empty(),
+        "indirect.boot_current requires boot_config.path_boot_xxxx with Boot{boot_entry_num:04X}.bin"
+    );
+    let path = format!("{path_boot_xxxx}/Boot{boot_entry_num:04X}.bin");
+    let option = fs_err::read(&path)?;
+    match classify_load_option(&option).with_context(|| format!("Failed to parse {path}"))? {
+        LoadOptionTarget::Fallback => Ok(true),
+        LoadOptionTarget::InstalledShim => Ok(false),
+        LoadOptionTarget::Unsupported(target) => bail!(
+            "BootCurrent (Boot{boot_entry_num:04X}) starts {target:?}, not the installed Ubuntu shim or \
+             the removable-media loader; tdx-measure does not model that boot chain"
+        ),
+    }
+}
+
 /// Returns the BootOrder data and Boot#### payloads that OVMF measures on indirect boot.
 /// On a shim fallback boot, entries created by `fbx64.efi` are excluded because they did not exist when OVMF measured RTMR0.
 fn measured_boot_options(
@@ -335,7 +362,8 @@ fn measured_boot_options(
             );
         }
         if let (true, Some(data)) = (shim_fallback, &boot_data) {
-            // fbx64.efi creates options naming the installed shim, so removable-media options already existed when OVMF measured BootOrder.
+            // fbx64.efi creates options from BOOTX64.CSV, which names the installed shim, not the removable-media
+            // loader; an option naming the latter existed when OVMF measured the boot variables.
             if !load_option_starts_fallback(data)
                 .with_context(|| format!("Failed to parse Boot{boot_entry_num:04X}"))?
             {
@@ -988,7 +1016,8 @@ pub(crate) mod tests {
         assert!(load_option_file_path(&option(&[1, 1, 7, 0, 0, 0])).is_err());
         assert!(load_option_file_path(&option(&[1, 1, 6, 0, 0, 0])).is_err());
 
-        // A MEDIA_FILEPATH_DP in a second device-path instance (after END_INSTANCE 0x7F/0x01) does not identify the boot image, so it must be ignored when classifying FilePathList[0].
+        // A MEDIA_FILEPATH_DP in a second device-path instance (after END_INSTANCE 0x7F/0x01) does not identify the
+        // boot image, so it must be ignored when classifying FilePathList[0].
         let mut second_instance_file = vec![1, 1, 6, 0, 0, 0]; // PCI node (instance 1)
         second_instance_file.extend([0x7F, 0x01, 4, 0]); // END_INSTANCE
         second_instance_file.extend([0x04, 0x04, 8, 0, b'a', 0, 0, 0]); // MEDIA_FILEPATH_DP (instance 2)
@@ -1066,6 +1095,45 @@ pub(crate) mod tests {
             assert_eq!(
                 load_option_starts_fallback(&option).unwrap(),
                 target == LoadOptionTarget::Fallback
+            );
+        }
+    }
+
+    #[test]
+    fn boot_current_tells_whether_shim_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_boot_xxxx = dir.path().to_str().unwrap();
+        for (num, option) in [
+            (2, hex::decode(MISC_DEVICE_OPTION).unwrap()),
+            (3, hex::decode(UBUNTU_OPTION).unwrap()),
+            (4, file_path_option(&[r"\EFI\BOOT\BOOTX64.EFI"])),
+            (5, file_path_option(&[r"\EFI\ubuntu\grubx64.efi"])),
+        ] {
+            std::fs::write(dir.path().join(format!("Boot{num:04X}.bin")), option).unwrap();
+        }
+        let boot_current = dir.path().join("BootCurrent.bin");
+        let boot_current_path = boot_current.to_str().unwrap();
+        for (num, fallback) in [(2u16, true), (3, false), (4, true)] {
+            std::fs::write(&boot_current, num.to_le_bytes()).unwrap();
+            assert_eq!(
+                boot_current_starts_fallback(path_boot_xxxx, boot_current_path).unwrap(),
+                fallback
+            );
+        }
+        // An unsupported EFI loader named by BootCurrent must be rejected rather than treated as shim.
+        std::fs::write(&boot_current, 5u16.to_le_bytes()).unwrap();
+        let err = boot_current_starts_fallback(path_boot_xxxx, boot_current_path).unwrap_err();
+        assert!(err.to_string().contains("grubx64.efi"), "{err}");
+        assert!(boot_current_starts_fallback("", boot_current_path).is_err());
+        std::fs::write(&boot_current, 1u16.to_le_bytes()).unwrap();
+        assert!(boot_current_starts_fallback(path_boot_xxxx, boot_current_path).is_err());
+
+        for bad in [&[][..], &[0x02], &[0x02, 0x00, 0x00, 0x00]] {
+            std::fs::write(&boot_current, bad).unwrap();
+            assert!(
+                boot_current_starts_fallback(path_boot_xxxx, boot_current_path).is_err(),
+                "len {}",
+                bad.len()
             );
         }
     }

@@ -330,6 +330,9 @@ pub struct IndirectBoot {
     /// Whether shim boots through its fallback (`fbx64.efi`); detected from the firmware and the ESP when omitted
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shim_fallback: Option<bool>,
+    /// BootCurrent variable captured in the TD, which tells whether shim booted through its fallback
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_current: Option<String>,
 }
 
 /// Complete image configuration
