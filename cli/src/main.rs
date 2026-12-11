@@ -163,6 +163,8 @@ struct ResolvedBootInputs {
     // Indirect boot specific
     qcow2: Option<String>,
     boot_current: Option<String>,
+    disk: Option<String>,
+    rootfs: Option<String>,
     mok_list: Option<String>,
     mok_list_trusted: Option<String>,
     mok_list_x: Option<String>,
@@ -211,6 +213,8 @@ impl ResolvedBootInputs {
             boot_current: resolve_path(
                 indirect_boot.and_then(|indirect| indirect.boot_current.as_deref()),
             ),
+            disk: resolve_path(indirect_boot.and_then(|indirect| indirect.disk.as_deref())),
+            rootfs: resolve_path(indirect_boot.and_then(|indirect| indirect.rootfs.as_deref())),
             mok_list: resolve_path(indirect_boot.and_then(|indirect| indirect.mok_list.as_deref())),
             mok_list_trusted: resolve_path(
                 indirect_boot.and_then(|indirect| indirect.mok_list_trusted.as_deref()),
@@ -252,6 +256,8 @@ impl ResolvedBootInputs {
             .maybe_initrd(self.initrd.as_deref())
             .maybe_qcow2(self.qcow2.as_deref())
             .maybe_boot_current(self.boot_current.as_deref())
+            .maybe_disk(self.disk.as_deref())
+            .maybe_rootfs(self.rootfs.as_deref())
             .maybe_mok_list(self.mok_list.as_deref())
             .maybe_mok_list_trusted(self.mok_list_trusted.as_deref())
             .maybe_mok_list_x(self.mok_list_x.as_deref())
@@ -488,6 +494,8 @@ enum RequirementKind {
     NonEmpty,
     /// The path must point to an existing, readable regular file.
     File,
+    /// The path must point to an existing, readable regular file or block device.
+    Device,
     /// The path must name a valid output file destination and must not be an existing directory.
     OutputFile,
     /// The path must point to an existing, accessible directory.
@@ -543,6 +551,33 @@ fn validate_requirements(context: &str, inputs: &[InputRequirement<'_>], error_m
                         Ok(_) => {
                             path_errors
                                 .push(format!("{} must be a regular file ({value})", input.field));
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            missing_files.push(format!("{} ({value})", input.field));
+                        }
+                        Err(err) => {
+                            path_errors
+                                .push(format!("cannot access {} ({value}): {err}", input.field));
+                        }
+                    }
+                }
+            }
+            RequirementKind::Device => {
+                if value.is_empty() {
+                    empty.push(input.field);
+                } else {
+                    match std::fs::metadata(value) {
+                        Ok(meta) if meta.is_file() || is_block_device(&meta) => {
+                            if let Err(err) = std::fs::File::open(value) {
+                                path_errors
+                                    .push(format!("cannot read {} ({value}): {err}", input.field));
+                            }
+                        }
+                        Ok(_) => {
+                            path_errors.push(format!(
+                                "{} must be a block device or a regular file ({value})",
+                                input.field
+                            ));
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                             missing_files.push(format!("{} ({value})", input.field));
@@ -732,13 +767,13 @@ fn validate_rtmr0_inputs(
                 },
             ]);
 
-            // RTMR0 checks the guest OS in a given disk image, so the image must be readable.
-            if let Some(qcow2) = paths.qcow2.as_deref().filter(|path| !path.is_empty()) {
-                inputs.push(InputRequirement {
-                    field: "indirect.qcow2",
-                    value: Some(qcow2),
-                    kind: RequirementKind::File,
-                });
+            // RTMR0 checks the guest OS on a given boot disk, so the disk must be readable.
+            let has_boot_disk = [paths.qcow2.as_deref(), paths.disk.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|path| !path.is_empty());
+            if has_boot_disk {
+                inputs.extend(boot_disk_requirements(paths));
             }
             // A given BootCurrent capture tells the shim fallback, unless shim_fallback overrides it.
             let boot_current = paths
@@ -869,14 +904,50 @@ fn validate_rtmr1_inputs(paths: &ResolvedBootInputs, boot_mode: BootMode, error_
             validate_requirements("RTMR1 in direct boot", &inputs, error_msgs);
         }
         BootMode::Indirect => {
-            let mut inputs = vec![InputRequirement {
-                field: "indirect.qcow2",
-                value: paths.qcow2.as_deref(),
-                kind: RequirementKind::File,
-            }];
+            let mut inputs = boot_disk_requirements(paths);
             inputs.extend(shim_fallback_requirements(paths));
             validate_requirements("RTMR1 in indirect boot", &inputs, error_msgs);
         }
+    }
+}
+
+/// Returns whether `meta` describes a block device.
+fn is_block_device(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        meta.file_type().is_block_device()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Returns the requirements for the boot disk of indirect boot: `indirect.disk` and its optional `indirect.rootfs` inside the TD, `indirect.qcow2` otherwise.
+fn boot_disk_requirements(paths: &ResolvedBootInputs) -> Vec<InputRequirement<'_>> {
+    match paths.disk.as_deref().filter(|disk| !disk.is_empty()) {
+        Some(disk) => {
+            let mut inputs = vec![InputRequirement {
+                field: "indirect.disk",
+                value: Some(disk),
+                kind: RequirementKind::Device,
+            }];
+            if let Some(rootfs) = paths.rootfs.as_deref().filter(|rootfs| !rootfs.is_empty()) {
+                inputs.push(InputRequirement {
+                    field: "indirect.rootfs",
+                    value: Some(rootfs),
+                    kind: RequirementKind::Directory,
+                });
+            }
+            inputs
+        }
+        None => vec![InputRequirement {
+            field: "indirect.qcow2",
+            value: paths.qcow2.as_deref(),
+            kind: RequirementKind::File,
+        }],
     }
 }
 
@@ -898,17 +969,13 @@ fn validate_rtmr2_inputs(paths: &ResolvedBootInputs, boot_mode: BootMode, error_
             }
         }
         BootMode::Indirect => {
-            let mut inputs = vec![
-                InputRequirement {
-                    field: "indirect.cmdline",
-                    value: paths.cmdline.as_deref(),
-                    kind: RequirementKind::NonEmpty,
-                },
-                InputRequirement {
-                    field: "indirect.qcow2",
-                    value: paths.qcow2.as_deref(),
-                    kind: RequirementKind::File,
-                },
+            let mut inputs = vec![InputRequirement {
+                field: "indirect.cmdline",
+                value: paths.cmdline.as_deref(),
+                kind: RequirementKind::NonEmpty,
+            }];
+            inputs.extend(boot_disk_requirements(paths));
+            inputs.extend([
                 InputRequirement {
                     field: "indirect.mok_list",
                     value: paths.mok_list.as_deref(),
@@ -924,7 +991,7 @@ fn validate_rtmr2_inputs(paths: &ResolvedBootInputs, boot_mode: BootMode, error_
                     value: paths.mok_list_x.as_deref(),
                     kind: RequirementKind::File,
                 },
-            ];
+            ]);
             inputs.extend(shim_fallback_requirements(paths));
             validate_requirements("RTMR2 in indirect boot", &inputs, error_msgs);
         }
@@ -3578,6 +3645,20 @@ mod tests {
         // Without a disk image, there is no guest OS to check.
         validate_metadata(metadata(None), &flags).unwrap();
         validate_metadata(metadata(Some(Path::new(""))), &flags).unwrap();
+
+        // The disk of the running TD is checked the same way.
+        let mut with_disk = metadata(None);
+        with_disk["indirect"]["disk"] = serde_json::json!(missing);
+        let error = validate_metadata(with_disk, &flags)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "Error calculating RTMR0: file does not exist: indirect.disk ({})",
+                missing.display()
+            )
+        );
     }
 
     #[test]
@@ -3972,5 +4053,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn indirect_boot_inputs_accept_the_disk_of_the_running_td() {
+        let directory = tempfile::tempdir().unwrap();
+        let disk = directory.path().join("disk.img");
+        std::fs::write(&disk, []).unwrap();
+        let inputs = |disk: &Path, rootfs: &Path| {
+            let image_config: ImageConfig = serde_json::from_value(serde_json::json!({
+                "indirect": { "disk": disk, "rootfs": rootfs, "shim_fallback": false }
+            }))
+            .unwrap();
+            ResolvedBootInputs::new(Path::new("metadata.json"), &image_config).unwrap()
+        };
+
+        // A readable disk and a rootfs directory replace indirect.qcow2.
+        let mut errors = String::new();
+        validate_rtmr1_inputs(
+            &inputs(&disk, directory.path()),
+            BootMode::Indirect,
+            &mut errors,
+        );
+        assert!(errors.is_empty(), "{errors}");
+
+        // A missing disk and a rootfs that is not a directory are reported.
+        let mut errors = String::new();
+        validate_rtmr1_inputs(
+            &inputs(&directory.path().join("missing.img"), &disk),
+            BootMode::Indirect,
+            &mut errors,
+        );
+        assert!(
+            errors.contains("file does not exist: indirect.disk"),
+            "{errors}"
+        );
+        assert!(
+            errors.contains("indirect.rootfs must be a directory, not a file"),
+            "{errors}"
+        );
     }
 }

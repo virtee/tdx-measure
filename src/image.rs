@@ -11,6 +11,11 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 /// Root directory on the ESP scanned by `fbx64.efi` for per-vendor `BOOTX64.CSV`/`BOOT.CSV` files.
@@ -38,6 +43,169 @@ const GPT_HEADER_SIZE: usize = 92;
 const GPT_ENTRY_MIN_SIZE: usize = 128;
 /// Bounds the partition entries read from the disk; 16 MiB fits up to 128 Ki entries of 128 bytes.
 const GPT_ENTRIES_MAX_SIZE: usize = 16 << 20;
+
+/// Extracts Linux major and minor device numbers from a `st_rdev` value (matching glibc `sys/sysmacros.h`).
+#[cfg(target_os = "linux")]
+fn linux_dev_major_minor(rdev: u64) -> (u32, u32) {
+    let major = (((rdev >> 8) & 0xfff) | ((rdev >> 32) & 0xffff_f000)) as u32;
+    let minor = ((rdev & 0xff) | ((rdev >> 12) & 0xffff_ff00)) as u32;
+    (major, minor)
+}
+
+/// Where the boot chain (GPT, shim, grub and initrd) of an indirect-boot TD is read from.
+#[derive(Debug, Clone, Copy)]
+pub enum BootDisk<'a> {
+    /// A qcow2 disk image, read with guestfish.
+    Qcow2(&'a str),
+    /// The disk of the running TD, to measure from inside it: `device` is its raw boot disk (e.g. `/dev/vda`), and `root` is where its root filesystem with the ESP at `boot/efi` is mounted (e.g. `/`).
+    Local { device: &'a str, root: &'a str },
+}
+
+impl BootDisk<'_> {
+    /// Resolves a guest-absolute `path` under `root`, rejecting `..` traversal and symlink escapes outside `root` (including paths derived from the `BOOT_IMAGE` cmdline suffix).
+    fn local_path(root: &str, path: &str) -> Result<PathBuf> {
+        let mut joined = PathBuf::from(root);
+        for component in Path::new(path).components() {
+            match component {
+                Component::RootDir | Component::CurDir => {}
+                Component::Normal(part) => joined.push(part),
+                Component::ParentDir | Component::Prefix(_) => {
+                    bail!("Guest path {path:?} must not escape rootfs {root:?}");
+                }
+            }
+        }
+        let canonical_root = fs_err::canonicalize(root)?;
+        let mut ancestor = joined.as_path();
+        while !ancestor.exists() && fs::symlink_metadata(ancestor).is_err() {
+            ancestor = ancestor.parent().with_context(|| {
+                format!("Guest path {path:?} has no existing ancestor under {root:?}")
+            })?;
+        }
+        let canonical_ancestor = fs_err::canonicalize(ancestor)?;
+        ensure!(
+            canonical_ancestor.starts_with(&canonical_root),
+            "Guest path {path:?} escapes rootfs {root:?}"
+        );
+        Ok(joined)
+    }
+
+    /// Reads a file, given its absolute path in the guest filesystem.
+    fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+        match *self {
+            BootDisk::Qcow2(qcow2_path) => guestfish_download(qcow2_path, path),
+            BootDisk::Local { root, .. } => Ok(fs_err::read(Self::local_path(root, path)?)?),
+        }
+    }
+
+    /// Returns whether a regular file exists, given its absolute path in the guest filesystem.
+    fn is_file(&self, path: &str) -> Result<bool> {
+        match *self {
+            BootDisk::Qcow2(qcow2_path) => guestfish_is_file(qcow2_path, path),
+            BootDisk::Local { root, .. } => Ok(Self::local_path(root, path)?.is_file()),
+        }
+    }
+
+    /// Lists `<vendor>/<file>` entries under `/boot/efi/EFI` so fallback validation can detect competing CSVs.
+    fn list_efi_files(&self) -> Result<Vec<String>> {
+        match *self {
+            BootDisk::Qcow2(qcow2_path) => guestfish_list_efi_files(qcow2_path),
+            BootDisk::Local { root, .. } => {
+                let efi_dir = Self::local_path(root, EFI_DIR_PATH)?;
+                let mut entries = Vec::new();
+                for dir_entry in fs_err::read_dir(&efi_dir)? {
+                    let dir_entry = dir_entry?;
+                    let dir_name = dir_entry.file_name().to_string_lossy().into_owned();
+                    let sub_guest = format!("{EFI_DIR_PATH}/{dir_name}");
+                    let sub_path = Self::local_path(root, &sub_guest)?;
+                    if !sub_path.is_dir() {
+                        continue;
+                    }
+                    for child in fs_err::read_dir(&sub_path)? {
+                        let child = child?;
+                        let child_name = child.file_name().to_string_lossy().into_owned();
+                        entries.push(format!("{dir_name}/{child_name}"));
+                    }
+                }
+                Ok(entries)
+            }
+        }
+    }
+
+    /// Reads `len` bytes at byte `offset` of the raw disk.
+    fn read_device(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        match *self {
+            BootDisk::Qcow2(qcow2_path) => guestfish_pread_device(qcow2_path, offset, len),
+            BootDisk::Local { device, .. } => {
+                let mut file = fs_err::File::open(device)?;
+                file.seek(SeekFrom::Start(offset))?;
+                let mut data = vec![0; len];
+                file.read_exact(&mut data).with_context(|| {
+                    format!("Failed to read {len} bytes at {offset} from {device}")
+                })?;
+                Ok(data)
+            }
+        }
+    }
+
+    /// Returns the logical block size of the raw disk, which places the GPT.
+    /// A qcow2 image or regular file uses 512-byte blocks; a local Linux block device reports its own via `/sys/dev/block/<major>:<minor>/queue/logical_block_size`.
+    fn block_size(&self) -> Result<u64> {
+        let BootDisk::Local { device, .. } = *self else {
+            return Ok(DEFAULT_BLOCK_SIZE);
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let meta = fs_err::metadata(device)?;
+            if !meta.file_type().is_block_device() {
+                return Ok(DEFAULT_BLOCK_SIZE);
+            }
+            let (major, minor) = linux_dev_major_minor(meta.rdev());
+            let sysfs = format!("/sys/dev/block/{major}:{minor}/queue/logical_block_size");
+            if !Path::new(&sysfs).is_file() {
+                return Ok(DEFAULT_BLOCK_SIZE);
+            }
+            let block_size = fs_err::read_to_string(&sysfs)?
+                .trim()
+                .parse()
+                .with_context(|| format!("Invalid logical block size in {sysfs}"))?;
+            ensure!(
+                block_size >= 512 && u64::is_power_of_two(block_size),
+                "Invalid logical block size {block_size} in {sysfs}"
+            );
+            Ok(block_size)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = device;
+            Ok(DEFAULT_BLOCK_SIZE)
+        }
+    }
+
+    /// Returns whether the ESP holds a saved non-fallback boot option in OVMF's `NvVars` store.
+    pub fn has_saved_boot_option(&self) -> Result<bool> {
+        if !self.is_file(NV_VARS_PATH)? {
+            return Ok(false);
+        }
+        let data = self
+            .read_file(NV_VARS_PATH)
+            .with_context(|| format!("Failed to read {NV_VARS_PATH}"))?;
+        nv_vars_has_saved_boot_option(&data)
+            .with_context(|| format!("Failed to parse {NV_VARS_PATH}"))
+    }
+
+    /// Fails unless the disk holds Ubuntu 24.04, the only guest OS whose indirect boot tdx-measure models.
+    pub fn ensure_supported_guest_os(&self) -> Result<()> {
+        let location = match *self {
+            BootDisk::Qcow2(qcow2_path) => qcow2_path,
+            BootDisk::Local { root, .. } => root,
+        };
+        let os_release = self
+            .read_file(OS_RELEASE_PATH)
+            .with_context(|| format!("Failed to identify the guest OS in {location}"))?;
+        ensure_supported_os_release(&String::from_utf8_lossy(&os_release))
+            .with_context(|| format!("Unsupported guest OS in {location}"))
+    }
+}
 
 /// Reads `len` bytes at byte `offset` of the raw disk in the disk image using `program`.
 fn guestfish_pread_device_with(
@@ -106,17 +274,6 @@ const EFI_GLOBAL_VARIABLE_GUID: [u8; 16] = [
 const LOAD_OPTION_ACTIVE: u32 = 0x0000_0001;
 const LOAD_OPTION_CATEGORY: u32 = 0x0000_1F00;
 const LOAD_OPTION_CATEGORY_BOOT: u32 = 0x0000_0000;
-
-/// Returns whether the ESP holds a saved non-fallback boot option in OVMF's `NvVars` store.
-pub fn esp_has_saved_boot_option(qcow2_path: &str) -> Result<bool> {
-    if !guestfish_is_file(qcow2_path, NV_VARS_PATH)? {
-        return Ok(false);
-    }
-    let data = guestfish_download(qcow2_path, NV_VARS_PATH)
-        .with_context(|| format!("Failed to read {NV_VARS_PATH} from {qcow2_path}"))?;
-    nv_vars_has_saved_boot_option(&data)
-        .with_context(|| format!("Failed to parse {NV_VARS_PATH} in {qcow2_path}"))
-}
 
 /// Parses an EDK2 `SerializeVariablesLib` (`NvVars`) store and returns whether `BootOrder` starts an active
 /// boot-category `Boot####` entry that does not boot through shim's removable-media fallback.
@@ -233,15 +390,6 @@ pub(crate) fn nv_vars_has_saved_boot_option(data: &[u8]) -> Result<bool> {
         }
     }
 }
-
-/// Fails unless the disk image holds Ubuntu 24.04, the only guest OS whose indirect boot tdx-measure models.
-pub fn ensure_supported_guest_os(qcow2_path: &str) -> Result<()> {
-    let os_release = guestfish_download(qcow2_path, OS_RELEASE_PATH)
-        .with_context(|| format!("Failed to identify the guest OS in {qcow2_path}"))?;
-    ensure_supported_os_release(&String::from_utf8_lossy(&os_release))
-        .with_context(|| format!("Unsupported guest OS in {qcow2_path}"))
-}
-
 /// Fails unless `os_release`, the contents of an os-release(5) file, names the guest OS that indirect boot measurement supports.
 fn ensure_supported_os_release(os_release: &str) -> Result<()> {
     let field = |key: &str| {
@@ -375,23 +523,25 @@ fn extract_gpt_event_data_from(
 }
 
 /// Extracts GPT event data in the format used by EV_EFI_GPT_EVENT.
-fn extract_gpt_event_data(qcow2_path: &str) -> Result<Vec<u8>> {
-    extract_gpt_event_data_from(DEFAULT_BLOCK_SIZE, |offset, len| {
-        guestfish_pread_device(qcow2_path, offset, len)
+fn extract_gpt_event_data(disk: &BootDisk) -> Result<Vec<u8>> {
+    extract_gpt_event_data_from(disk.block_size()?, |offset, len| {
+        disk.read_device(offset, len)
     })
 }
 
-/// Extracts the kernel version from the command line BOOT_IMAGE parameter
+/// Extracts the kernel version from the command line BOOT_IMAGE parameter.
 fn extract_kernel_version_from_cmdline(cmdline: &str) -> Result<String> {
     // Look for BOOT_IMAGE parameter
     for param in cmdline.split_whitespace() {
-        if param.starts_with("BOOT_IMAGE=") {
-            let boot_image = param.strip_prefix("BOOT_IMAGE=").unwrap();
-            // Extract version from vmlinuz filename
-            // Example: /vmlinuz-6.8.0-60-generic -> 6.8.0-60-generic
+        if let Some(boot_image) = param.strip_prefix("BOOT_IMAGE=") {
+            // Extract version from vmlinuz filename, e.g. /vmlinuz-6.8.0-60-generic -> 6.8.0-60-generic.
             if let Some(version_start) = boot_image.find("vmlinuz-") {
                 let version = &boot_image[version_start + 8..]; // Skip "vmlinuz-"
                 if !version.is_empty() {
+                    ensure!(
+                        !version.contains(['/', '\\', '\0']) && !version.contains(".."),
+                        "Invalid kernel version in BOOT_IMAGE: {version:?}"
+                    );
                     return Ok(version.to_string());
                 }
             }
@@ -449,14 +599,11 @@ fn guestfish_list_efi_files(qcow2_path: &str) -> Result<Vec<String>> {
 }
 
 /// Validates `EFI/ubuntu/BOOTX64.CSV`, ensures no competing fallback CSV exists in another vendor directory,
-/// and hashes `BOOTX64.EFI` and `fbx64.efi` from `qcow2_path`.
+/// and hashes `BOOTX64.EFI` and `fbx64.efi` from `disk`.
 /// Run during shared indirect-boot preparation so every image-backed fallback measurement
 /// (RTMR0, RTMR1, RTMR2) verifies the fallback chain before emitting doubled events.
-pub(crate) fn read_fallback_chain(qcow2_path: &str) -> Result<FallbackChain> {
-    read_fallback_chain_with(
-        || guestfish_list_efi_files(qcow2_path),
-        |path| guestfish_download(qcow2_path, path),
-    )
+pub(crate) fn read_fallback_chain(disk: &BootDisk) -> Result<FallbackChain> {
+    read_fallback_chain_with(|| disk.list_efi_files(), |path| disk.read_file(path))
 }
 
 /// Fails if any non-`BOOT`, non-`ubuntu` directory under `/boot/efi/EFI` holds a `BOOTX64.CSV` or `BOOT.CSV`.
@@ -501,19 +648,19 @@ fn read_fallback_chain_with(
     Ok(FallbackChain { hashes })
 }
 
-/// Main function to measure RTMR1 from a qcow2 disk image.
+/// Main function to measure RTMR1 from the boot disk.
 /// With `shim_fallback`, OVMF starts `BOOTX64.EFI`, which starts `fbx64.efi`, which starts the installed shim;
-/// pass an already validated [`FallbackChain`] to avoid re-reading the fallback files from `qcow2_path`.
-pub fn measure_rtmr1_from_qcow2(
-    qcow2_path: &str,
+/// pass an already validated [`FallbackChain`] to avoid re-reading the fallback files from `disk`.
+pub fn measure_rtmr1_from_disk(
+    disk: &BootDisk,
     separator_in_rtmr0: bool,
     shim_fallback: bool,
     fallback_chain: Option<&FallbackChain>,
 ) -> Result<Vec<u8>> {
     // Extract bootloader files
-    let gpt_data = extract_gpt_event_data(qcow2_path)?;
-    let shim_data = guestfish_download(qcow2_path, "/boot/efi/EFI/ubuntu/shimx64.efi")?;
-    let grub_data = guestfish_download(qcow2_path, "/boot/efi/EFI/ubuntu/grubx64.efi")?;
+    let gpt_data = extract_gpt_event_data(disk)?;
+    let shim_data = disk.read_file("/boot/efi/EFI/ubuntu/shimx64.efi")?;
+    let grub_data = disk.read_file("/boot/efi/EFI/ubuntu/grubx64.efi")?;
 
     // Compute hashes of the bootloader components
     let gpt_hash = measure_sha384(&gpt_data);
@@ -525,7 +672,7 @@ pub fn measure_rtmr1_from_qcow2(
         match fallback_chain {
             Some(chain) => &chain.hashes,
             None => {
-                loaded_fallback = read_fallback_chain(qcow2_path)?;
+                loaded_fallback = read_fallback_chain(disk)?;
                 &loaded_fallback.hashes
             }
         }
@@ -599,8 +746,8 @@ fn build_rtmr2_indirect_log(
 
 /// Measures RTMR2 using actual MOK variable data extracted from shim.
 /// Each shim instance measures the MOK variables, so they appear twice with `shim_fallback`.
-pub fn measure_rtmr2_from_qcow2(
-    qcow2_path: &str,
+pub fn measure_rtmr2_from_disk(
+    disk: &BootDisk,
     cmdline: &str,
     ref_mok_list: &str,
     ref_mok_list_trusted: &str,
@@ -617,7 +764,7 @@ pub fn measure_rtmr2_from_qcow2(
     let initrd_path = format!("/boot/initrd.img-{}", kernel_version);
 
     // Extract initrd
-    let initrd_data = guestfish_download(qcow2_path, &initrd_path)?;
+    let initrd_data = disk.read_file(&initrd_path)?;
 
     let rtmr2_log = build_rtmr2_indirect_log(
         &ref_mok_list_data,
@@ -913,8 +1060,8 @@ mod tests {
                 (empty_arg, bad_path, empty_arg),
                 (empty_arg, empty_arg, bad_path),
             ] {
-                let err = measure_rtmr2_from_qcow2(
-                    "unused.qcow2",
+                let err = measure_rtmr2_from_disk(
+                    &BootDisk::Qcow2("unused.qcow2"),
                     "BOOT_IMAGE=/vmlinuz-test",
                     mok_list,
                     mok_list_trusted,
@@ -927,9 +1074,15 @@ mod tests {
         }
 
         // Present empty MOK files must pass MOK loading and proceed to command-line parsing.
-        let err =
-            measure_rtmr2_from_qcow2("unused.qcow2", "", empty_arg, empty_arg, empty_arg, false)
-                .unwrap_err();
+        let err = measure_rtmr2_from_disk(
+            &BootDisk::Qcow2("unused.qcow2"),
+            "",
+            empty_arg,
+            empty_arg,
+            empty_arg,
+            false,
+        )
+        .unwrap_err();
         assert!(
             err.to_string()
                 .contains("Could not extract kernel version from command line"),
@@ -1135,5 +1288,197 @@ printf '12345678'"#,
         let err = guestfish_pread_device_with(failing.to_str().unwrap(), "disk.qcow2", 512, 8)
             .unwrap_err();
         assert!(err.to_string().contains("boom"), "{err}");
+    }
+
+    #[test]
+    fn local_boot_disk_reads_the_gpt_and_the_files_of_the_running_td() {
+        let dir = tempfile::tempdir().unwrap();
+        let esp = dir.path().join("boot/efi/EFI/ubuntu");
+        std::fs::create_dir_all(&esp).unwrap();
+        std::fs::write(esp.join("shimx64.efi"), b"shim").unwrap();
+
+        // GPT header at LBA 1 and 4 partition entries of 128 bytes at LBA 2; entries 0 and 2 are used.
+        let mut raw = vec![0u8; 512 * 3];
+        raw[512..520].copy_from_slice(b"EFI PART");
+        raw[512 + 72..512 + 80].copy_from_slice(&2u64.to_le_bytes());
+        raw[512 + 80..512 + 84].copy_from_slice(&4u32.to_le_bytes());
+        raw[512 + 84..512 + 88].copy_from_slice(&128u32.to_le_bytes());
+        raw[1024] = 0xaa;
+        raw[1024 + 256] = 0xbb;
+        let device = dir.path().join("disk.img");
+        std::fs::write(&device, &raw).unwrap();
+
+        let disk = BootDisk::Local {
+            device: device.to_str().unwrap(),
+            root: dir.path().to_str().unwrap(),
+        };
+        assert_eq!(
+            disk.read_file("/boot/efi/EFI/ubuntu/shimx64.efi").unwrap(),
+            b"shim"
+        );
+        assert!(!disk.has_saved_boot_option().unwrap());
+        std::fs::write(dir.path().join("boot/efi/NvVars"), b"").unwrap();
+        assert!(!disk.has_saved_boot_option().unwrap());
+        let mut nv_vars = Vec::new();
+        nv_vars.extend(serialize_nv_var(
+            "Boot0004",
+            &EFI_GLOBAL_VARIABLE_GUID,
+            7,
+            &synthetic_load_option(LOAD_OPTION_ACTIVE, Some(r"\EFI\ubuntu\shimx64.efi")),
+        ));
+        nv_vars.extend(serialize_nv_var(
+            "BootOrder",
+            &EFI_GLOBAL_VARIABLE_GUID,
+            7,
+            &[0x04, 0x00],
+        ));
+        std::fs::write(dir.path().join("boot/efi/NvVars"), &nv_vars).unwrap();
+        assert!(disk.has_saved_boot_option().unwrap());
+
+        let gpt = extract_gpt_event_data(&disk).unwrap();
+        assert_eq!(gpt.len(), 92 + 8 + 2 * 128);
+        assert_eq!(gpt[..92], raw[512..604]);
+        assert_eq!(gpt[92..100], 2u64.to_le_bytes());
+        assert_eq!((gpt[100], gpt[228]), (0xaa, 0xbb));
+    }
+
+    #[test]
+    fn local_boot_disk_reads_gpt_with_4k_logical_sectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let sector = 4096usize;
+        // MBR at LBA 0 (0..4096), GPT header at LBA 1 (4096..8192), 4 entries of 128B at LBA 2 (8192..12288).
+        let mut raw = vec![0u8; sector * 3];
+        raw[sector..sector + 8].copy_from_slice(b"EFI PART");
+        raw[sector + 72..sector + 80].copy_from_slice(&2u64.to_le_bytes());
+        raw[sector + 80..sector + 84].copy_from_slice(&4u32.to_le_bytes());
+        raw[sector + 84..sector + 88].copy_from_slice(&128u32.to_le_bytes());
+        raw[sector * 2] = 0x11;
+        raw[sector * 2 + 128 * 3] = 0x22;
+        let device = dir.path().join("disk-4k.img");
+        std::fs::write(&device, &raw).unwrap();
+
+        let disk = BootDisk::Local {
+            device: device.to_str().unwrap(),
+            root: dir.path().to_str().unwrap(),
+        };
+        let gpt =
+            extract_gpt_event_data_from(sector as u64, |offset, len| disk.read_device(offset, len))
+                .unwrap();
+        assert_eq!(gpt.len(), 92 + 8 + 2 * 128);
+        assert_eq!(gpt[..92], raw[sector..sector + 92]);
+        assert_eq!(gpt[92..100], 2u64.to_le_bytes());
+        assert_eq!((gpt[100], gpt[228]), (0x11, 0x22));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn local_boot_disk_checks_the_guest_os_of_its_rootfs() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = BootDisk::Local {
+            device: "/dev/null",
+            root: dir.path().to_str().unwrap(),
+        };
+        assert!(disk.ensure_supported_guest_os().is_err());
+
+        // Like Ubuntu, /etc/os-release links to /usr/lib/os-release.
+        std::fs::create_dir_all(dir.path().join("usr/lib")).unwrap();
+        std::fs::create_dir_all(dir.path().join("etc")).unwrap();
+        std::os::unix::fs::symlink("../usr/lib/os-release", dir.path().join("etc/os-release"))
+            .unwrap();
+        let os_release = dir.path().join("usr/lib/os-release");
+        std::fs::write(&os_release, "ID=ubuntu\nVERSION_ID=\"24.04\"\n").unwrap();
+        disk.ensure_supported_guest_os().unwrap();
+
+        std::fs::write(&os_release, "ID=ubuntu\nVERSION_ID=\"26.04\"\n").unwrap();
+        let err = disk.ensure_supported_guest_os().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("supports only Ubuntu 24.04 guests"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn local_path_enforces_rootfs_containment_and_boot_image_validation() {
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("rootfs");
+        std::fs::create_dir_all(root.join("boot")).unwrap();
+        let secret = outer.path().join("secret");
+        std::fs::write(&secret, b"outside").unwrap();
+
+        let disk = BootDisk::Local {
+            device: "/dev/null",
+            root: root.to_str().unwrap(),
+        };
+
+        // Parent-directory traversal must be rejected before touching the filesystem.
+        for bad_path in [
+            "/boot/../../secret",
+            "/../secret",
+            "/boot/initrd.img-../../secret",
+        ] {
+            assert!(disk.read_file(bad_path).is_err(), "{bad_path}");
+            assert!(disk.is_file(bad_path).is_err(), "{bad_path}");
+        }
+
+        // Symlinks inside rootfs pointing outside rootfs must also be rejected.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret, root.join("boot/initrd.img-escape")).unwrap();
+            let err = disk.read_file("/boot/initrd.img-escape").unwrap_err();
+            assert!(err.to_string().contains("escapes rootfs"), "{err}");
+            assert!(disk.is_file("/boot/initrd.img-escape").is_err());
+
+            std::os::unix::fs::symlink(outer.path(), root.join("boot/outside")).unwrap();
+            assert!(disk.is_file("/boot/outside/nonexistent").is_err());
+        }
+
+        // BOOT_IMAGE kernel version suffixes containing traversal or separators must be rejected.
+        assert_eq!(
+            extract_kernel_version_from_cmdline(
+                "BOOT_IMAGE=/vmlinuz-6.8.0-60-generic root=/dev/vda"
+            )
+            .unwrap(),
+            "6.8.0-60-generic"
+        );
+        for bad_cmdline in [
+            "BOOT_IMAGE=/vmlinuz-../../etc/passwd",
+            "BOOT_IMAGE=/vmlinuz-6.8.0/evil",
+            "BOOT_IMAGE=/vmlinuz-6.8.0\\evil",
+        ] {
+            assert!(
+                extract_kernel_version_from_cmdline(bad_cmdline).is_err(),
+                "{bad_cmdline}"
+            );
+        }
+    }
+
+    #[test]
+    fn regular_file_named_like_block_device_uses_default_block_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("vda");
+        std::fs::write(&file, vec![0u8; 512]).unwrap();
+        let disk = BootDisk::Local {
+            device: file.to_str().unwrap(),
+            root: "/",
+        };
+        assert_eq!(disk.block_size().unwrap(), DEFAULT_BLOCK_SIZE);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_dev_major_minor_decodes_extended_device_numbers() {
+        // Standard makedev(major, minor):
+        let makedev = |major: u64, minor: u64| -> u64 {
+            ((major & 0xfff) << 8)
+                | ((major & !0xfff) << 32)
+                | (minor & 0xff)
+                | ((minor & !0xff) << 12)
+        };
+        for (major, minor) in [(8, 0), (253, 1), (259, 65536), (4096, 1_048_575)] {
+            assert_eq!(
+                linux_dev_major_minor(makedev(major, minor)),
+                (major as u32, minor as u32)
+            );
+        }
     }
 }

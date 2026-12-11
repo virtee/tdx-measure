@@ -129,6 +129,19 @@ def extract_acpi_data(source_path, output_file, description):
         return False
 
 
+def boot_disk(esp_mount="/boot/efi"):
+    """Return the candidate whole disk (e.g. /dev/vda) backing the ESP mount, or None."""
+    if not os.path.ismount(esp_mount):
+        return None
+    dev = os.stat(esp_mount).st_dev
+    sys_path = os.path.realpath(f"/sys/dev/block/{os.major(dev)}:{os.minor(dev)}")
+    if not os.path.exists(sys_path):
+        return None
+    if os.path.exists(os.path.join(sys_path, "partition")):
+        sys_path = os.path.dirname(sys_path)
+    return f"/dev/{os.path.basename(sys_path)}"
+
+
 def extract_boot_current(extracted_variables):
     """Extract BootCurrent.bin and its referenced Boot####.bin after validating both."""
     if not extract_boot_variable("BootCurrent", "BootCurrent.bin"):
@@ -239,6 +252,12 @@ def main():
     if os.path.exists("smbios_tables.bin"):
         size = os.path.getsize("smbios_tables.bin")
         print(f"  smbios_tables.bin: {size} bytes")
+
+    disk = boot_disk()
+    if disk:
+        print(
+            f"\nCandidate boot disk backing /boot/efi (verify it matches the firmware boot disk for indirect.disk): {disk}"
+        )
 
 if __name__ == "__main__":
     main()

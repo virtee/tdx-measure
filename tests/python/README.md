@@ -34,3 +34,14 @@ Run just this test script from the repository root:
 ```bash
 /usr/bin/python3 -m pytest tests/python/test_extract_kernel_initrd.py -q
 ```
+
+### `test_extract_config_files.py`
+
+[`test_extract_config_files.py`](test_extract_config_files.py) covers the [configuration file extractor](../../scripts/extract_config_files.py): `BootCurrent` and referenced `Boot####` extraction and validation, plus ESP boot-disk resolution for in-guest measurement.
+The tests mock filesystem and sysfs lookups and do not require root privileges or a running TD; any Python 3 interpreter with `pytest` works.
+
+Run just this test script from the repository root:
+
+```bash
+/usr/bin/python3 -m pytest tests/python/test_extract_config_files.py -q
+```

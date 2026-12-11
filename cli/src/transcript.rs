@@ -1135,6 +1135,8 @@ mod tests {
             kernel: None,
             initrd: None,
             qcow2: None,
+            disk: None,
+            rootfs: None,
             boot_current: None,
             mok_list: None,
             mok_list_trusted: None,
