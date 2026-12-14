@@ -92,7 +92,7 @@ for dir in "$fixtures"/*/; do
     rm -f "$dir/acpi_tables.bin" "$dir/expected.json"
 
     if ! "$tdx_measure" "$dir/metadata.json" \
-            --platform-only --direct-boot true \
+            --platform-only --boot-mode direct \
             --distribution "$distro" --ovmf-version "$ovmf_version" \
             --create-acpi-tables >/dev/null; then
         echo "FAIL $name: --create-acpi-tables failed"

@@ -22,7 +22,7 @@ This project is a fork of dstack-mr from the [Dstack-TEE/dstack](https://github.
 
 ### Options
 ```
-      --direct-boot <DIRECT_BOOT>           Enable direct boot (overrides JSON configuration) [possible values: true, false]
+      --boot-mode <BOOT_MODE>               Override the boot mode inferred from metadata [possible values: direct, indirect]
       --json                                Output JSON
       --json-file <JSON_FILE>               Output JSON to file
       --measurements <MEASUREMENTS>         Calculate only the listed measurements (comma-separated: mrtd,rtmr0,rtmr1,rtmr2)

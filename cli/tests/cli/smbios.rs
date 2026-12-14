@@ -34,8 +34,8 @@ fn relative_smbios_path_is_resolved_against_metadata_dir() {
         .args([
             "--measurements",
             "rtmr0",
-            "--direct-boot",
-            "true",
+            "--boot-mode",
+            "direct",
             "--ovmf-version",
             "edk2-stable202505",
             "--json",

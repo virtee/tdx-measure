@@ -24,9 +24,9 @@ struct Cli {
     /// Path to metadata json file
     metadata: PathBuf,
 
-    /// Enable direct boot (overrides JSON configuration)
-    #[arg(long)]
-    direct_boot: Option<bool>,
+    /// Override the boot mode inferred from metadata.
+    #[arg(long, value_enum)]
+    boot_mode: Option<CliBootMode>,
 
     /// Output JSON
     #[arg(long)]
@@ -90,6 +90,23 @@ struct Cli {
     /// Requires --distribution or both --qemu-source and --qemu-base-image.
     #[arg(long)]
     create_acpi_tables: bool,
+}
+
+/// Guest boot modes accepted by `--boot-mode`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum CliBootMode {
+    Direct,
+    Indirect,
+}
+
+/// Converts a CLI `--boot-mode` value into the library `BootMode`.
+impl From<CliBootMode> for BootMode {
+    fn from(mode: CliBootMode) -> Self {
+        match mode {
+            CliBootMode::Direct => Self::Direct,
+            CliBootMode::Indirect => Self::Indirect,
+        }
+    }
 }
 
 /// Individual TDX measurement registers accepted by `--measurements`.
@@ -869,9 +886,8 @@ fn prepare_measurement_inputs<'a>(
         .map_err(|e| anyhow!("Invalid image configuration: {}", e))?;
 
     // Determine boot mode: CLI flag overrides JSON configuration, defaults to direct boot.
-    let boot_mode = match config.direct_boot {
-        Some(true) => BootMode::Direct,
-        Some(false) => BootMode::Indirect,
+    let boot_mode = match config.boot_mode {
+        Some(mode) => mode.into(),
         None if image_config.indirect_boot().is_some() => BootMode::Indirect,
         None => BootMode::Direct,
     };
@@ -1550,7 +1566,7 @@ mod tests {
     fn base_cli() -> Cli {
         Cli {
             metadata: PathBuf::from("metadata.json"),
-            direct_boot: None,
+            boot_mode: None,
             json: false,
             json_file: None,
             measurements: None,
@@ -2883,7 +2899,7 @@ mod tests {
     fn measurements_indirect_runtime_errors_match_inferred_and_explicit_boot_mode() {
         for flags in [
             vec!["--runtime-only"],
-            vec!["--runtime-only", "--direct-boot", "false"],
+            vec!["--runtime-only", "--boot-mode", "indirect"],
             vec!["--measurements", "rtmr1,rtmr2"],
         ] {
             let error = validate_metadata(serde_json::json!({"indirect": {}}), &flags)
@@ -3077,6 +3093,29 @@ mod tests {
     }
 
     #[test]
+    fn boot_mode_rejects_invalid_values_and_removed_flag() {
+        for (flags, expected) in [
+            (
+                &["--boot-mode", "true"][..],
+                clap::error::ErrorKind::InvalidValue,
+            ),
+            (
+                &["--direct-boot", "true"][..],
+                clap::error::ErrorKind::UnknownArgument,
+            ),
+        ] {
+            let error = Cli::try_parse_from(
+                ["tdx-measure", "metadata.json"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )
+            .err()
+            .expect("invalid boot mode options must be rejected");
+            assert_eq!(error.kind(), expected);
+        }
+    }
+
+    #[test]
     fn measurements_validate_boot_mode_and_cli_overrides() {
         for (metadata, flags, message) in [
             (
@@ -3091,12 +3130,12 @@ mod tests {
             ),
             (
                 serde_json::json!({"indirect": {}}),
-                vec!["--measurements", "rtmr1", "--direct-boot", "true"],
+                vec!["--measurements", "rtmr1", "--boot-mode", "direct"],
                 "Direct boot mode specified but no direct boot configuration found",
             ),
             (
                 serde_json::json!({"direct": {}}),
-                vec!["--measurements", "rtmr2", "--direct-boot", "false"],
+                vec!["--measurements", "rtmr2", "--boot-mode", "indirect"],
                 "Indirect boot mode specified but no indirect boot configuration found",
             ),
         ] {
@@ -3107,12 +3146,17 @@ mod tests {
             assert!(error.contains(message), "{error}");
         }
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
-        with_prepared_inputs(
-            serde_json::json!({"boot_config": {"bios": file}, "indirect": {}}),
-            &["--measurements", "mrtd", "--direct-boot", "true"],
-            |inputs| assert_eq!(inputs.boot_mode, BootMode::Direct),
-        )
-        .unwrap();
+        for (metadata, value, expected) in [
+            ("indirect", "direct", BootMode::Direct),
+            ("direct", "indirect", BootMode::Indirect),
+        ] {
+            with_prepared_inputs(
+                serde_json::json!({"boot_config": {"bios": file}, (metadata): {}}),
+                &["--measurements", "mrtd", "--boot-mode", value],
+                |inputs| assert_eq!(inputs.boot_mode, expected),
+            )
+            .unwrap();
+        }
     }
 
     #[test]
@@ -3192,9 +3236,9 @@ mod tests {
             "bios": file, "memory": "2G", "acpi_tables": missing,
             "boot_order": file, "path_boot_xxxx": directory
         }});
-        for (direct_boot, expected) in [
+        for (boot_mode, expected) in [
             (
-                "true",
+                "direct",
                 format!(
                     "Error calculating RTMR0: file does not exist: boot_config.acpi_tables ({})\n\
                      Hint: use --create-acpi-tables to generate boot_config.acpi_tables",
@@ -3202,7 +3246,7 @@ mod tests {
                 ),
             ),
             (
-                "false",
+                "indirect",
                 format!(
                     "Error calculating RTMR0: file does not exist: boot_config.acpi_tables ({})",
                     missing.display()
@@ -3214,8 +3258,8 @@ mod tests {
                 &[
                     "--measurements",
                     "rtmr0",
-                    "--direct-boot",
-                    direct_boot,
+                    "--boot-mode",
+                    boot_mode,
                     "--ovmf-version",
                     "edk2-stable202502",
                 ],
