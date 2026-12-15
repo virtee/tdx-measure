@@ -434,7 +434,11 @@ On success, the CLI build result is located at `target/release/tdx-measure`.
 cargo install --path cli
 ```
 
+## Run the tests
 
+- **Rust tests:** Set up the [firmware fixtures](tests/fixtures/README.md#refresh--setup), build the release CLI with `cargo build --release`, then run `cargo test --release` from the repository root.
+- **Fixture regeneration tests:** Build the release CLI with `cargo build --release`, then see the [fixture guide](tests/fixtures/README.md#refresh--setup) for the opt-in suite and its Docker requirements.
+- **Python helper tests:** See [Python tests](tests/python/README.md) for dependencies and the pytest command.
 
 ## Info
 
