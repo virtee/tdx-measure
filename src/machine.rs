@@ -72,6 +72,7 @@ impl Machine<'_> {
                     self.memory_size,
                     0x28000,
                     qemu_release,
+                    ovmf_version,
                 )?,
                 kernel::measure_rtmr2_direct(initrd_path, self.kernel_cmdline, ovmf_version)?,
             )
@@ -149,6 +150,7 @@ impl Machine<'_> {
                     0xb0000000,
                     0x28000,
                     qemu_release,
+                    ovmf_version,
                 )?,
                 kernel::measure_rtmr2_direct(initrd_path, self.kernel_cmdline, ovmf_version)?,
             )

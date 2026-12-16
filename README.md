@@ -403,6 +403,18 @@ Three other runtime measurement registers (`RTMR`) correspond to different boot 
 - [for indirect boot only] [SbatLevel](https://github.com/rhboot/shim/blob/main/SbatLevel_Variable.txt) variable.
 
 `RTMR[1]` contains measurements of the `kernel` for direct boot. For indirect boot, it contains measurement for the bootchain a.k.a. `gpt` (GUID Partition Table), `shim`, and `grub`.
+For direct boot, the QEMU and OVMF versions determine whether `RTMR[1]` reflects the original kernel or the kernel with QEMU's setup-header patch.
+QEMU 10.0 [makes the unpatched kernel available as `etc/boot/kernel`](https://gitlab.com/qemu-project/qemu/-/commit/f2594d928444), but OVMF only [prefers that copy starting with upstream 2025.02](https://github.com/tianocore/edk2/commit/20df7c42bd44).
+QEMU 10.2 [stops patching the traditional kernel blob for confidential guests](https://gitlab.com/qemu-project/qemu/-/commit/a7542a38f399), so the OVMF version no longer matters for this choice.
+When QEMU patches the kernel's setup header, the patch depends on the VM memory size and the initrd size.
+The following table summarizes the patching rules:
+
+| QEMU version | OVMF version | Kernel measured |
+| --- | --- | --- |
+| Before 10.0 | Any | Patched |
+| 10.0 or 10.1 | Before upstream 2025.02 | Patched |
+| 10.0 or 10.1 | Upstream 2025.02 or later | Unpatched |
+| 10.2 or later | Any | Unpatched |
 
 `RTMR[2]` contains measurements of the kernel `cmdline` and `initrd` for direct boot. For indirect boot, it also contains the measurements of machine owner key [(MOK) variables](https://github.com/rhboot/shim/blob/main/MokVars.txt).
 

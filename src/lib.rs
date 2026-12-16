@@ -39,8 +39,20 @@ pub const OVMF_SMBIOS_VERSION: (u16, u8) = (2025, 5);
 /// The upstream release that changed initrd command-line ordering.
 pub const OVMF_INITRD_PREFIX_VERSION: (u16, u8) = (2025, 8);
 
-/// The QEMU release (major, minor) that stopped patching the kernel header during direct boot.
-pub const QEMU_NO_KERNEL_PATCH_VERSION: (u32, u32) = (10, 0);
+/// The QEMU release (major, minor) that exposes an unpatched copy of the kernel during direct boot.
+///
+/// QEMU 10.0 exposes the unpatched copy as the fw_cfg file `etc/boot/kernel` (qemu f2594d928444, "x86/loader: expose unpatched kernel").
+/// The kernel image read from predefined `fw_cfg` entries rather than from the named file `etc/boot/kernel` still carries QEMU's setup-header patch for Intel TDX guests in releases before [`QEMU_NO_CGS_KERNEL_PATCH_VERSION`].
+/// Which of the two OVMF measures depends on [`OVMF_NAMED_BLOBS_VERSION`].
+pub const QEMU_UNPATCHED_KERNEL_COPY_VERSION: (u32, u32) = (10, 0);
+
+/// The QEMU release (major, minor) that stops patching the kernel image supplied through predefined `fw_cfg` entries for all confidential guests, including Intel TDX guests (qemu a7542a38f399, "x86/loader: Don't update kernel header for CoCo VMs", first in v10.2.0).
+/// Before this release, QEMU skipped the patch only for AMD SEV guests.
+pub const QEMU_NO_CGS_KERNEL_PATCH_VERSION: (u32, u32) = (10, 2);
+
+/// The upstream OVMF release that prefers to load the kernel from QEMU's `etc/boot/*` named files rather than from predefined `fw_cfg` entries.
+/// EDK II commit `20df7c42bd44` ("OvmfPkg/QemuKernelLoaderFsDxe: add support for named blobs") first shipped in `edk2-stable202502`.
+pub const OVMF_NAMED_BLOBS_VERSION: (u16, u8) = (2025, 2);
 
 /// Parses a QEMU package version string into its (major, minor) release.
 ///

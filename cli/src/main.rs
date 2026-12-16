@@ -57,7 +57,9 @@ struct Cli {
     /// a major version alone, such as "10", is rejected.
     /// Pins the version fetched and compiled in Docker for --create-acpi-tables.
     /// Pass "" to fetch the current main-archive tip.
-    /// Determines kernel header patching: QEMU before 10.x patches the kernel header before measuring RTMR1.
+    /// During direct boot, QEMU may modify the kernel's setup header before OVMF measures the kernel into RTMR[1].
+    /// For Intel TDX guests, QEMU versions before 10.0 modify the measured kernel, while 10.2 and later leave it unchanged.
+    /// With QEMU 10.0 or 10.1, the result depends on --ovmf-version.
     #[arg(long)]
     qemu_version: Option<String>,
 
@@ -74,6 +76,8 @@ struct Cli {
     /// fw_cfg measurement: upstream OVMF 2025.05 and later add EV_PLATFORM_CONFIG_FLAGS events for FW_CFG.BootMenu and FW_CFG.bootorder into RTMR0.
     /// SMBIOS measurement: upstream OVMF 2025.05 and later add EV_EFI_HANDOFF_TABLES for the SMBIOS table into RTMR0.
     /// Determines initrd cmdline ordering: upstream OVMF 2025.08 and later prefix "initrd=initrd" rather than appending.
+    /// During direct boot with QEMU 10.0 or 10.1, OVMF versions before upstream 2025.02 measure the kernel with QEMU's setup-header changes into RTMR[1].
+    /// Upstream OVMF 2025.02 and later measure the unmodified copy instead.
     #[arg(long)]
     ovmf_version: Option<String>,
 
