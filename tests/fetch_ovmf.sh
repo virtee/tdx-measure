@@ -31,10 +31,13 @@ if ! command -v jq > /dev/null; then
     exit 1
 fi
 
-# Download the shared Ubuntu OVMF fixture and verify it against its pinned digest.
-ensure_shared_ovmf_fixture() {
-    local out="$here/fixtures/OVMF.fd"
-    local expected_sha256=9e807cb2cd4313406a3aa4becc0836671a5c64ca7bdc08a45e15260184b446bf
+# Download a firmware file from a pinned Debian package and verify it against its pinned digest.
+# If the download or the digest check fails, print how to obtain the file manually.
+ensure_deb_firmware() {
+    local url="$1"
+    local path_in_deb="$2"
+    local out="$3"
+    local expected_sha256="$4"
 
     # Reuse the artifact only when its bytes match the pinned package content.
     if [[ -f "$out" ]] \
@@ -43,27 +46,45 @@ ensure_shared_ovmf_fixture() {
         return 0
     fi
 
-    mkdir -p "$here/fixtures"
+    mkdir -p "$(dirname "$out")"
     local tmp_deb
     tmp_deb="$(mktemp --suffix=.deb)"
     local extract_dir="${tmp_deb%.deb}.d"
     trap 'rm -rf "$tmp_deb" "$extract_dir"' EXIT
 
-    # Extract only the firmware payload from the pinned Ubuntu OVMF package.
-    wget -q https://archive.ubuntu.com/ubuntu/pool/main/e/edk2/ovmf_2025.02-3ubuntu2_all.deb -O "$tmp_deb"
-    dpkg-deb -R "$tmp_deb" "$extract_dir"
-    cp "$extract_dir/usr/share/ovmf/OVMF.fd" "$out"
+    # Extract and verify the firmware payload before installing it at the destination path.
+    local actual=""
+    if wget -q "$url" -O "$tmp_deb" \
+       && dpkg-deb -R "$tmp_deb" "$extract_dir" \
+       && [[ -f "$extract_dir/$path_in_deb" ]]; then
+        actual="$(sha256sum "$extract_dir/$path_in_deb" | awk '{print $1}')"
+    fi
 
-    # Reject a changed package payload before it can affect the fixture tests.
-    local actual
-    actual="$(sha256sum "$out" | awk '{print $1}')"
+    # Reject a missing or changed package payload before it can affect the fixture tests.
     if [[ "$actual" != "$expected_sha256" ]]; then
-        echo "OVMF.fd sha256 mismatch: got $actual, expected $expected_sha256" >&2
+        {
+            echo "failed to fetch $(basename "$out") (got sha256 '${actual:-none}', expected $expected_sha256)."
+            echo "Obtain it manually:"
+            echo "  1. download $url"
+            echo "  2. dpkg-deb -x <package>.deb <dir>"
+            echo "  3. cp <dir>/$path_in_deb $out"
+            echo "  4. check that 'sha256sum $out' prints $expected_sha256"
+        } >&2
         exit 1
     fi
+    cp "$extract_dir/$path_in_deb" "$out"
     echo "$out ready (sha256=$expected_sha256)"
     trap - EXIT
     rm -rf "$tmp_deb" "$extract_dir"
+}
+
+# Fetch the shared Ubuntu OVMF fixture.
+ensure_shared_ovmf_fixture() {
+    ensure_deb_firmware \
+        https://archive.ubuntu.com/ubuntu/pool/main/e/edk2/ovmf_2025.02-3ubuntu2_all.deb \
+        usr/share/ovmf/OVMF.fd \
+        "$here/fixtures/OVMF.fd" \
+        9e807cb2cd4313406a3aa4becc0836671a5c64ca7bdc08a45e15260184b446bf
 }
 
 # Build one versioned upstream EDK2 OVMF fixture from fully pinned source and toolchain inputs.
