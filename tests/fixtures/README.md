@@ -40,6 +40,8 @@ The test suite does not build them automatically.
 Run that script once after checking out the repository, or again whenever its pinned inputs change.
 Upstream OVMF only measures the SMBIOS table into RTMR0 from `edk2-stable202505` onward, so only the `upstream-edk2-202505` fixture sets `boot_config.smbios`; its `smbios_tables.bin` is committed since it isn't built by `tests/fetch_ovmf.sh`.
 
+The direct-boot kernel `tests/fixtures/direct-boot-kernel/vmlinuz` (Ubuntu's signed `vmlinuz-6.17.0-40-generic`) is downloaded by `tests/fetch_kernel.sh` from the pinned Ubuntu package and is not committed either; `tests/direct_boot_rtmr1.rs` checks its RTMR1 against independently verified digests.
+
 `acpi_tables.bin` and `expected.json` are the captured ground truth. They
 should change only when the underlying QEMU pin in `src/acpi.rs` changes, or
 when the fixture's `metadata.json` shape changes (in which case re-run
@@ -86,6 +88,7 @@ failing, that's the dumper drifting from real-TD behaviour.
 ```bash
 # One-time on a fresh checkout (needs jq; also builds the versioned upstream-edk2 fixtures via Docker):
 ./tests/fetch_ovmf.sh
+./tests/fetch_kernel.sh
 
 # When the QEMU pin or a fixture's metadata.json changes (needs jq + Docker):
 ./tests/regen_fixtures.sh
