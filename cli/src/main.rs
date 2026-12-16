@@ -53,6 +53,8 @@ struct Cli {
     distribution: Option<String>,
 
     /// Select or override the QEMU source-package version.
+    /// Must name the major and minor version (e.g. "10.2" or "1:10.2.1+ds-1ubuntu4");
+    /// a major version alone, such as "10", is rejected.
     /// Pins the version fetched and compiled in Docker for --create-acpi-tables.
     /// Pass "" to fetch the current main-archive tip.
     /// Determines kernel header patching: QEMU before 10.x patches the kernel header before measuring RTMR1.
@@ -219,7 +221,7 @@ impl PathResolver {
         direct_boot: bool,
         metadata_path: &'a Path,
         create_acpi_table: bool,
-        qemu_major: Option<u32>,
+        qemu_release: Option<(u32, u32)>,
         qemu_pkg: Option<QemuPkg<'a>>,
         ovmf_version: Option<(u16, u8)>,
     ) -> Machine<'a> {
@@ -244,7 +246,7 @@ impl PathResolver {
             .direct_boot(direct_boot)
             .metadata_path(metadata_path)
             .create_acpi_table(create_acpi_table)
-            .maybe_qemu_major(qemu_major)
+            .maybe_qemu_release(qemu_release)
             .maybe_qemu_pkg(qemu_pkg)
             .maybe_ovmf_version(ovmf_version)
             .build()
@@ -545,12 +547,12 @@ fn process_measurements(config: &Cli, image_config: &ImageConfig) -> Result<()> 
     let resolved_qemu_version =
         resolve_qemu_version_from_cli(config, direct_boot, resolve_qemu_archive_version)?;
 
-    // Parse the resolved QEMU version into the major version number that drives the kernel-patch decision at measurement time.
-    let qemu_major: Option<u32> = resolved_qemu_version
+    // Parse the resolved QEMU version into the (major, minor) release that drives the kernel-patch decision at measurement time.
+    let qemu_release: Option<(u32, u32)> = resolved_qemu_version
         .as_deref()
         .map(|ver| {
             parse_qemu_version(ver).ok_or_else(|| {
-                anyhow!("QEMU version '{ver}' is invalid; expected a package version like '1:10.2.1+ds-1ubuntu4'")
+                anyhow!("QEMU version '{ver}' is invalid; expected a major and minor version, like '10.2' or '1:10.2.1+ds-1ubuntu4'")
             })
         })
         .transpose()?;
@@ -572,7 +574,7 @@ fn process_measurements(config: &Cli, image_config: &ImageConfig) -> Result<()> 
         direct_boot,
         &config.metadata,
         create_acpi_table,
-        qemu_major,
+        qemu_release,
         qemu_pkg,
         ovmf_version,
     );
