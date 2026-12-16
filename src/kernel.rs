@@ -95,22 +95,22 @@ fn patch_kernel(
     Ok(kd)
 }
 
-/// QEMU releases before 10.x patch the kernel header during direct boot; 10.x and later do not.
-fn qemu_patches_kernel_header(qemu_major: u32) -> bool {
-    qemu_major < QEMU_NO_KERNEL_PATCH_VERSION
+/// QEMU releases before 10.0 patch the kernel header during direct boot; 10.0 and later do not.
+fn qemu_patches_kernel_header(qemu_release: (u32, u32)) -> bool {
+    qemu_release < QEMU_NO_KERNEL_PATCH_VERSION
 }
 
 /// Measures a QEMU-patched TDX kernel image from file paths (for direct boot).
-/// Optionally patches the kernel image based on the QEMU major version.
+/// Optionally patches the kernel image based on the QEMU release.
 fn maybe_patch_kernel(
     kernel_data: Vec<u8>,
     initrd_path: &str,
     mem_size: u64,
     acpi_data_size: u32,
-    qemu_major: u32,
+    qemu_release: (u32, u32),
 ) -> Result<Vec<u8>> {
-    // Check if the kernel needs to be patched based on the QEMU major version.
-    if !qemu_patches_kernel_header(qemu_major) {
+    // Check if the kernel needs to be patched based on the QEMU release.
+    if !qemu_patches_kernel_header(qemu_release) {
         return Ok(kernel_data);
     }
 
@@ -132,7 +132,7 @@ pub(crate) fn measure_rtmr1_direct(
     initrd_path: &str,
     mem_size: u64,
     acpi_data_size: u32,
-    qemu_major: u32,
+    qemu_release: (u32, u32),
 ) -> Result<Vec<u8>> {
     let kernel_data = fs::read(kernel_path).context("Failed to read kernel file")?;
 
@@ -141,7 +141,7 @@ pub(crate) fn measure_rtmr1_direct(
         initrd_path,
         mem_size,
         acpi_data_size,
-        qemu_major,
+        qemu_release,
     )?;
     let kernel_hash = authenticode_sha384_hash(&kd).context("Failed to compute kernel hash")?;
 
@@ -282,16 +282,18 @@ mod tests {
 
     #[test]
     fn qemu_patches_kernel_header_before_version_10() {
-        assert!(qemu_patches_kernel_header(9));
-        assert!(!qemu_patches_kernel_header(10));
-        assert!(!qemu_patches_kernel_header(11));
+        assert!(qemu_patches_kernel_header((9, 2)));
+        assert!(!qemu_patches_kernel_header((10, 0)));
+        assert!(!qemu_patches_kernel_header((10, 1)));
+        assert!(!qemu_patches_kernel_header((10, 2)));
+        assert!(!qemu_patches_kernel_header((11, 0)));
     }
 
     #[test]
     fn maybe_patch_kernel_skips_patch_for_qemu_10_and_later() {
         let kernel = vec![1u8, 2, 3, 4];
-        // qemu_major >= 10 returns the kernel unchanged without touching the initrd path.
-        let out = maybe_patch_kernel(kernel.clone(), "/nonexistent", 0, 0, 10).unwrap();
+        // QEMU 10.0 and later returns the kernel unchanged without touching the initrd path.
+        let out = maybe_patch_kernel(kernel.clone(), "/nonexistent", 0, 0, (10, 0)).unwrap();
         assert_eq!(out, kernel);
     }
 }

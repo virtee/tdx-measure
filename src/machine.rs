@@ -34,7 +34,7 @@ pub struct Machine<'a> {
     pub direct_boot: bool,
     pub metadata_path: &'a Path,
     pub create_acpi_table: bool,
-    pub qemu_major: Option<u32>,
+    pub qemu_release: Option<(u32, u32)>,
     pub qemu_pkg: Option<QemuPkg<'a>>,
     pub ovmf_version: Option<(u16, u8)>,
 }
@@ -62,8 +62,8 @@ impl Machine<'_> {
                 anyhow::anyhow!("OVMF version required for direct boot RTMR2 measurement")
             })?;
 
-            let qemu_major = self.qemu_major.ok_or_else(|| {
-                anyhow::anyhow!("QEMU major version required for direct boot RTMR1 measurement")
+            let qemu_release = self.qemu_release.ok_or_else(|| {
+                anyhow::anyhow!("QEMU version required for direct boot RTMR1 measurement")
             })?;
             (
                 kernel::measure_rtmr1_direct(
@@ -71,7 +71,7 @@ impl Machine<'_> {
                     initrd_path,
                     self.memory_size,
                     0x28000,
-                    qemu_major,
+                    qemu_release,
                 )?,
                 kernel::measure_rtmr2_direct(initrd_path, self.kernel_cmdline, ovmf_version)?,
             )
@@ -138,8 +138,8 @@ impl Machine<'_> {
                 anyhow::anyhow!("OVMF version required for direct boot RTMR2 measurement")
             })?;
 
-            let qemu_major = self.qemu_major.ok_or_else(|| {
-                anyhow::anyhow!("QEMU major version required for direct boot RTMR1 measurement")
+            let qemu_release = self.qemu_release.ok_or_else(|| {
+                anyhow::anyhow!("QEMU version required for direct boot RTMR1 measurement")
             })?;
             // WARN : Careful, when measuring the runtime only, we only compute the measurement for memory size > 0xb0000000
             (
@@ -148,7 +148,7 @@ impl Machine<'_> {
                     initrd_path,
                     0xb0000000,
                     0x28000,
-                    qemu_major,
+                    qemu_release,
                 )?,
                 kernel::measure_rtmr2_direct(initrd_path, self.kernel_cmdline, ovmf_version)?,
             )
@@ -193,7 +193,7 @@ mod tests {
     use super::*;
 
     /// A direct-boot `Machine` with no `firmware`/`acpi_tables` fixtures, since `measure_runtime` never reads them.
-    fn direct_boot_machine(qemu_major: Option<u32>) -> Machine<'static> {
+    fn direct_boot_machine(qemu_release: Option<(u32, u32)>) -> Machine<'static> {
         Machine::builder()
             .cpu_count(1)
             .memory_size(0)
@@ -210,16 +210,16 @@ mod tests {
             .kernel("kernel")
             .initrd("initrd")
             .ovmf_version((2025, 5))
-            .maybe_qemu_major(qemu_major)
+            .maybe_qemu_release(qemu_release)
             .build()
     }
 
     #[test]
-    fn measure_runtime_errors_without_qemu_major() {
+    fn measure_runtime_errors_without_qemu_release() {
         let err = direct_boot_machine(None).measure_runtime().unwrap_err();
         assert!(
             err.to_string()
-                .contains("QEMU major version required for direct boot RTMR1 measurement"),
+                .contains("QEMU version required for direct boot RTMR1 measurement"),
             "unexpected error: {err}",
         );
     }
