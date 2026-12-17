@@ -119,3 +119,41 @@ fn optional_qcow2_accepted_for_mrtd_rtmr0_and_rejected_for_rtmr1_rtmr2() {
         }
     }
 }
+
+/// `--distribution` selects the host's QEMU and OVMF, so it does not restrict indirect boot to Ubuntu 24.04 guests.
+/// The guest OS is checked in the disk image instead, which this measurement of MRTD and RTMR0 omits.
+#[test]
+fn indirect_boot_accepts_ubuntu_26_04_host_distribution() {
+    let dir = tempfile::tempdir().unwrap();
+    let platform_fixture = workspace_root().join("tests/fixtures/upstream-edk2-202505");
+    let bios = platform_fixture.join("OVMF-edk2-stable202505.fd");
+    let acpi_tables = workspace_root().join("tests/fixtures/q35-32vcpu-16g-tables/acpi_tables.bin");
+    let boot_order = dir.path().join("BootOrder.bin");
+    std::fs::write(&boot_order, []).unwrap();
+
+    let metadata_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        metadata_file.path(),
+        indirect_boot_metadata(&bios, &acpi_tables, &boot_order, dir.path(), None).to_string(),
+    )
+    .unwrap();
+
+    let out = Command::new(cli())
+        .arg(metadata_file.path())
+        .args([
+            "--measurements",
+            "mrtd,rtmr0",
+            "--distribution",
+            "ubuntu:26.04",
+            "--ovmf-version",
+            "edk2-stable202411",
+        ])
+        .output()
+        .expect("spawn tdx-measure");
+
+    assert!(
+        out.status.success(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

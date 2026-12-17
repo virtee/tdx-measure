@@ -296,6 +296,11 @@ The following examples illustrate the common invocation patterns:
 
 > **Supported distributions:** Ubuntu 24.04
 
+The guest OS must be Ubuntu 24.04, since later Ubuntu releases measure boot events that `tdx-measure` does not model yet.
+Whenever `qcow2` is given, `tdx-measure` checks the `/etc/os-release` of the disk image and rejects any other guest OS.
+The host distribution (`--distribution`) does not matter for this check.
+Earlier versions did not check the guest OS, so indirect-boot measurements with a `qcow2` that holds another guest OS now fail.
+
 #### Metadata
 
 Create `metadata.json` file with the below metadata:

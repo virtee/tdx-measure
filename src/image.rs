@@ -8,8 +8,43 @@ use crate::{
     measure_log, measure_sha384,
     util::{authenticode_sha384_hash, debug_print_log, read_file_data},
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::process::Command;
+
+/// Identifies the guest OS, see os-release(5).
+const OS_RELEASE_PATH: &str = "/etc/os-release";
+/// The `ID` and `VERSION_ID` of the only guest OS whose indirect boot tdx-measure models.
+/// Later Ubuntu releases measure boot events that tdx-measure does not model yet.
+const SUPPORTED_GUEST_OS: (&str, &str) = ("ubuntu", "24.04");
+
+/// Fails unless the disk image holds Ubuntu 24.04, the only guest OS whose indirect boot tdx-measure models.
+pub fn ensure_supported_guest_os(qcow2_path: &str) -> Result<()> {
+    let os_release = guestfish_download(qcow2_path, OS_RELEASE_PATH)
+        .with_context(|| format!("Failed to identify the guest OS in {qcow2_path}"))?;
+    ensure_supported_os_release(&String::from_utf8_lossy(&os_release))
+        .with_context(|| format!("Unsupported guest OS in {qcow2_path}"))
+}
+
+/// Fails unless `os_release`, the contents of an os-release(5) file, names the guest OS that indirect boot measurement supports.
+fn ensure_supported_os_release(os_release: &str) -> Result<()> {
+    let field = |key: &str| {
+        os_release.lines().find_map(|line| {
+            let value = line.trim().strip_prefix(key)?.strip_prefix('=')?;
+            Some(value.trim().trim_matches(['"', '\'']))
+        })
+    };
+    let id = field("ID").unwrap_or_default();
+    let version_id = field("VERSION_ID").unwrap_or_default();
+    let (supported_id, supported_version_id) = SUPPORTED_GUEST_OS;
+    ensure!(
+        id == supported_id && version_id == supported_version_id,
+        "Indirect boot measurement supports only Ubuntu {supported_version_id} guests, not {} \
+         (ID={id:?}, VERSION_ID={version_id:?}), since later Ubuntu releases measure boot events that tdx-measure \
+         does not model yet",
+        field("PRETTY_NAME").unwrap_or("an unidentified OS"),
+    );
+    Ok(())
+}
 
 /// Helper function to download a file using guestfish
 fn guestfish_download(qcow2_path: &str, source_path: &str) -> Result<Vec<u8>> {
@@ -262,6 +297,37 @@ pub fn measure_rtmr2_from_qcow2(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_ubuntu_24_04_guests_are_supported() {
+        // /usr/lib/os-release of the Ubuntu 24.04 cloud image release-20261017, to which /etc/os-release links.
+        let noble = "PRETTY_NAME=\"Ubuntu 24.04.5 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\n\
+                     VERSION=\"24.04.5 LTS (Noble Numbat)\"\nVERSION_CODENAME=noble\nID=ubuntu\nID_LIKE=debian\n\
+                     UBUNTU_CODENAME=noble\n";
+        ensure_supported_os_release(noble).unwrap();
+        ensure_supported_os_release("ID='ubuntu'\nVERSION_ID=24.04\n").unwrap();
+
+        let resolute = noble
+            .replace("24.04.5 LTS", "26.04 LTS")
+            .replace("\"24.04\"", "\"26.04\"");
+        let err = ensure_supported_os_release(&resolute).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("supports only Ubuntu 24.04 guests, not Ubuntu 26.04 LTS"),
+            "unexpected error: {err}"
+        );
+        for os_release in [
+            "ID=debian\nVERSION_ID=\"24.04\"\n",
+            "ID_LIKE=ubuntu\nVERSION_ID=\"24.04\"\n",
+            "ID=ubuntu\nVERSION=\"24.04.5 LTS (Noble Numbat)\"\n",
+            "",
+        ] {
+            assert!(
+                ensure_supported_os_release(os_release).is_err(),
+                "accepted {os_release:?}"
+            );
+        }
+    }
 
     #[test]
     fn indirect_boot_mok_read_errors_are_reported() {

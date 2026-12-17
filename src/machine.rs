@@ -204,6 +204,10 @@ impl Machine<'_> {
                     .context("Failed to measure MRTD")?;
             }
             if selection.rtmr0 {
+                self.ensure_ovmf_version_for_separator()
+                    .context("Failed to measure RTMR0")?;
+                // RTMR0 depends on the shim of the guest too, so check the guest OS whenever the disk image is given.
+                self.check_guest_os()?;
                 measurements.rtmr0 = tdvf.rtmr0(self).context("Failed to measure RTMR0")?;
             }
         }
@@ -217,6 +221,14 @@ impl Machine<'_> {
             .then(|| self.rtmr2_inputs())
             .transpose()
             .context("Failed to measure RTMR2")?;
+        // Unless RTMR0 already did, check the guest OS before RTMR1 and RTMR2 read the boot files from the disk image.
+        if !selection.rtmr0 && (rtmr1_inputs.is_some() || rtmr2_inputs.is_some()) {
+            if rtmr1_inputs.is_some() {
+                self.ensure_ovmf_version_for_separator()
+                    .context("Failed to measure RTMR1")?;
+            }
+            self.check_guest_os()?;
+        }
         if let Some(inputs) = rtmr1_inputs {
             measurements.rtmr1 = inputs
                 .measure(self.ovmf_version)
@@ -238,7 +250,10 @@ impl Machine<'_> {
     /// Computes RTMR0 by reading and parsing the configured firmware once.
     /// Requires an OVMF version to determine boot-services separator placement.
     pub fn measure_rtmr0(&self) -> Result<Vec<u8>> {
-        self.tdvf()?.rtmr0(self).context("Failed to compute RTMR0")
+        let tdvf = self.tdvf()?;
+        self.ensure_ovmf_version_for_separator()?;
+        self.check_guest_os()?;
+        tdvf.rtmr0(self).context("Failed to compute RTMR0")
     }
 
     /// Computes RTMR1 for the configured boot mode.
@@ -246,12 +261,17 @@ impl Machine<'_> {
     /// Direct boot with QEMU 10.0 or 10.1 requires the OVMF version to select the measured kernel.
     /// For a patched direct-boot kernel, supplying an initrd requires `memory_size` to calculate its placement address.
     pub fn measure_rtmr1(&self) -> Result<Vec<u8>> {
-        self.rtmr1_inputs()?.measure(self.ovmf_version)
+        let inputs = self.rtmr1_inputs()?;
+        self.ensure_ovmf_version_for_separator()?;
+        self.check_guest_os()?;
+        inputs.measure(self.ovmf_version)
     }
 
     /// Computes RTMR2 for the configured boot mode.
     pub fn measure_rtmr2(&self) -> Result<Vec<u8>> {
-        self.rtmr2_inputs()?.measure()
+        let inputs = self.rtmr2_inputs()?;
+        self.check_guest_os()?;
+        inputs.measure()
     }
 
     fn tdvf(&self) -> Result<Tdvf> {
@@ -327,6 +347,21 @@ impl Machine<'_> {
                     mok_list_x: mok_list_x_path,
                 })
             }
+        }
+    }
+
+    /// Fails if the OVMF version is missing, so that RTMR0 and RTMR1 report it before the disk image is probed for the guest OS.
+    fn ensure_ovmf_version_for_separator(&self) -> Result<()> {
+        ovmf_measures_separator_in_rtmr0(self.ovmf_version).map(drop)
+    }
+
+    /// Fails unless the disk image of indirect boot, when given, holds a supported guest OS.
+    fn check_guest_os(&self) -> Result<()> {
+        match self.qcow2.filter(|path| !path.is_empty()) {
+            Some(qcow2_path) if self.boot_mode.is_indirect() => {
+                image::ensure_supported_guest_os(qcow2_path)
+            }
+            _ => Ok(()),
         }
     }
 }

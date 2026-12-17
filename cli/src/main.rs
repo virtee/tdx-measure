@@ -723,6 +723,15 @@ fn validate_rtmr0_inputs(
                     kind: RequirementKind::Directory,
                 },
             ]);
+
+            // RTMR0 checks the guest OS in a given disk image, so the image must be readable.
+            if let Some(qcow2) = paths.qcow2.as_deref().filter(|path| !path.is_empty()) {
+                inputs.push(InputRequirement {
+                    field: "indirect.qcow2",
+                    value: Some(qcow2),
+                    kind: RequirementKind::File,
+                });
+            }
         }
     }
     validate_requirements("RTMR0", &inputs, error_msgs);
@@ -3406,6 +3415,46 @@ mod tests {
                 assert!(!error.contains("provide in metadata.json"), "{error}");
             }
         }
+    }
+
+    #[test]
+    fn indirect_rtmr0_checks_a_given_disk_image() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let missing = directory.join("missing.qcow2");
+        let flags = [
+            "--measurements",
+            "rtmr0",
+            "--ovmf-version",
+            "edk2-stable202411",
+        ];
+        let metadata = |qcow2: Option<&Path>| {
+            let mut metadata = serde_json::json!({
+                "boot_config": {"bios": file, "memory": "2G", "acpi_tables": file,
+                    "boot_order": file, "path_boot_xxxx": directory},
+                "indirect": {}
+            });
+            if let Some(qcow2) = qcow2 {
+                metadata["indirect"]["qcow2"] = serde_json::json!(qcow2);
+            }
+            metadata
+        };
+
+        // RTMR0 reads the guest OS from a given disk image, so a missing one is reported upfront.
+        let error = validate_metadata(metadata(Some(&missing)), &flags)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "Error calculating RTMR0: file does not exist: indirect.qcow2 ({})",
+                missing.display()
+            )
+        );
+
+        // Without a disk image, there is no guest OS to check.
+        validate_metadata(metadata(None), &flags).unwrap();
+        validate_metadata(metadata(Some(Path::new(""))), &flags).unwrap();
     }
 
     #[test]
