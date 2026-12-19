@@ -108,3 +108,15 @@ fn invalid_qemu_version_is_rejected() {
         "stderr missing rejection message: {stderr}",
     );
 }
+
+/// A major-only `--qemu-version` is rejected: the kernel-header decision needs the minor version.
+#[test]
+fn major_only_qemu_version_is_rejected() {
+    let out = run_full(&["--qemu-version", "10"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "expected failure, got success");
+    assert!(
+        stderr.contains("expected a major and minor version"),
+        "stderr missing rejection message: {stderr}",
+    );
+}

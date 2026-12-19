@@ -39,14 +39,46 @@ pub const OVMF_SMBIOS_VERSION: (u16, u8) = (2025, 5);
 /// The upstream release that changed initrd command-line ordering.
 pub const OVMF_INITRD_PREFIX_VERSION: (u16, u8) = (2025, 8);
 
-/// The QEMU major version that stopped patching the kernel header during direct boot.
-pub const QEMU_NO_KERNEL_PATCH_VERSION: u32 = 10;
+/// The QEMU release (major, minor) that exposes an unpatched copy of the kernel during direct boot.
+///
+/// QEMU 10.0 exposes the unpatched copy as the fw_cfg file `etc/boot/kernel` (qemu f2594d928444, "x86/loader: expose unpatched kernel").
+/// The kernel image read from predefined `fw_cfg` entries rather than from the named file `etc/boot/kernel` still carries QEMU's setup-header patch for Intel TDX guests in releases before [`QEMU_NO_CGS_KERNEL_PATCH_VERSION`].
+/// Which of the two OVMF measures depends on [`OVMF_NAMED_BLOBS_VERSION`].
+pub const QEMU_UNPATCHED_KERNEL_COPY_VERSION: (u32, u32) = (10, 0);
 
-/// Parses a QEMU package version string into its major version number.
-pub fn parse_qemu_version(version: &str) -> Option<u32> {
+/// The QEMU release (major, minor) that stops patching the kernel image supplied through predefined `fw_cfg` entries for all confidential guests, including Intel TDX guests (qemu a7542a38f399, "x86/loader: Don't update kernel header for CoCo VMs", first in v10.2.0).
+/// Before this release, QEMU skipped the patch only for AMD SEV guests.
+pub const QEMU_NO_CGS_KERNEL_PATCH_VERSION: (u32, u32) = (10, 2);
+
+/// The upstream OVMF release that prefers to load the kernel from QEMU's `etc/boot/*` named files rather than from predefined `fw_cfg` entries.
+/// EDK II commit `20df7c42bd44` ("OvmfPkg/QemuKernelLoaderFsDxe: add support for named blobs") first shipped in `edk2-stable202502`.
+pub const OVMF_NAMED_BLOBS_VERSION: (u16, u8) = (2025, 2);
+
+/// Parses a QEMU package version string into its (major, minor) release.
+///
+/// Both components are required: QEMU's direct-boot behaviour can change in a minor release.
+pub fn parse_qemu_version(version: &str) -> Option<(u32, u32)> {
     // Strip a Debian epoch prefix (e.g. "1:10.2.1+ds-1ubuntu4" -> "10.2.1+ds-1ubuntu4").
-    let ver = version.split(':').next_back().unwrap_or(version);
-    ver.split('.').next()?.parse().ok()
+    // The epoch must be a non-empty run of digits.
+    let ver = match version.split_once(':') {
+        Some((epoch, release)) => {
+            if epoch.is_empty() || !epoch.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            release
+        }
+        None => version,
+    };
+    let mut parts = ver.split('.');
+    let major = parts.next()?.parse().ok()?;
+    // The minor component ends at its first non-digit (e.g. "2+ds-1ubuntu4" in "10.2+ds-1ubuntu4").
+    let minor = parts
+        .next()?
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    Some((major, minor))
 }
 
 /// Package metadata for a single supported distribution.
@@ -502,21 +534,41 @@ mod tests {
     fn parses_qemu_versions_with_epoch() {
         assert_eq!(
             parse_qemu_version("1:9.2.1+ds-1ubuntu4+tdx2.0~ppa2"),
-            Some(9)
+            Some((9, 2))
         );
-        assert_eq!(parse_qemu_version("1:10.2.1+ds-1ubuntu4"), Some(10));
+        assert_eq!(parse_qemu_version("1:10.2.1+ds-1ubuntu4"), Some((10, 2)));
+        assert_eq!(parse_qemu_version("1:10.1.0+ds-5ubuntu2.6"), Some((10, 1)));
     }
 
     #[test]
     fn parses_plain_qemu_versions() {
-        assert_eq!(parse_qemu_version("9.2.1"), Some(9));
-        assert_eq!(parse_qemu_version("10.0"), Some(10));
+        assert_eq!(parse_qemu_version("9.2.1"), Some((9, 2)));
+        assert_eq!(parse_qemu_version("10.0"), Some((10, 0)));
+        assert_eq!(parse_qemu_version("10.10.0"), Some((10, 10)));
+    }
+
+    #[test]
+    fn parses_qemu_package_versions_without_epoch() {
+        // The minor component ends at the first non-digit of a Debian package version.
+        assert_eq!(parse_qemu_version("10.2+ds-1ubuntu4"), Some((10, 2)));
+        assert_eq!(parse_qemu_version("10.1.0+ds-5ubuntu2.6"), Some((10, 1)));
+    }
+
+    #[test]
+    fn rejects_qemu_versions_with_invalid_epochs() {
+        for version in [":10.2", "garbage:10.2", "+1:10.2", "1:2:10.2"] {
+            assert_eq!(parse_qemu_version(version), None, "accepted {version}");
+        }
     }
 
     #[test]
     fn rejects_unparseable_qemu_versions() {
         assert_eq!(parse_qemu_version("unknown"), None);
         assert_eq!(parse_qemu_version(""), None);
+        // A major version alone does not say which minor release's behaviour applies.
+        assert_eq!(parse_qemu_version("10"), None);
+        assert_eq!(parse_qemu_version("1:10"), None);
+        assert_eq!(parse_qemu_version("10.x"), None);
     }
 
     #[test]

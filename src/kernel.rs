@@ -5,7 +5,7 @@
  */
 use crate::{
     measure_log, measure_sha384, util::authenticode_sha384_hash, util::debug_print_log,
-    QEMU_NO_KERNEL_PATCH_VERSION,
+    OVMF_NAMED_BLOBS_VERSION, QEMU_NO_CGS_KERNEL_PATCH_VERSION, QEMU_UNPATCHED_KERNEL_COPY_VERSION,
 };
 use anyhow::{bail, Context, Result};
 use fs_err as fs;
@@ -95,22 +95,29 @@ fn patch_kernel(
     Ok(kd)
 }
 
-/// QEMU releases before 10.x patch the kernel header during direct boot; 10.x and later do not.
-fn qemu_patches_kernel_header(qemu_major: u32) -> bool {
-    qemu_major < QEMU_NO_KERNEL_PATCH_VERSION
+/// Whether the kernel OVMF measures carries QEMU's header patch.
+///
+/// QEMU 10.0 and later expose an unpatched copy as `etc/boot/kernel`, but only OVMF versions that support named `fw_cfg` files (upstream 2025.02 and later) load that file.
+/// Older OVMF releases read the kernel from predefined `fw_cfg` entries, and QEMU releases before 10.2 patch that image for Intel TDX guests.
+fn measured_kernel_is_patched(qemu_release: (u32, u32), ovmf_version: (u16, u8)) -> bool {
+    if qemu_release < QEMU_UNPATCHED_KERNEL_COPY_VERSION {
+        return true;
+    }
+    qemu_release < QEMU_NO_CGS_KERNEL_PATCH_VERSION && ovmf_version < OVMF_NAMED_BLOBS_VERSION
 }
 
 /// Measures a QEMU-patched TDX kernel image from file paths (for direct boot).
-/// Optionally patches the kernel image based on the QEMU major version.
+/// Optionally patches the kernel image based on the QEMU release and the OVMF version.
 fn maybe_patch_kernel(
     kernel_data: Vec<u8>,
     initrd_path: &str,
     mem_size: u64,
     acpi_data_size: u32,
-    qemu_major: u32,
+    qemu_release: (u32, u32),
+    ovmf_version: (u16, u8),
 ) -> Result<Vec<u8>> {
-    // Check if the kernel needs to be patched based on the QEMU major version.
-    if !qemu_patches_kernel_header(qemu_major) {
+    // Leave the kernel unchanged when OVMF would measure an image without QEMU's setup-header patch.
+    if !measured_kernel_is_patched(qemu_release, ovmf_version) {
         return Ok(kernel_data);
     }
 
@@ -132,7 +139,8 @@ pub(crate) fn measure_rtmr1_direct(
     initrd_path: &str,
     mem_size: u64,
     acpi_data_size: u32,
-    qemu_major: u32,
+    qemu_release: (u32, u32),
+    ovmf_version: (u16, u8),
 ) -> Result<Vec<u8>> {
     let kernel_data = fs::read(kernel_path).context("Failed to read kernel file")?;
 
@@ -141,7 +149,8 @@ pub(crate) fn measure_rtmr1_direct(
         initrd_path,
         mem_size,
         acpi_data_size,
-        qemu_major,
+        qemu_release,
+        ovmf_version,
     )?;
     let kernel_hash = authenticode_sha384_hash(&kd).context("Failed to compute kernel hash")?;
 
@@ -199,6 +208,13 @@ mod tests {
         let mut f = NamedTempFile::new().unwrap();
         f.write_all(content).unwrap();
         f
+    }
+
+    /// A kernel image whose setup header announces boot protocol 2.12, so QEMU's patch writes into it.
+    fn protocol_2_12_kernel() -> Vec<u8> {
+        let mut kernel = vec![0u8; 0x1000];
+        kernel[0x206..0x208].copy_from_slice(&0x020c_u16.to_le_bytes());
+        kernel
     }
 
     // The threshold is (2025, 8); 2025.02/2025.05 must still append, 2025.08+ must prefix.
@@ -281,17 +297,76 @@ mod tests {
     }
 
     #[test]
-    fn qemu_patches_kernel_header_before_version_10() {
-        assert!(qemu_patches_kernel_header(9));
-        assert!(!qemu_patches_kernel_header(10));
-        assert!(!qemu_patches_kernel_header(11));
+    fn measured_kernel_patch_policy_matches_qemu_and_ovmf_boundaries() {
+        // Before QEMU 10.0, OVMF measures the patched kernel because QEMU exposes it only through predefined fw_cfg entries.
+        // With QEMU 10.0 and 10.1, OVMF 2025.02 and later prefer the unpatched etc/boot/kernel file, while older OVMF measures the patched image from predefined fw_cfg entries.
+        // From QEMU 10.2 onward, the kernel image from predefined fw_cfg entries is also unpatched for Intel TDX guests.
+        let cases = [
+            ((9, 2), (2024, 11), true),
+            ((9, 2), (2025, 2), true),
+            ((9, 2), (2025, 11), true),
+            ((10, 0), (2024, 11), true),
+            ((10, 0), (2025, 2), false),
+            ((10, 0), (2025, 11), false),
+            ((10, 1), (2024, 11), true),
+            ((10, 1), (2025, 2), false),
+            ((10, 1), (2025, 11), false),
+            ((10, 2), (2024, 11), false),
+            ((10, 2), (2025, 2), false),
+            ((10, 2), (2025, 11), false),
+            ((11, 0), (2024, 11), false),
+            ((11, 0), (2025, 2), false),
+            ((11, 0), (2025, 11), false),
+        ];
+
+        for (qemu_release, ovmf_version, expected_patched) in cases {
+            assert_eq!(
+                measured_kernel_is_patched(qemu_release, ovmf_version),
+                expected_patched,
+                "unexpected patch decision for QEMU {qemu_release:?} and OVMF {ovmf_version:?}"
+            );
+        }
     }
 
     #[test]
-    fn maybe_patch_kernel_skips_patch_for_qemu_10_and_later() {
+    fn maybe_patch_kernel_skips_patch_for_qemu_10_and_ovmf_2025_02_and_later() {
         let kernel = vec![1u8, 2, 3, 4];
-        // qemu_major >= 10 returns the kernel unchanged without touching the initrd path.
-        let out = maybe_patch_kernel(kernel.clone(), "/nonexistent", 0, 0, 10).unwrap();
+        // With QEMU 10.0 and OVMF 2025.02, the kernel is returned unchanged without touching the initrd path.
+        let out =
+            maybe_patch_kernel(kernel.clone(), "/nonexistent", 0, 0, (10, 0), (2025, 2)).unwrap();
         assert_eq!(out, kernel);
+    }
+
+    #[test]
+    fn maybe_patch_kernel_differs_between_qemu_10_1_and_10_2_with_ovmf_before_2025_02() {
+        let initrd = write_temp_initrd(&[0u8; 4096]);
+        let initrd_path = initrd.path().to_str().unwrap();
+        let kernel = protocol_2_12_kernel();
+        let ovmf = (2024, 11);
+
+        let on_10_1 = maybe_patch_kernel(
+            kernel.clone(),
+            initrd_path,
+            0x8000_0000,
+            0x28000,
+            (10, 1),
+            ovmf,
+        )
+        .unwrap();
+        let on_10_2 = maybe_patch_kernel(
+            kernel.clone(),
+            initrd_path,
+            0x8000_0000,
+            0x28000,
+            (10, 2),
+            ovmf,
+        )
+        .unwrap();
+
+        // QEMU 10.1 patches the header (type_of_loader = Qemu v0, the initrd's size), 10.2 does not.
+        assert_eq!(on_10_1[0x210], 0xb0);
+        assert_eq!(on_10_1[0x21C..0x220], 4096_u32.to_le_bytes());
+        assert_eq!(on_10_2, kernel);
+        assert_ne!(on_10_1, on_10_2);
     }
 }
