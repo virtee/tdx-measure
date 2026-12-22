@@ -36,6 +36,15 @@ struct TdvfSection {
     attributes: u32,
 }
 
+/// The order in which the host adds the pages of a TDVF section to the TD and extends them into MRTD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageAddOrder {
+    /// Add all pages of a section before extending any of them, as the KVM of the TDX 1.0 host stack does.
+    TwoPass,
+    /// Extend each page right after adding it, as upstream KVM does.
+    SinglePass,
+}
+
 #[derive(Debug)]
 pub(crate) struct Tdvf {
     fw: Vec<u8>,
@@ -101,6 +110,21 @@ pub(crate) fn ovmf_measures_separator_in_rtmr0(ovmf_version: Option<(u16, u8)>) 
     let version = ovmf_version
         .context("OVMF version is required to determine boot-services separator placement")?;
     Ok(version < crate::OVMF_BOOT_SERVICES_SEPARATOR_RTMR1_VERSION)
+}
+
+/// The host decides in which order the pages of a TDVF section are added to the TD and extended into MRTD, and the OVMF version tells which host the firmware runs on.
+/// OVMF releases before upstream 2024.11 booted only on the TDX 1.0 host stack in our tests, which adds all pages of a section before extending them.
+/// Later releases run on upstream KVM, which extends each page right after adding it.
+/// A missing version is an error because assuming either order can produce a digest that does not match the guest's attestation report.
+pub(crate) fn page_add_order(ovmf_version: Option<(u16, u8)>) -> Result<PageAddOrder> {
+    let version = ovmf_version.context(
+        "OVMF version is required to determine the order in which the host added the TDVF pages",
+    )?;
+    Ok(if version < crate::OVMF_SINGLE_PASS_PAGE_ADD_VERSION {
+        PageAddOrder::TwoPass
+    } else {
+        PageAddOrder::SinglePass
+    })
 }
 
 /// OVMF releases before upstream 2025.05 register one boot entry, while 2025.05 and later register two.
@@ -314,7 +338,8 @@ impl Tdvf {
         Ok(Tdvf { fw, sections })
     }
 
-    pub fn mrtd(&self) -> Result<Vec<u8>> {
+    /// Computes MRTD from the TDVF sections, adding and extending their pages in the given order.
+    pub fn mrtd(&self, order: PageAddOrder) -> Result<Vec<u8>> {
         let mut h = Sha384::new();
 
         let mem_page_add = |h: &mut Sha384, s: &TdvfSection, page: u64| {
@@ -347,10 +372,21 @@ impl Tdvf {
 
         for s in &self.sections {
             let num_pages = s.memory_data_size / PAGE_SIZE;
-
-            for page in 0..num_pages {
-                mem_page_add(&mut h, s, page);
-                mr_extend(&mut h, s, page);
+            match order {
+                PageAddOrder::TwoPass => {
+                    for page in 0..num_pages {
+                        mem_page_add(&mut h, s, page);
+                    }
+                    for page in 0..num_pages {
+                        mr_extend(&mut h, s, page);
+                    }
+                }
+                PageAddOrder::SinglePass => {
+                    for page in 0..num_pages {
+                        mem_page_add(&mut h, s, page);
+                        mr_extend(&mut h, s, page);
+                    }
+                }
             }
         }
         Ok(h.finalize().to_vec())
@@ -583,7 +619,90 @@ mod tests {
     fn zero_section_firmware_measures_empty_mrtd() {
         let tdvf = Tdvf::parse(zero_section_firmware()).unwrap();
         assert!(tdvf.sections.is_empty());
-        assert_eq!(tdvf.mrtd().unwrap(), Sha384::digest([]).to_vec());
+        assert_eq!(
+            tdvf.mrtd(PageAddOrder::SinglePass).unwrap(),
+            Sha384::digest([]).to_vec()
+        );
+    }
+
+    #[test]
+    fn page_add_order_follows_the_ovmf_version() {
+        assert_eq!(
+            page_add_order(Some((2024, 2))).unwrap(),
+            PageAddOrder::TwoPass
+        );
+        assert_eq!(
+            page_add_order(Some((2024, 8))).unwrap(),
+            PageAddOrder::TwoPass
+        );
+        assert_eq!(
+            page_add_order(Some((2024, 11))).unwrap(),
+            PageAddOrder::SinglePass
+        );
+        assert_eq!(
+            page_add_order(Some((2025, 2))).unwrap(),
+            PageAddOrder::SinglePass
+        );
+        let err = page_add_order(None).unwrap_err();
+        assert!(
+            err.to_string().contains("OVMF version is required"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn page_add_order_selects_when_pages_are_extended() {
+        // One measured section of two pages, each filled with a different byte.
+        let fw = [
+            vec![0x11; PAGE_SIZE as usize],
+            vec![0x22; PAGE_SIZE as usize],
+        ]
+        .concat();
+        let tdvf = Tdvf {
+            fw: fw.clone(),
+            sections: vec![TdvfSection {
+                data_offset: 0,
+                raw_data_size: 2 * PAGE_SIZE as u32,
+                memory_address: 0x10000,
+                memory_data_size: 2 * PAGE_SIZE,
+                sec_type: 0,
+                attributes: ATTRIBUTE_MR_EXTEND,
+            }],
+        };
+
+        // Write out the TDH.MEM.PAGE.ADD and TDH.MR.EXTEND records of one page as the TDX module hashes them.
+        let page_add = |page: usize| {
+            let mut record = [0u8; 128];
+            record[..12].copy_from_slice(b"MEM.PAGE.ADD");
+            record[16..24].copy_from_slice(&(0x10000 + page as u64 * PAGE_SIZE).to_le_bytes());
+            record.to_vec()
+        };
+        let extend = |page: usize| {
+            let mut records = Vec::new();
+            for chunk in 0..PAGE_SIZE as usize / MR_EXTEND_GRANULARITY {
+                let offset = page * PAGE_SIZE as usize + chunk * MR_EXTEND_GRANULARITY;
+                let mut record = [0u8; 128];
+                record[..9].copy_from_slice(b"MR.EXTEND");
+                record[16..24].copy_from_slice(&(0x10000 + offset as u64).to_le_bytes());
+                records.extend_from_slice(&record);
+                records.extend_from_slice(&fw[offset..offset + MR_EXTEND_GRANULARITY]);
+            }
+            records
+        };
+
+        // Upstream KVM extends each page right after adding it.
+        let single_pass = [page_add(0), extend(0), page_add(1), extend(1)].concat();
+        assert_eq!(
+            tdvf.mrtd(PageAddOrder::SinglePass).unwrap(),
+            Sha384::digest(single_pass).to_vec()
+        );
+
+        // The KVM of the TDX 1.0 host stack adds both pages before extending them.
+        let two_pass = [page_add(0), page_add(1), extend(0), extend(1)].concat();
+        assert_eq!(
+            tdvf.mrtd(PageAddOrder::TwoPass).unwrap(),
+            Sha384::digest(two_pass).to_vec()
+        );
     }
 
     fn dummy_machine(ovmf_version: Option<&str>) -> Machine<'static> {

@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 use crate::docker::QemuPkg;
-use crate::tdvf::{ovmf_measures_separator_in_rtmr0, Tdvf};
+use crate::tdvf::{ovmf_measures_separator_in_rtmr0, page_add_order, Tdvf};
 use crate::{image, kernel, TdxMeasurements};
 use anyhow::{Context, Result};
 use fs_err as fs;
@@ -199,7 +199,9 @@ impl Machine<'_> {
         } {
             let tdvf = self.tdvf().context(context)?;
             if selection.mrtd {
-                measurements.mrtd = tdvf.mrtd().context("Failed to measure MRTD")?;
+                measurements.mrtd = page_add_order(self.ovmf_version)
+                    .and_then(|order| tdvf.mrtd(order))
+                    .context("Failed to measure MRTD")?;
             }
             if selection.rtmr0 {
                 measurements.rtmr0 = tdvf.rtmr0(self).context("Failed to measure RTMR0")?;
@@ -227,8 +229,10 @@ impl Machine<'_> {
     }
 
     /// Computes MRTD by reading and parsing the configured firmware once.
+    /// Requires an OVMF version to determine the order in which the host added the TDVF pages.
     pub fn measure_mrtd(&self) -> Result<Vec<u8>> {
-        self.tdvf()?.mrtd().context("Failed to compute MRTD")
+        let order = page_add_order(self.ovmf_version)?;
+        self.tdvf()?.mrtd(order).context("Failed to compute MRTD")
     }
 
     /// Computes RTMR0 by reading and parsing the configured firmware once.

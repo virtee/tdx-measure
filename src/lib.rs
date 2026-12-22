@@ -35,6 +35,10 @@ mod pe_kernel;
 /// The upstream release that moved the boot-services separator from RTMR0 to RTMR1.
 pub const OVMF_BOOT_SERVICES_SEPARATOR_RTMR1_VERSION: (u16, u8) = (2024, 11);
 
+/// The first upstream release whose MRTD tdx-measure computes with the page order of upstream KVM, which extends each TDVF page into MRTD right after adding it.
+/// Earlier TDVF booted only on the TDX 1.0 host stack in our tests, and its KVM adds all pages of a TDVF section before extending them.
+pub const OVMF_SINGLE_PASS_PAGE_ADD_VERSION: (u16, u8) = (2024, 11);
+
 /// The upstream release that introduced the second direct-boot Boot#### event.
 pub const OVMF_BOOT_EVENTS_VERSION: (u16, u8) = (2025, 5);
 

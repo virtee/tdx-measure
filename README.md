@@ -48,6 +48,10 @@ This project is a fork of dstack-mr from the [Dstack-TEE/dstack](https://github.
   -V, --version                             Print version
 ```
 
+MRTD depends on the order in which the host adds the pages of each TDVF section to the TD and extends them into MRTD, so tdx-measure derives that order from the OVMF version.
+In our tests, upstream OVMF before 2024.11 booted only on the TDX 1.0 host stack (Ubuntu 24.04 with the packages from Canonical's `ppa:kobuk-team/tdx-release`), whose KVM adds all pages of a section before extending them, so tdx-measure uses that order for those releases.
+For later releases, it follows upstream KVM, which extends each page right after adding it.
+
 `--measurements`, `--platform-only`, and `--runtime-only` are mutually exclusive.
 With no selector, all four measurements are calculated.
 `--platform-only` is equivalent to `--measurements mrtd,rtmr0`, and `--runtime-only` is equivalent to `--measurements rtmr1,rtmr2`.
@@ -55,7 +59,7 @@ Text and JSON output contain only the selected measurements.
 The CLI writes diagnostics and transcript notices to stderr so that `--json` produces a single JSON object on stdout.
 
 ```sh
-tdx-measure metadata.json --measurements mrtd --json
+tdx-measure metadata.json --measurements mrtd --ovmf-version edk2-stable202505 --json
 tdx-measure metadata.json --measurements rtmr2 --ovmf-version edk2-stable202505
 tdx-measure metadata.json --measurements mrtd,rtmr2 --distribution ubuntu:25.04
 ```
@@ -67,7 +71,7 @@ Metadata fields that none of the selected measurements use may be omitted.
 
 | Measurement | Required metadata | Version requirements |
 | --- | --- | --- |
-| MRTD | <ul><li>Direct and indirect boot: <code>boot_config.bios</code></li></ul> | <ul><li>Direct and indirect boot: no version flag required</li></ul> |
+| MRTD | <ul><li>Direct and indirect boot: <code>boot_config.bios</code></li></ul> | <ul><li>Direct and indirect boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li></ul> |
 | RTMR0 | <ul><li>Direct and indirect boot: <code>boot_config.bios</code>, <code>boot_config.memory</code>, <code>boot_config.acpi_tables</code>, plus <code>boot_config.smbios</code> for OVMF 2025.05 or later</li><li>Indirect boot also needs: <code>boot_config.boot_order</code>, <code>boot_config.path_boot_xxxx</code></li></ul> | <ul><li>Direct and indirect boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li></ul> |
 | RTMR1 | <ul><li>Direct boot: <code>direct.kernel</code>; optional <code>direct.initrd</code> (when supplied and OVMF measures a patched kernel, also set <code>boot_config.memory</code> to the guest's configured RAM size)</li><li>Indirect boot: <code>indirect.qcow2</code></li></ul> | <ul><li>Direct and indirect boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li><li>Direct boot also needs: QEMU version (via <code>--distribution</code> or <code>--qemu-version</code>)</li></ul> |
 | RTMR2 | <ul><li>Direct boot: <code>direct</code> section (may be empty); optional <code>direct.initrd</code> and <code>direct.cmdline</code> (defaults to an empty command line)</li><li>Indirect boot: <code>indirect.qcow2</code>, nonempty <code>indirect.cmdline</code> (including a <code>BOOT_IMAGE</code> entry that identifies the kernel version), <code>indirect.mok_list</code>, <code>indirect.mok_list_trusted</code>, <code>indirect.mok_list_x</code></li></ul> | <ul><li>Direct boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li><li>Indirect boot: no version flag required</li></ul> |

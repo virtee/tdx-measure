@@ -79,7 +79,8 @@ struct Cli {
     /// Select or override the OVMF version (accepted: edk2-stableYYYYMM or YYYY.MM-N[ubuntuN[.N]][+SUFFIX]).
     /// Only these OVMF package version patterns are supported, not the general Debian version grammar, so for example 2024.02-3.1 is rejected.
     /// Boot-services separator: upstream OVMF before 2024.11 measures it into RTMR0; upstream OVMF starting with 2024.11 measures it into RTMR1.
-    /// RTMR0 and RTMR1 require an explicit OVMF version or a distribution default in either boot mode.
+    /// MRTD page order: upstream OVMF before 2024.11 runs on the TDX 1.0 host stack, which adds all pages of a TDVF section before extending them; later releases run on upstream KVM, which extends each page right after adding it.
+    /// MRTD, RTMR0 and RTMR1 require an explicit OVMF version or a distribution default in either boot mode.
     /// Boot#### entries: upstream OVMF 2025.05 and later measure two EV_EFI_VARIABLE_BOOT events into RTMR0.
     /// fw_cfg measurement: upstream OVMF 2025.05 and later add EV_PLATFORM_CONFIG_FLAGS events for FW_CFG.BootMenu and FW_CFG.bootorder into RTMR0.
     /// SMBIOS measurement: upstream OVMF 2025.05 and later add EV_EFI_HANDOFF_TABLES for the SMBIOS table into RTMR0.
@@ -1015,6 +1016,14 @@ fn prepare_measurement_inputs<'a>(
     if ovmf_version.is_none() && boot_mode.is_direct() && selection.rtmr2 {
         return Err(anyhow!(
             "--distribution or --ovmf-version is required for direct boot measurement. \
+             Supported distributions: {}",
+            SUPPORTED_DISTRIBUTIONS.join(", ")
+        ));
+    }
+    // MRTD needs the OVMF version to choose the order in which the host added the TDVF pages.
+    if ovmf_version.is_none() && selection.mrtd {
+        return Err(anyhow!(
+            "--distribution or --ovmf-version is required to calculate MRTD because OVMF version determines the order in which the host added the TDVF pages. \
              Supported distributions: {}",
             SUPPORTED_DISTRIBUTIONS.join(", ")
         ));
@@ -2940,7 +2949,12 @@ mod tests {
         for (metadata, flags, boot_mode) in [
             (
                 serde_json::json!({"boot_config": {"bios": file}}),
-                vec!["--measurements", "mrtd"],
+                vec![
+                    "--measurements",
+                    "mrtd",
+                    "--ovmf-version",
+                    "edk2-stable202411",
+                ],
                 BootMode::Direct,
             ),
             (
@@ -3200,7 +3214,14 @@ mod tests {
         ] {
             with_prepared_inputs(
                 serde_json::json!({"boot_config": {"bios": file}, (metadata): {}}),
-                &["--measurements", "mrtd", "--boot-mode", value],
+                &[
+                    "--measurements",
+                    "mrtd",
+                    "--boot-mode",
+                    value,
+                    "--ovmf-version",
+                    "edk2-stable202411",
+                ],
                 |inputs| assert_eq!(inputs.boot_mode, expected),
             )
             .unwrap();
@@ -3494,6 +3515,7 @@ mod tests {
             let mut metadata = serde_json::json!({});
             if expect_mrtd {
                 metadata["boot_config"] = serde_json::json!({"bios": firmware});
+                config.ovmf_version = Some("edk2-stable202502".to_string());
             }
             if expect_rtmr2 {
                 metadata["direct"] = serde_json::json!({"initrd": initrd});

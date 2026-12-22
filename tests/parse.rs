@@ -437,14 +437,17 @@ fn measure_selected_mrtd_and_rtmr1_matches_individual_digests() {
     assert!(selected.rtmr0.is_empty());
     assert!(selected.rtmr2.is_empty());
 
-    // Omitting OVMF leaves MRTD unchanged but makes separator placement ambiguous for RTMR0 and RTMR1.
+    // Omitting OVMF makes the page order of MRTD and the separator placement of RTMR0 and RTMR1 ambiguous.
     // The indirect boot disk does not exist, so the version check must fail before any boot input is read.
     machine.ovmf_version = None;
     machine.qcow2 = Some(missing_qcow2.to_str().unwrap());
     for boot_mode in [BootMode::Direct, BootMode::Indirect] {
         machine.boot_mode = boot_mode;
-        assert_eq!(machine.measure_mrtd().unwrap(), selected.mrtd);
-        for result in [machine.measure_rtmr0(), machine.measure_rtmr1()] {
+        for result in [
+            machine.measure_mrtd(),
+            machine.measure_rtmr0(),
+            machine.measure_rtmr1(),
+        ] {
             let error = result.unwrap_err();
             assert!(
                 error
