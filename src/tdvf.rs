@@ -248,8 +248,11 @@ fn load_option_file_path(option: &[u8]) -> Result<Option<String>> {
         match (path[node], path[node + 1]) {
             (MEDIA_DEVICE_PATH, MEDIA_FILEPATH_DP) if in_first_instance => {
                 let name: Vec<u16> = data
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes)
                     .take_while(|&c| c != 0)
                     .collect();
                 let name = String::from_utf16_lossy(&name);

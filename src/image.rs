@@ -316,8 +316,11 @@ pub(crate) fn nv_vars_has_saved_boot_option(data: &[u8]) -> Result<bool> {
         );
         let name_bytes = take(&mut pos, name_size, "VariableName")?;
         let name_u16: Vec<u16> = name_bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect();
         let Some((&0, name_body)) = name_u16.split_last() else {
             bail!("NvVars VariableName is not NUL-terminated");
@@ -341,8 +344,11 @@ pub(crate) fn nv_vars_has_saved_boot_option(data: &[u8]) -> Result<bool> {
             );
             boot_order = Some(
                 value
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes)
                     .collect(),
             );
         } else if let Some(hex_num) = name.strip_prefix("Boot") {
@@ -707,8 +713,11 @@ pub fn measure_rtmr1_from_disk(
 fn ensure_fallback_starts_installed_shim(csv: &[u8]) -> Result<()> {
     ensure!(csv.len().is_multiple_of(2), "Not UTF-16");
     let csv: Vec<u16> = csv
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
         .take_while(|&c| c != 0)
         .collect();
     let csv = String::from_utf16_lossy(csv.strip_prefix(&[0xfeff]).unwrap_or(&csv));

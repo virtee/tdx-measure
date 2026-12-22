@@ -435,8 +435,8 @@ fn u24(bytes: &[u8]) -> usize {
 
 /// Sums little-endian 16-bit words of a firmware volume header including its checksum word, which totals zero when valid.
 pub(crate) fn fv_header_sum(header: &[u8]) -> u16 {
-    header.chunks_exact(2).fold(0u16, |sum, word| {
-        sum.wrapping_add(u16::from_le_bytes([word[0], word[1]]))
+    header.as_chunks::<2>().0.iter().fold(0u16, |sum, &word| {
+        sum.wrapping_add(u16::from_le_bytes(word))
     })
 }
 
