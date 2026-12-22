@@ -17,7 +17,7 @@ fn relative_smbios_path_is_resolved_against_metadata_dir() {
 
     if !fixture.join("OVMF-edk2-stable202505.fd").is_file() {
         eprintln!(
-            "skipping: upstream-edk2-202505 fixture firmware missing — run tests/fetch_ovmf.sh"
+            "skipping: upstream-edk2-202505 fixture firmware missing — run tests/fetch_fixtures.sh"
         );
         return;
     }

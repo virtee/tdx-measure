@@ -11,7 +11,7 @@ To replace these expectations, re-capture the CCEL from a live TD; do NOT regene
 - Ubuntu 24.04 Server TDX guest (QCOW2 overlay backed by Canonical's `ubuntu-24.04-server-cloudimg-amd64.img`), Ubuntu 24.04 kernel (`vmlinuz-6.8.0-147-generic` for the initial capture, re-verified with `vmlinuz-6.8.0-155-generic`)
 - QEMU 8.1.90 with Intel TDX patches, 1 vCPU, 16 GiB RAM
 - `q35,hpet=off,kernel_irqchip=split,confidential-guest-support=tdx`
-- Pre-`edk2-stable202508` TDX OVMF (`tests/fixtures/OVMF.fd`, Ubuntu `2025.02-3ubuntu2`, SHA-256 `9e807cb2cd4313406a3aa4becc0836671a5c64ca7bdc08a45e15260184b446bf`, fetched via `./tests/fetch_ovmf.sh --shared-only`), which appends ` initrd=initrd` to the command line only when `InitrdSize > 0`
+- Pre-`edk2-stable202508` TDX OVMF (`tests/fixtures/OVMF.fd`, Ubuntu `2025.02-3ubuntu2`, SHA-256 `9e807cb2cd4313406a3aa4becc0836671a5c64ca7bdc08a45e15260184b446bf`, fetched via `./tests/fetch_fixtures.sh --download-only`), which appends ` initrd=initrd` to the command line only when `InitrdSize > 0`
 - Direct-boot `-initrd` inputs: omitted (`no-initrd`), a zero-byte file (`empty-initrd`), and a two-byte `\x00\x00` file (`invalid-initrd`)
 
 The accompanying `metadata-<case>.json` files record the captured `direct.cmdline` and initrd filenames without `direct.kernel`; `tests/parse.rs` generates the temporary empty and invalid initrd files at runtime.
@@ -26,11 +26,11 @@ Device topology, memory size, and ACPI/SMBIOS configuration do not affect RTMR2.
 1. Fetch a compatible pre-`edk2-stable202508` TDX OVMF binary from the repository root:
 
    ```bash
-   ./tests/fetch_ovmf.sh --shared-only
+   ./tests/fetch_fixtures.sh --download-only
    ```
 
    This writes `tests/fixtures/OVMF.fd` (Ubuntu `2025.02-3ubuntu2`).
-   Running `./tests/fetch_ovmf.sh` without flags also builds `tests/fixtures/upstream-edk2-202502/OVMF-edk2-stable202502.fd`.
+   Running `./tests/fetch_fixtures.sh` without flags also builds `tests/fixtures/upstream-edk2-202502/OVMF-edk2-stable202502.fd`.
    Any other pre-`edk2-stable202508` TDX OVMF build (such as the Ubuntu 24.04 `ovmf` package from Canonical's TDX PPA) exhibits the same RTMR2 append behavior.
 
 2. Prepare an Ubuntu TDX guest image and kernel:

@@ -1,23 +1,25 @@
 #!/usr/bin/env bash
-# Ensure the shared and versioned OVMF fixtures for the test suite are present.
+# Ensure the fixture inputs that the test suite needs but the repository does not commit are present.
 #
-# Usage: tests/fetch_ovmf.sh [--shared-only|--versioned-only]
-#   Fetch shared OVMF.fd (Ubuntu 25.04 edk2) and OVMF-2024.02-3+tdx1.0.fd (Canonical TDX PPA) to tests/fixtures/.
+# Usage: tests/fetch_fixtures.sh [--download-only|--build-only]
+#   Download shared OVMF.fd (Ubuntu 25.04 edk2) and OVMF-2024.02-3+tdx1.0.fd (Canonical TDX PPA) to tests/fixtures/.
+#   Download the guest kernel and initrd of the tdvf-before-202411 fixture to tests/fixtures/tdvf-before-202411/.
 #   Build versioned OVMF-edk2-stableYYYYMM.fd images from edk2 tags via ./Dockerfile.edk2-ovmf-build.
 #   Versions defined in the versions array below.
 #   With no argument, both steps run (the one-time local setup).
-#   --shared-only skips the Docker-based versioned build, for CI jobs that must not depend on Docker.
-#   --versioned-only skips the shared fetch, for a dedicated CI job that only builds versioned firmware.
+#   --download-only skips the Docker-based versioned build, for CI jobs that must not depend on Docker.
+#   --build-only skips the downloads, for a dedicated CI job that only builds versioned firmware.
 #
-# Idempotent: skips work only when the target firmware and its validated build marker match.
+# Requires jq, wget and dpkg-deb; the versioned build also requires Docker.
+# Idempotent: skips work only when the target file and, for a versioned build, its validated build marker match.
 
 set -euo pipefail
 
 mode="${1:-all}"
 case "$mode" in
-    all|--shared-only|--versioned-only) ;;
+    all|--download-only|--build-only) ;;
     *)
-        echo "usage: $0 [--shared-only|--versioned-only]" >&2
+        echo "usage: $0 [--download-only|--build-only]" >&2
         exit 1
         ;;
 esac
@@ -31,66 +33,96 @@ if ! command -v jq > /dev/null; then
     exit 1
 fi
 
-# Download a firmware file from a pinned Debian package and verify it against its pinned digest.
-# If the download or the digest check fails, print how to obtain the file manually.
-ensure_deb_firmware() {
+# Download a file and verify it against its pinned digest, taking path_in_deb out of the downloaded Debian package unless it is empty.
+# The file appears at out only once its digest matches; if the download or the digest check fails, print how to obtain it manually.
+ensure_download() {
     local url="$1"
     local path_in_deb="$2"
     local out="$3"
     local expected_sha256="$4"
 
-    # Reuse the artifact only when its bytes match the pinned package content.
+    # Reuse the file only when its bytes match the pinned content.
     if [[ -f "$out" ]] \
        && [[ "$(sha256sum "$out" | awk '{print $1}')" == "$expected_sha256" ]]; then
         echo "$out already present and matches expected sha256"
         return 0
     fi
 
+    # Stage the download next to the destination so that the file moves into place atomically.
     mkdir -p "$(dirname "$out")"
-    local tmp_deb
-    tmp_deb="$(mktemp --suffix=.deb)"
-    local extract_dir="${tmp_deb%.deb}.d"
-    trap 'rm -rf "$tmp_deb" "$extract_dir"' EXIT
+    local tmp_dir
+    tmp_dir="$(mktemp -d "$(dirname "$out")/.fetch.XXXXXXXXXX")"
+    trap 'rm -rf "$tmp_dir"' EXIT
 
-    # Extract and verify the firmware payload before installing it at the destination path.
+    # Extract and verify the payload before installing it at the destination path.
+    local file="$tmp_dir/download"
     local actual=""
-    if wget -q "$url" -O "$tmp_deb" \
-       && dpkg-deb -R "$tmp_deb" "$extract_dir" \
-       && [[ -f "$extract_dir/$path_in_deb" ]]; then
-        actual="$(sha256sum "$extract_dir/$path_in_deb" | awk '{print $1}')"
+    if wget -q "$url" -O "$file"; then
+        if [[ -n "$path_in_deb" ]]; then
+            dpkg-deb -x "$file" "$tmp_dir/extracted" || true
+            file="$tmp_dir/extracted/$path_in_deb"
+        fi
+        if [[ -f "$file" ]]; then
+            actual="$(sha256sum "$file" | awk '{print $1}')"
+        fi
     fi
 
-    # Reject a missing or changed package payload before it can affect the fixture tests.
+    # Reject a missing or changed payload before it can affect the fixture tests.
     if [[ "$actual" != "$expected_sha256" ]]; then
         {
             echo "failed to fetch $(basename "$out") (got sha256 '${actual:-none}', expected $expected_sha256)."
             echo "Obtain it manually:"
-            echo "  1. download $url"
-            echo "  2. dpkg-deb -x <package>.deb <dir>"
-            echo "  3. cp <dir>/$path_in_deb $out"
-            echo "  4. check that 'sha256sum $out' prints $expected_sha256"
+            if [[ -n "$path_in_deb" ]]; then
+                echo "  1. download $url"
+                echo "  2. dpkg-deb -x <package>.deb <dir>"
+                echo "  3. cp <dir>/$path_in_deb $out"
+                echo "  4. check that 'sha256sum $out' prints $expected_sha256"
+            else
+                echo "  1. download $url to $out"
+                echo "  2. check that 'sha256sum $out' prints $expected_sha256"
+            fi
         } >&2
         exit 1
     fi
-    cp "$extract_dir/$path_in_deb" "$out"
+
+    # Kernel packages install vmlinuz readable by root only.
+    chmod 0644 "$file"
+    mv -T -- "$file" "$out"
     echo "$out ready (sha256=$expected_sha256)"
     trap - EXIT
-    rm -rf "$tmp_deb" "$extract_dir"
+    rm -rf "$tmp_dir"
 }
 
 # Fetch the shared Ubuntu OVMF fixture and the firmware of the `tdvf-before-202411` fixture.
 # OVMF-2024.02-3+tdx1.0.fd comes from Canonical's ppa:kobuk-team/tdx-release build `2024.02-3+tdx1.0` for noble; the Launchpad librarian URL stays valid after the PPA supersedes the package.
 ensure_shared_ovmf_fixtures() {
-    ensure_deb_firmware \
+    ensure_download \
         https://archive.ubuntu.com/ubuntu/pool/main/e/edk2/ovmf_2025.02-3ubuntu2_all.deb \
         usr/share/ovmf/OVMF.fd \
         "$here/fixtures/OVMF.fd" \
         9e807cb2cd4313406a3aa4becc0836671a5c64ca7bdc08a45e15260184b446bf
-    ensure_deb_firmware \
+    ensure_download \
         https://launchpadlibrarian.net/737832988/ovmf_2024.02-3+tdx1.0_all.deb \
         usr/share/ovmf/OVMF.fd \
         "$here/fixtures/OVMF-2024.02-3+tdx1.0.fd" \
         d0161803695d45108d105a4a56441595f00742ba177a6ba92ae6c3c288289dca
+}
+
+# Fetch the guest kernel and initrd that the live TD of the `tdvf-before-202411` fixture booted.
+# The Launchpad librarian URL of the Ubuntu 26.04 linux-image-7.0.0-38-generic 7.0.0-38.38 package stays valid after the archive supersedes it.
+# The initrd exists only inside the guest image; Ubuntu publishes it with each cloud image release in unpacked/.
+# cloud-images.ubuntu.com keeps a dated release only for a limited time, so once release-20261016 is gone the fixture has to be captured again.
+ensure_tdvf_before_202411_inputs() {
+    ensure_download \
+        https://launchpadlibrarian.net/876144719/linux-image-7.0.0-38-generic_7.0.0-38.38_amd64.deb \
+        boot/vmlinuz-7.0.0-38-generic \
+        "$here/fixtures/tdvf-before-202411/vmlinuz-7.0.0-38-generic" \
+        9f55ef7253055a9cf68f8a04323c93dead2fca617386d842fbde9ca7b178b27e
+    ensure_download \
+        https://cloud-images.ubuntu.com/releases/resolute/release-20261016/unpacked/ubuntu-26.04-server-cloudimg-amd64-initrd-generic \
+        "" \
+        "$here/fixtures/tdvf-before-202411/initrd.img-7.0.0-38-generic" \
+        3c74ee3cb4b9fbaa7ae05ca812b9325d385f56b8f3f6fd4ab983aa603df4590d
 }
 
 # Build one versioned upstream EDK2 OVMF fixture from fully pinned source and toolchain inputs.
@@ -175,11 +207,12 @@ ensure_versioned_ovmf_fixture() {
     echo "$out ready (built from $edk2_version, sha256=$firmware_sha256)"
 }
 
-# Prepare the shared firmware before processing every independently versioned upstream fixture.
-if [[ "$mode" == "all" || "$mode" == "--shared-only" ]]; then
+# Download the shared firmware and the fixture-specific inputs before building every independently versioned upstream fixture.
+if [[ "$mode" == "all" || "$mode" == "--download-only" ]]; then
     ensure_shared_ovmf_fixtures
+    ensure_tdvf_before_202411_inputs
 fi
-if [[ "$mode" == "all" || "$mode" == "--versioned-only" ]]; then
+if [[ "$mode" == "all" || "$mode" == "--build-only" ]]; then
     versioned_builds='[
         {
             "edk2_version": "edk2-stable202502",

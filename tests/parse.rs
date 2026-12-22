@@ -13,8 +13,8 @@
 //! The direct-runtime cases separately check RTMR2 from metadata and captured
 //! expectations without requiring a kernel image or full event logs.
 //! The tdvf-before-202411 case checks MRTD, RTMR0, RTMR1 and RTMR2 against a live TD
-//! capture with OVMF 2024.02-3+tdx1.0 and needs the inputs prepared by
-//! tests/fetch_tdvf_before_202411_runtime.sh.
+//! capture with OVMF 2024.02-3+tdx1.0 and needs the kernel and initrd downloaded by
+//! tests/fetch_fixtures.sh.
 
 use std::path::{Path, PathBuf};
 
@@ -39,7 +39,7 @@ fn ovmf_path() -> PathBuf {
 
 /// The OVMF version string to pass to `Machine::builder().ovmf_version(...)` for a given fixture.
 /// `upstream-edk2-<YYYYMM>` fixtures pin their own versioned firmware built from the matching `edk2-stableYYYYMM` tag (see tests/fixtures/README.md).
-/// Every other fixture uses the shared `OVMF.fd`, built from the Ubuntu `2025.02-3ubuntu2.2` package pinned in tests/fetch_ovmf.sh.
+/// Every other fixture uses the shared `OVMF.fd`, built from the Ubuntu `2025.02-3ubuntu2.2` package pinned in tests/fetch_fixtures.sh.
 fn ovmf_version_for_fixture(name: &str) -> String {
     match name.strip_prefix("upstream-edk2-") {
         Some(suffix) => format!("edk2-stable{suffix}"),
@@ -197,10 +197,10 @@ fn tdvf_before_202411_matches_live_td_capture() {
     let bios = fixture.join(boot_config.bios.as_deref().expect("bios required"));
     assert!(
         bios.is_file(),
-        "{} missing — run `tests/fetch_ovmf.sh`",
+        "{} missing — run `tests/fetch_fixtures.sh`",
         bios.display()
     );
-    // tests/fetch_tdvf_before_202411_runtime.sh downloads the kernel and initrd.
+    // tests/fetch_fixtures.sh downloads the kernel and initrd.
     let kernel = fixture.join(direct.kernel.as_deref().expect("kernel required"));
     let initrd = fixture.join(direct.initrd.as_deref().expect("initrd required"));
     let acpi_path = fixture.join(
@@ -212,7 +212,7 @@ fn tdvf_before_202411_matches_live_td_capture() {
     for input in [&kernel, &initrd] {
         assert!(
             input.is_file(),
-            "{} missing — run `tests/fetch_tdvf_before_202411_runtime.sh`",
+            "{} missing — run `tests/fetch_fixtures.sh`",
             input.display()
         );
     }
@@ -268,11 +268,11 @@ fn machine_for(fixture: &Path) -> (ImageConfig, PathBuf) {
 fn shared_ovmf_present() {
     assert!(
         ovmf_path().is_file(),
-        "tests/fixtures/OVMF.fd missing — run `tests/fetch_ovmf.sh`"
+        "tests/fixtures/OVMF.fd missing — run `tests/fetch_fixtures.sh`"
     );
     assert!(
         fixtures_dir().join("OVMF-2024.02-3+tdx1.0.fd").is_file(),
-        "tests/fixtures/OVMF-2024.02-3+tdx1.0.fd missing — run `tests/fetch_ovmf.sh`"
+        "tests/fixtures/OVMF-2024.02-3+tdx1.0.fd missing — run `tests/fetch_fixtures.sh`"
     );
 }
 
@@ -306,7 +306,7 @@ impl PlatformFixture {
 
         if !bios.is_file() {
             panic!(
-                "firmware file missing for {name}: {} — run `tests/fetch_ovmf.sh`",
+                "firmware file missing for {name}: {} — run `tests/fetch_fixtures.sh`",
                 bios.display()
             );
         }

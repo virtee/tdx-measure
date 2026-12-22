@@ -34,8 +34,8 @@ tests/fixtures/
 │   ├── metadata-runtime.json     # captured TD shape and direct-boot inputs
 │   ├── acpi_tables.bin           # ACPI tables captured in the TD
 │   ├── expected.json             # captured MRTD/RTMR0/RTMR1/RTMR2 and event digests
-│   ├── vmlinuz-7.0.0-38-generic  # guest kernel downloaded by tests/fetch_tdvf_before_202411_runtime.sh; not committed
-│   └── initrd.img-7.0.0-38-generic # guest initrd downloaded by tests/fetch_tdvf_before_202411_runtime.sh; not committed
+│   ├── vmlinuz-7.0.0-38-generic  # guest kernel downloaded by tests/fetch_fixtures.sh; not committed
+│   └── initrd.img-7.0.0-38-generic # guest initrd downloaded by tests/fetch_fixtures.sh; not committed
 └── README.md                    # (this file)
 ```
 
@@ -49,19 +49,19 @@ CLI version-validation tests for full and runtime-only measurement use separate 
 The placeholder files satisfy regular-file checks so validation reaches the intended stage without computing real runtime measurements.
 
 During integration tests, paths in `boot_config.bios`, `boot_config.acpi_tables`, and `boot_config.smbios` are resolved relative to the fixture directory.
-The shared `tests/fixtures/OVMF.fd` file is downloaded by `tests/fetch_ovmf.sh` from the pinned Ubuntu OVMF package.
+The shared `tests/fixtures/OVMF.fd` file is downloaded by `tests/fetch_fixtures.sh` from the pinned Ubuntu OVMF package.
 It is intentionally not committed to the repository.
 The `tdvf-before-202411` fixture points `bios` at `../OVMF-2024.02-3+tdx1.0.fd`.
-`tests/fetch_ovmf.sh` downloads that file from Canonical's `ppa:kobuk-team/tdx-release` `2024.02-3+tdx1.0` package and verifies its pinned digest; it is not committed either.
-`tests/fetch_tdvf_before_202411_runtime.sh` downloads the guest kernel of the `tdvf-before-202411` capture from the pinned Ubuntu `linux-image-7.0.0-38-generic` package and its initrd from the pinned Ubuntu cloud image release.
+`tests/fetch_fixtures.sh` downloads that file from Canonical's `ppa:kobuk-team/tdx-release` `2024.02-3+tdx1.0` package and verifies its pinned digest; it is not committed either.
+It also downloads the guest kernel of the `tdvf-before-202411` capture from the pinned Ubuntu `linux-image-7.0.0-38-generic` package and its initrd from the pinned Ubuntu cloud image release.
 The `upstream-edk2-202502` and `upstream-edk2-202505` fixtures each use their own versioned firmware file, `OVMF-edk2-stable202502.fd` and `OVMF-edk2-stable202505.fd` respectively.
-`tests/fetch_ovmf.sh` builds these files with `tests/Dockerfile.edk2-ovmf-build` from the pinned EDK2 commit.
+`tests/fetch_fixtures.sh` builds these files with `tests/Dockerfile.edk2-ovmf-build` from the pinned EDK2 commit.
 The build also pins its Ubuntu package snapshot and Debian patch archive, and verifies the resulting firmware SHA-256 digest.
 All firmware files are local test prerequisites.
-They are created or validated by `tests/fetch_ovmf.sh`.
+They are created or validated by `tests/fetch_fixtures.sh`.
 The test suite does not build them automatically.
 Run that script once after checking out the repository, or again whenever its pinned inputs change.
-Upstream OVMF only measures the SMBIOS table into RTMR0 from `edk2-stable202505` onward, so only the `upstream-edk2-202505` fixture sets `boot_config.smbios`; its `smbios_tables.bin` is committed since it isn't built by `tests/fetch_ovmf.sh`.
+Upstream OVMF only measures the SMBIOS table into RTMR0 from `edk2-stable202505` onward, so only the `upstream-edk2-202505` fixture sets `boot_config.smbios`; its `smbios_tables.bin` is committed since it isn't built by `tests/fetch_fixtures.sh`.
 
 The direct-boot kernel `tests/fixtures/direct-boot-kernel/vmlinuz` (Ubuntu's signed `vmlinuz-6.17.0-40-generic`) is downloaded by `tests/fetch_kernel.sh` from the pinned Ubuntu package and is not committed either; `tests/direct_boot_rtmr1.rs` checks its RTMR1 against independently verified digests.
 
@@ -87,7 +87,7 @@ The fixtures fall into two flavours depending on where the ground-truth bytes in
 | `upstream-edk2-202502` | runtime-captured | Bytes extracted from a live Intel TDX guest (32 vCPU / 16 GiB, q35 with `kernel_irqchip=split`) booted with `-bios OVMF-edk2-stable202502.fd`; see `SOURCE-OF-TRUTH.md` for the exact QEMU command. `acpi_tables.bin` was extracted in-guest via `extract_config_files.py`. Exercises MRTD/CFV measurement against a real OVMF binary built from upstream EDK2. |
 | `upstream-edk2-202505` | runtime-captured | Bytes extracted from a live Intel TDX guest (32 vCPU / 16 GiB, q35 with `kernel_irqchip=split`) booted with `-bios OVMF-edk2-stable202505.fd`; see `SOURCE-OF-TRUTH.md` for the exact QEMU command. `acpi_tables.bin` and `smbios_tables.bin` were both extracted in-guest via `extract_config_files.py`. `edk2-stable202505` is the first upstream release that measures the SMBIOS table into RTMR0, registers two direct-boot entries (`Boot0000` BootManagerMenuApp + `Boot0001` EFI Firmware Setup) instead of one, and measures the fw_cfg `BootMenu`/`bootorder` items into RTMR0, so this fixture is the only one exercising all three of those measurement paths for direct boot. |
 | `direct-runtime` | runtime-captured | RTMR2 and ordered CCEL event digests captured from a live Ubuntu 24.04 Intel TDX guest (1 vCPU / 16 GiB, QEMU 8.1.90 with Intel TDX patches, pre-`edk2-stable202508` OVMF) for `no-initrd`, `empty-initrd`, and `invalid-initrd`; see `SOURCE-OF-TRUTH.md` for the capture configuration. Omits `metadata.json` and `acpi_tables.bin` so `tests/regen_fixtures.sh` skips it; temporary empty/invalid initrd files are generated at test runtime. |
-| `tdvf-before-202411` | runtime-captured | MRTD, RTMR0, RTMR1, RTMR2 and the ordered CCEL event digests of the RTMRs captured from a live Intel TDX guest (4 vCPU / 2 GiB, Ubuntu 24.04 host with the 6.8.0-1028-intel kernel and QEMU 8.2.2 from `ppa:kobuk-team/tdx-release`) booted with `OVMF-2024.02-3+tdx1.0.fd`; see `SOURCE-OF-TRUTH.md`. This firmware measures the boot-services separator into RTMR0 instead of RTMR1. The test reproduces the four registers from the captured ACPI tables and the downloaded kernel and initrd with `Machine::measure_mrtd()`, `Machine::measure_rtmr0()`, `Machine::measure_rtmr1()` and `Machine::measure_rtmr2()`, computing MRTD with the two-pass page order that tdx-measure selects for OVMF before 2024.11, because the KVM of this host stack adds all pages of a TDVF section before extending them. Omits `metadata.json` so platform discovery and `tests/regen_fixtures.sh` skip it; `tests/fetch_tdvf_before_202411_runtime.sh` downloads its kernel and initrd. |
+| `tdvf-before-202411` | runtime-captured | MRTD, RTMR0, RTMR1, RTMR2 and the ordered CCEL event digests of the RTMRs captured from a live Intel TDX guest (4 vCPU / 2 GiB, Ubuntu 24.04 host with the 6.8.0-1028-intel kernel and QEMU 8.2.2 from `ppa:kobuk-team/tdx-release`) booted with `OVMF-2024.02-3+tdx1.0.fd`; see `SOURCE-OF-TRUTH.md`. This firmware measures the boot-services separator into RTMR0 instead of RTMR1. The test reproduces the four registers from the captured ACPI tables and the downloaded kernel and initrd with `Machine::measure_mrtd()`, `Machine::measure_rtmr0()`, `Machine::measure_rtmr1()` and `Machine::measure_rtmr2()`, computing MRTD with the two-pass page order that tdx-measure selects for OVMF before 2024.11, because the KVM of this host stack adds all pages of a TDVF section before extending them. Omits `metadata.json` so platform discovery and `tests/regen_fixtures.sh` skip it; `tests/fetch_fixtures.sh` downloads its kernel and initrd. |
 
 Adding a new tool-generated fixture: `mkdir tests/fixtures/<name>/` + a new `metadata.json`, then `tests/regen_fixtures.sh` populates the rest.
 
@@ -127,12 +127,9 @@ cargo test --lib kernel::tests::direct_runtime
 ## Refresh / setup
 
 ```bash
-# One-time on a fresh checkout (needs jq; also builds the versioned upstream-edk2 fixtures via Docker):
-./tests/fetch_ovmf.sh
+# One-time on a fresh checkout (needs jq, wget and dpkg-deb; also builds the versioned upstream-edk2 fixtures via Docker):
+./tests/fetch_fixtures.sh
 ./tests/fetch_kernel.sh
-
-# Inputs of the tdvf-before-202411 fixture (needs wget and dpkg-deb):
-./tests/fetch_tdvf_before_202411_runtime.sh
 
 # Build the release CLI before regenerating fixtures or running tests that invoke the binary:
 cargo build --release

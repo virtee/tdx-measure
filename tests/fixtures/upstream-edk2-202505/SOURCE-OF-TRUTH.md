@@ -24,11 +24,11 @@ Its QEMU device list is retained from the existing regeneration configuration (`
 Run the following command from the repository root before running measurement tests, checking ACPI regeneration, refreshing expectations, or using the QEMU command below:
 
 ```bash
-tests/fetch_ovmf.sh
+tests/fetch_fixtures.sh
 ```
 
 The script requires `jq` and Docker for the versioned firmware build.
-Its default mode also downloads the shared Ubuntu firmware used by other fixtures, requiring `wget` and `dpkg-deb`.
+Its default mode also downloads the shared Ubuntu firmware and the inputs of other fixtures, requiring `wget` and `dpkg-deb`.
 It builds this fixture's TDX-capable UEFI firmware from pinned EDK II sources for `edk2-stable202505` and writes it to `tests/fixtures/upstream-edk2-202505/OVMF-edk2-stable202505.fd`.
 The firmware is built locally, not extracted from the capture guest or supplied as a committed binary.
 
@@ -50,7 +50,7 @@ The QEMU command below therefore pins the value with `-smbios type=4,processor-i
 
 ### Firmware and guest images
 
-- Firmware: `OVMF-edk2-stable202505.fd`, built locally by `tests/fetch_ovmf.sh` as described above, rather than included in the repository.
+- Firmware: `OVMF-edk2-stable202505.fd`, built locally by `tests/fetch_fixtures.sh` as described above, rather than included in the repository.
 - Guest disk: [`ubuntu-26.04-server-cloudimg-amd64.img`](https://cloud-images.ubuntu.com/releases/resolute/release-20261016/ubuntu-26.04-server-cloudimg-amd64.img) from Canonical's dated `release-20261016` build.
   - The dated release identifies the image used for this capture rather than Canonical's changing `current` image.
     If that release becomes unavailable, the committed `acpi_tables.bin` and `smbios_tables.bin` remain the authoritative references for the tests.

@@ -83,9 +83,9 @@ jobs:
       with:
         path: tests/fixtures/upstream-edk2-*/
         # Key on the fetch script plus the Dockerfile it drives, so a build recipe change (new pin / new URL / patched Dockerfile) invalidates the cache automatically instead of reusing a stale versioned build.
-        key: ovmf-edk2-${{ hashFiles('tests/fetch_ovmf.sh', 'tests/Dockerfile.edk2-ovmf-build') }}
+        key: ovmf-edk2-${{ hashFiles('tests/fetch_fixtures.sh', 'tests/Dockerfile.edk2-ovmf-build') }}
     - name: Build versioned OVMF firmware
-      run: ./tests/fetch_ovmf.sh --versioned-only
+      run: ./tests/fetch_fixtures.sh --build-only
 
   test:
     # Fast tests: 9 unit tests + 2 fixture-walk integration tests. Runs in
@@ -112,15 +112,17 @@ jobs:
         key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
         restore-keys: |
           cargo-${{ runner.os }}-
-    - name: Cache shared OVMF fixtures
+    - name: Cache downloaded fixture inputs
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
       with:
         path: |
           tests/fixtures/OVMF.fd
           tests/fixtures/OVMF-2024.02-3+tdx1.0.fd
-        key: ovmf-fd-${{ hashFiles('tests/fetch_ovmf.sh') }}
-    - name: Fetch shared OVMF fixtures
-      run: ./tests/fetch_ovmf.sh --shared-only
+          tests/fixtures/tdvf-before-202411/vmlinuz-7.0.0-38-generic
+          tests/fixtures/tdvf-before-202411/initrd.img-7.0.0-38-generic
+        key: fixture-downloads-${{ hashFiles('tests/fetch_fixtures.sh') }}
+    - name: Download fixture inputs
+      run: ./tests/fetch_fixtures.sh --download-only
     - name: Cache direct-boot kernel
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
       with:
@@ -128,21 +130,12 @@ jobs:
         key: direct-boot-kernel-${{ hashFiles('tests/fetch_kernel.sh') }}
     - name: Fetch direct-boot kernel
       run: ./tests/fetch_kernel.sh
-    - name: Cache tdvf-before-202411 kernel and initrd
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
-      with:
-        path: |
-          tests/fixtures/tdvf-before-202411/vmlinuz-7.0.0-38-generic
-          tests/fixtures/tdvf-before-202411/initrd.img-7.0.0-38-generic
-        key: tdvf-before-202411-${{ hashFiles('tests/fetch_tdvf_before_202411_runtime.sh') }}
-    - name: Prepare tdvf-before-202411 fixture inputs
-      run: ./tests/fetch_tdvf_before_202411_runtime.sh
     - name: Restore versioned OVMF fixtures
       # Read-only: build-ovmf-edk2 is the only job that writes this cache entry.
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
       with:
         path: tests/fixtures/upstream-edk2-*/
-        key: ovmf-edk2-${{ hashFiles('tests/fetch_ovmf.sh', 'tests/Dockerfile.edk2-ovmf-build') }}
+        key: ovmf-edk2-${{ hashFiles('tests/fetch_fixtures.sh', 'tests/Dockerfile.edk2-ovmf-build') }}
     - name: Verify versioned OVMF fixtures restored
       run: |
         shopt -s nullglob
@@ -197,21 +190,23 @@ jobs:
         key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
         restore-keys: |
           cargo-${{ runner.os }}-
-    - name: Cache shared OVMF fixtures
+    - name: Cache downloaded fixture inputs
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
       with:
         path: |
           tests/fixtures/OVMF.fd
           tests/fixtures/OVMF-2024.02-3+tdx1.0.fd
-        key: ovmf-fd-${{ hashFiles('tests/fetch_ovmf.sh') }}
-    - name: Fetch shared OVMF fixtures
-      run: ./tests/fetch_ovmf.sh --shared-only
+          tests/fixtures/tdvf-before-202411/vmlinuz-7.0.0-38-generic
+          tests/fixtures/tdvf-before-202411/initrd.img-7.0.0-38-generic
+        key: fixture-downloads-${{ hashFiles('tests/fetch_fixtures.sh') }}
+    - name: Download fixture inputs
+      run: ./tests/fetch_fixtures.sh --download-only
     - name: Restore versioned OVMF fixtures
       # Read-only: build-ovmf-edk2 is the only job that writes this cache entry.
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
       with:
         path: tests/fixtures/upstream-edk2-*/
-        key: ovmf-edk2-${{ hashFiles('tests/fetch_ovmf.sh', 'tests/Dockerfile.edk2-ovmf-build') }}
+        key: ovmf-edk2-${{ hashFiles('tests/fetch_fixtures.sh', 'tests/Dockerfile.edk2-ovmf-build') }}
     - name: Verify versioned OVMF fixtures restored
       run: |
         shopt -s nullglob

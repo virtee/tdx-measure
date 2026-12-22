@@ -66,7 +66,7 @@ fn host_has_kvm() -> bool {
 }
 
 /// `upstream-edk2-<YYYYMM>` fixtures pin their own versioned firmware built from the matching `edk2-stableYYYYMM` tag (see tests/fixtures/README.md).
-/// Every other fixture uses the shared `OVMF.fd`, built from the Ubuntu `2025.02-3ubuntu2.2` package pinned in tests/fetch_ovmf.sh.
+/// Every other fixture uses the shared `OVMF.fd`, built from the Ubuntu `2025.02-3ubuntu2.2` package pinned in tests/fetch_fixtures.sh.
 fn ovmf_version_for_fixture(name: &str) -> String {
     match name.strip_prefix("upstream-edk2-") {
         Some(suffix) => format!("edk2-stable{suffix}"),
