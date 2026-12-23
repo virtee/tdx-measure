@@ -137,8 +137,11 @@ impl<'a> VariableStore<'a> {
             }
             let utf16: Vec<u16> = variable
                 .name
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
                 .collect();
             let name = String::from_utf16_lossy(&utf16);
             let is_boot_var = name == "BootOrder"
@@ -268,7 +271,8 @@ impl<'a> Variable<'a> {
             // FindVariableEx() compares NameSize bytes, so a name that is not one NUL-terminated UTF-16LE string would not match its text unambiguously.
             name.strip_suffix(&[0, 0])
                 .filter(|name| {
-                    name.len().is_multiple_of(2) && name.chunks_exact(2).all(|c| c != [0, 0])
+                    let (chunks, remainder) = name.as_chunks::<2>();
+                    remainder.is_empty() && chunks.iter().all(|&c| c != [0, 0])
                 })
                 .context("Invalid variable name")?
         } else {
