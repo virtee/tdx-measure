@@ -40,13 +40,17 @@ This project is a fork of dstack-mr from the [Dstack-TEE/dstack](https://github.
                                             Without --distribution, set the QEMU base OCI image.
                                             Full reference including digest, e.g. ubuntu:26.04@sha256:...
                                             Must be paired with --qemu-source
-      --ovmf-version <OVMF_VERSION>         Select or override the OVMF version (accepted: edk2-stableYYYYMM or YYYY.MM-NubuntuN[.N])
+      --ovmf-version <OVMF_VERSION>         Select or override the OVMF version (accepted: edk2-stableYYYYMM or YYYY.MM-N[ubuntuN[.N]][+SUFFIX])
       --create-acpi-tables                  Dynamically generate ACPI tables.
                                             Only valid with direct boot and RTMR0 selected
                                             Requires --distribution or both --qemu-source and --qemu-base-image.
   -h, --help                                Print help
   -V, --version                             Print version
 ```
+
+MRTD depends on the order in which the host adds the pages of each TDVF section to the TD and extends them into MRTD, so tdx-measure derives that order from the OVMF version.
+In our tests, upstream OVMF before 2024.11 booted only on the TDX 1.0 host stack (Ubuntu 24.04 with the packages from Canonical's `ppa:kobuk-team/tdx-release`), whose KVM adds all pages of a section before extending them, so tdx-measure uses that order for those releases.
+For later releases, it follows upstream KVM, which extends each page right after adding it.
 
 `--measurements`, `--platform-only`, and `--runtime-only` are mutually exclusive.
 With no selector, all four measurements are calculated.
@@ -55,7 +59,7 @@ Text and JSON output contain only the selected measurements.
 The CLI writes diagnostics and transcript notices to stderr so that `--json` produces a single JSON object on stdout.
 
 ```sh
-tdx-measure metadata.json --measurements mrtd --json
+tdx-measure metadata.json --measurements mrtd --ovmf-version edk2-stable202505 --json
 tdx-measure metadata.json --measurements rtmr2 --ovmf-version edk2-stable202505
 tdx-measure metadata.json --measurements mrtd,rtmr2 --distribution ubuntu:25.04
 ```
@@ -67,15 +71,14 @@ Metadata fields that none of the selected measurements use may be omitted.
 
 | Measurement | Required metadata | Version requirements |
 | --- | --- | --- |
-| MRTD | <ul><li>Direct and indirect boot: <code>boot_config.bios</code></li></ul> | <ul><li>Direct and indirect boot: no version flag required</li></ul> |
-| RTMR0 | <ul><li>Direct and indirect boot: <code>boot_config.bios</code>, <code>boot_config.memory</code>, <code>boot_config.acpi_tables</code>, plus <code>boot_config.smbios</code> for OVMF 2025.05 or later</li><li>Indirect boot also needs: <code>boot_config.boot_order</code>, <code>boot_config.path_boot_xxxx</code></li></ul> | <ul><li>Direct boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li><li>Indirect boot: no version flag required</li></ul> |
-| RTMR1 | <ul><li>Direct boot: <code>direct.kernel</code>; optional <code>direct.initrd</code> (when supplied and OVMF measures a patched kernel, also set <code>boot_config.memory</code> to the guest's configured RAM size)</li><li>Indirect boot: <code>indirect.qcow2</code></li></ul> | <ul><li>Direct boot: QEMU version (via <code>--distribution</code> or <code>--qemu-version</code>), plus the OVMF version for QEMU 10.0 or 10.1</li><li>Indirect boot: no version flag required</li></ul> |
+| MRTD | <ul><li>Direct and indirect boot: <code>boot_config.bios</code></li></ul> | <ul><li>Direct and indirect boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li></ul> |
+| RTMR0 | <ul><li>Direct and indirect boot: <code>boot_config.bios</code>, <code>boot_config.memory</code>, <code>boot_config.acpi_tables</code>, plus <code>boot_config.smbios</code> for OVMF 2025.05 or later</li><li>Indirect boot also needs: <code>boot_config.boot_order</code>, <code>boot_config.path_boot_xxxx</code></li></ul> | <ul><li>Direct and indirect boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li></ul> |
+| RTMR1 | <ul><li>Direct boot: <code>direct.kernel</code>; optional <code>direct.initrd</code> (when supplied and OVMF measures a patched kernel, also set <code>boot_config.memory</code> to the guest's configured RAM size)</li><li>Indirect boot: <code>indirect.qcow2</code></li></ul> | <ul><li>Direct and indirect boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li><li>Direct boot also needs: QEMU version (via <code>--distribution</code> or <code>--qemu-version</code>)</li></ul> |
 | RTMR2 | <ul><li>Direct boot: <code>direct</code> section (may be empty); optional <code>direct.initrd</code> and <code>direct.cmdline</code> (defaults to an empty command line)</li><li>Indirect boot: <code>indirect.qcow2</code>, nonempty <code>indirect.cmdline</code> (including a <code>BOOT_IMAGE</code> entry that identifies the kernel version), <code>indirect.mok_list</code>, <code>indirect.mok_list_trusted</code>, <code>indirect.mok_list_x</code></li></ul> | <ul><li>Direct boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li><li>Indirect boot: no version flag required</li></ul> |
 
 Once you know which inputs your measurements require, use the following rules to set file paths and determine what the tool can derive or look up for you:
 
 - Direct-boot RTMR1 requires a QEMU version with both major and minor components.
-  For QEMU 10.0 or 10.1, provide the OVMF version via `--distribution` or `--ovmf-version`.
   OVMF measures a patched kernel with QEMU before 10.0, or with QEMU 10.0 or 10.1 and OVMF before upstream 2025.02.
 - Optional `direct.initrd`: Omit `direct.initrd` or set it to `null` when QEMU is launched without `-initrd`.
   When OVMF measures a patched kernel, omitting the initrd preserves the ramdisk address and size and still applies the other setup-header changes.
@@ -460,21 +463,39 @@ The first one, `MRTD`, represent the measurements for the TD virtual firmware bi
 
 Three other runtime measurement registers (`RTMR`) correspond to different boot stages and vary depending on the boot chain.
 
-`RTMR[0]` contains firmware configuration and platform specific measurements.
-This includes hashes of:
-- The TD HOB which mostly contains a description of the memory accessible to the TD.
-- TDX configuration values.
-- Various Secure Boot variables.
-- ACPI tables that describe the device tree.
-- Boot variables (BootOrder and others).
-- [for indirect boot only] [SbatLevel](https://github.com/rhboot/shim/blob/main/SbatLevel_Variable.txt) variable.
+`RTMR[0]` contains firmware configuration and platform-specific measurements:
+- **Direct and indirect boot:**
+  - The TD HOB, which describes the memory accessible to the TD.
+  - The configuration firmware volume (CFV), which holds the firmware's initial UEFI variable store.
+  - [Upstream OVMF 2025.05 and later] The `BootMenu` fw_cfg item (see [Known Limitations](#known-limitations)).
+  - The Secure Boot variables `SecureBoot`, `PK`, `KEK`, `db`, and `dbx`.
+  - The separator after the Secure Boot variables.
+  - The ACPI table-loader commands, RSDP, and ACPI tables, which describe the virtual hardware.
+  - [Upstream OVMF 2025.05 and later] The SMBIOS table.
+  - [Upstream OVMF before 2024.11] The boot-services separator.
+    This `EV_SEPARATOR` event marks the transition from firmware setup to booting the selected target.
+- **Direct boot only:**
+  - [Upstream OVMF 2025.05 and later] The `bootorder` fw_cfg item.
+  - Boot variables (`BootOrder` and `Boot####` entries) generated by the tool, with one boot entry before upstream OVMF 2025.05 and two from 2025.05 on.
+- **Indirect boot only:**
+  - Boot variables (`BootOrder` and `Boot####` entries) read from the supplied files.
+  - The [SbatLevel](https://github.com/rhboot/shim/blob/main/SbatLevel_Variable.txt) variable.
 
-`RTMR[1]` contains measurements of the `kernel` for direct boot.
-For indirect boot, it contains measurement for the bootchain a.k.a. `gpt` (GUID Partition Table), `shim`, and `grub`.
+`RTMR[1]` contains measurements of:
+- **Direct and indirect boot:**
+  - The `EV_EFI_ACTION` events "Calling EFI Application from Boot Option", "Exit Boot Services Invocation", and "Exit Boot Services Returned with Success".
+  - [Upstream OVMF 2024.11 and later] The boot-services separator.
+- **Direct boot only:**
+  - The kernel, unchanged or with QEMU's setup-header patch as described below.
+- **Indirect boot only:**
+  - The GUID Partition Table (GPT).
+  - `shim`.
+  - `grub`.
+
 For direct boot, the QEMU and OVMF versions determine whether `RTMR[1]` reflects the original kernel or the kernel with QEMU's setup-header patch.
 QEMU 10.0 [makes the unpatched kernel available as `etc/boot/kernel`](https://gitlab.com/qemu-project/qemu/-/commit/f2594d928444), but OVMF only [prefers that copy starting with upstream 2025.02](https://github.com/tianocore/edk2/commit/20df7c42bd44).
 QEMU 10.2 [stops patching the traditional kernel blob for confidential guests](https://gitlab.com/qemu-project/qemu/-/commit/a7542a38f399), so the OVMF version no longer matters for this choice.
-When QEMU patches the kernel's setup header and an initrd is supplied, the ramdisk fields depend on the VM memory size and the initrd size.
+When QEMU patches the kernel's setup header and an initrd is supplied, even an empty one, the ramdisk fields depend on the VM memory size and the initrd size.
 The following table summarizes the patching rules:
 
 | QEMU version | OVMF version | Kernel measured |
@@ -484,8 +505,17 @@ The following table summarizes the patching rules:
 | 10.0 or 10.1 | Upstream 2025.02 or later | Unpatched |
 | 10.2 or later | Any | Unpatched |
 
-`RTMR[2]` contains measurements of the nonempty kernel `cmdline` and nonempty `initrd` for direct boot.
-For indirect boot, it also contains the measurements of machine owner key [(MOK) variables](https://github.com/rhboot/shim/blob/main/MokVars.txt).
+`RTMR[2]` contains measurements of:
+- **Direct and indirect boot:**
+  - The kernel command line (`cmdline`).
+  - The initial RAM disk (`initrd`).
+- **Direct boot only:**
+  - An absent or empty initrd contributes neither a digest nor an `initrd=initrd` argument.
+  - With a nonempty initrd, upstream OVMF before 2025.08 appends `initrd=initrd` to the command line, while 2025.08 and later prefix it.
+  - The resulting command line is measured only if it is nonempty.
+- **Indirect boot only:**
+  - The machine owner key [(MOK) variables](https://github.com/rhboot/shim/blob/main/MokVars.txt) `MokList`, `MokListX`, and `MokListTrusted`, measured before the command line.
+  - The supplied command line is measured, and the initrd is extracted from the guest disk image using the kernel version in the command line's `BOOT_IMAGE` entry.
 
 ### Known Limitations
 

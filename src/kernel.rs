@@ -168,12 +168,27 @@ fn maybe_patch_kernel(
     patch_kernel(&kernel_data, initrd).context("Failed to patch kernel")
 }
 
+fn build_rtmr1_direct_log(kernel_hash: Vec<u8>, separator_in_rtmr0: bool) -> Vec<Vec<u8>> {
+    let mut rtmr1_log = vec![
+        kernel_hash,
+        measure_sha384(b"Calling EFI Application from Boot Option"),
+    ];
+    // OVMF measures the boot-services separator into RTMR0 before upstream 2024.11 and into RTMR1 starting with upstream 2024.11.
+    if !separator_in_rtmr0 {
+        rtmr1_log.push(measure_sha384(&[0x00, 0x00, 0x00, 0x00])); // Separator
+    }
+    rtmr1_log.push(measure_sha384(b"Exit Boot Services Invocation"));
+    rtmr1_log.push(measure_sha384(b"Exit Boot Services Returned with Success"));
+    rtmr1_log
+}
+
 pub(crate) fn measure_rtmr1_direct(
     kernel_path: &str,
     initrd_path: Option<&str>,
     mem_size: Option<u64>,
     acpi_data_size: u32,
     patch_header: bool,
+    separator_in_rtmr0: bool,
 ) -> Result<Vec<u8>> {
     let kernel_data = fs::read(kernel_path).context("Failed to read kernel file")?;
 
@@ -186,14 +201,7 @@ pub(crate) fn measure_rtmr1_direct(
     )?;
     let kernel_hash = authenticode_sha384_hash(&kd).context("Failed to compute kernel hash")?;
 
-    // Compute RTMR1 log
-    let rtmr1_log = vec![
-        kernel_hash,
-        measure_sha384(b"Calling EFI Application from Boot Option"),
-        measure_sha384(&[0x00, 0x00, 0x00, 0x00]), // Separator
-        measure_sha384(b"Exit Boot Services Invocation"),
-        measure_sha384(b"Exit Boot Services Returned with Success"),
-    ];
+    let rtmr1_log = build_rtmr1_direct_log(kernel_hash, separator_in_rtmr0);
 
     debug_print_log("RTMR1", &rtmr1_log);
     Ok(measure_log(&rtmr1_log))
@@ -685,9 +693,15 @@ mod tests {
             measure_sha384(b"Exit Boot Services Invocation"),
             measure_sha384(b"Exit Boot Services Returned with Success"),
         ];
-        let measured =
-            measure_rtmr1_direct(kernel_path, Some(initrd_path), Some(0x30000), 0x28000, true)
-                .unwrap();
+        let measured = measure_rtmr1_direct(
+            kernel_path,
+            Some(initrd_path),
+            Some(0x30000),
+            0x28000,
+            true,
+            false,
+        )
+        .unwrap();
         assert_eq!(measured, measure_log(&expected_events));
     }
 
@@ -720,5 +734,49 @@ mod tests {
         assert_eq!(on_10_1[0x21C..0x220], 4096_u32.to_le_bytes());
         assert_eq!(on_10_2, kernel);
         assert_ne!(on_10_1, on_10_2);
+    }
+
+    #[test]
+    fn direct_rtmr1_log_omits_separator_when_measured_in_rtmr0() {
+        // Use a synthetic kernel digest to test event ordering independently of kernel loading and patching.
+        let kernel_hash = measure_sha384(b"kernel");
+        let mut expected = vec![
+            kernel_hash.clone(),
+            measure_sha384(b"Calling EFI Application from Boot Option"),
+            measure_sha384(&[0u8; 4]),
+            measure_sha384(b"Exit Boot Services Invocation"),
+            measure_sha384(b"Exit Boot Services Returned with Success"),
+        ];
+
+        assert_eq!(
+            build_rtmr1_direct_log(kernel_hash.clone(), false),
+            expected,
+            "the boot-services separator belongs after the EFI application marker"
+        );
+
+        // Remove the separator at its expected position so the RTMR0 case must preserve every other RTMR1 event in order.
+        expected.remove(2);
+        assert_eq!(
+            build_rtmr1_direct_log(kernel_hash, true),
+            expected,
+            "only the boot-services separator should be omitted from RTMR1"
+        );
+    }
+
+    #[test]
+    fn pre_2024_11_direct_rtmr1_replays_live_td_event_log() {
+        // Live OVMF 2024.02-3+tdx1.0 TD tdeventlog captured in virtee/tdx-measure#52:
+        // kernel PE Authenticode digest (Entry 12) followed by EFI action events without a separator.
+        let kernel_digest = hex::decode(
+            "b26d6a43babd6051f0e73c594a1a4b7e6d9e54769e375233c42f7612b1d324b2e3ece599e6cbf5e377af1439f333f983",
+        )
+        .unwrap();
+        let log = build_rtmr1_direct_log(kernel_digest, true);
+        assert_eq!(log.len(), 4);
+        assert_eq!(
+            hex::encode(measure_log(&log)),
+            "80afb8f7c8dc5ad12658d8fd4660c355cd25aaa054272233f6c08af9584d760098ac8d1ed589ff159bb1f7966a10f661",
+            "pre-2024.11 direct RTMR1 must reproduce the live TD capture"
+        );
     }
 }

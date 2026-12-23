@@ -12,6 +12,9 @@
 //!
 //! The direct-runtime cases separately check RTMR2 from metadata and captured
 //! expectations without requiring a kernel image or full event logs.
+//! The tdvf-before-202411 case checks MRTD, RTMR0, RTMR1 and RTMR2 against a live TD
+//! capture with OVMF 2024.02-3+tdx1.0 and needs the kernel and initrd downloaded by
+//! tests/fetch_fixtures.sh.
 
 use std::path::{Path, PathBuf};
 
@@ -36,7 +39,7 @@ fn ovmf_path() -> PathBuf {
 
 /// The OVMF version string to pass to `Machine::builder().ovmf_version(...)` for a given fixture.
 /// `upstream-edk2-<YYYYMM>` fixtures pin their own versioned firmware built from the matching `edk2-stableYYYYMM` tag (see tests/fixtures/README.md).
-/// Every other fixture uses the shared `OVMF.fd`, built from the Ubuntu `2025.02-3ubuntu2.2` package pinned in tests/fetch_ovmf.sh.
+/// Every other fixture uses the shared `OVMF.fd`, built from the Ubuntu `2025.02-3ubuntu2.2` package pinned in tests/fetch_fixtures.sh.
 fn ovmf_version_for_fixture(name: &str) -> String {
     match name.strip_prefix("upstream-edk2-") {
         Some(suffix) => format!("edk2-stable{suffix}"),
@@ -148,6 +151,112 @@ fn direct_runtime_rtmr2_matches_expected_json() {
     }
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct RuntimeCaptureExpected {
+    mrtd: String,
+    rtmr0: String,
+    rtmr0_events: Vec<String>,
+    rtmr1: String,
+    rtmr1_events: Vec<String>,
+    rtmr2: String,
+    rtmr2_events: Vec<String>,
+}
+
+#[test]
+fn tdvf_before_202411_matches_live_td_capture() {
+    let fixture = fixtures_dir().join("tdvf-before-202411");
+    let metadata_path = fixture.join("metadata-runtime.json");
+    let config: ImageConfig = serde_json::from_reader(
+        std::fs::File::open(&metadata_path).expect("read runtime metadata"),
+    )
+    .expect("parse runtime metadata");
+    let expected: RuntimeCaptureExpected = serde_json::from_reader(
+        std::fs::File::open(fixture.join("expected.json")).expect("read expected.json"),
+    )
+    .expect("parse expected.json");
+
+    // Check that the recorded event sequences reconstruct the captured registers before measuring from inputs.
+    assert_eq!(
+        replay_event_digests(&expected.rtmr0_events),
+        expected.rtmr0,
+        "replayed RTMR0"
+    );
+    assert_eq!(
+        replay_event_digests(&expected.rtmr1_events),
+        expected.rtmr1,
+        "replayed RTMR1"
+    );
+    assert_eq!(
+        replay_event_digests(&expected.rtmr2_events),
+        expected.rtmr2,
+        "replayed RTMR2"
+    );
+
+    let boot_config = config.boot_config.as_ref().expect("boot_config required");
+    let direct = config.direct.as_ref().expect("direct config required");
+    let bios = fixture.join(boot_config.bios.as_deref().expect("bios required"));
+    assert!(
+        bios.is_file(),
+        "{} missing — run `tests/fetch_fixtures.sh`",
+        bios.display()
+    );
+    // tests/fetch_fixtures.sh downloads the kernel and initrd.
+    let kernel = fixture.join(direct.kernel.as_deref().expect("kernel required"));
+    let initrd = fixture.join(direct.initrd.as_deref().expect("initrd required"));
+    let acpi_path = fixture.join(
+        boot_config
+            .acpi_tables
+            .as_deref()
+            .expect("acpi_tables required"),
+    );
+    for input in [&kernel, &initrd] {
+        assert!(
+            input.is_file(),
+            "{} missing — run `tests/fetch_fixtures.sh`",
+            input.display()
+        );
+    }
+
+    let machine = Machine::builder()
+        .maybe_cpu_count(boot_config.cpus)
+        .memory_size(config.memory_size().expect("memory size"))
+        .firmware(bios.to_str().expect("UTF-8 firmware path"))
+        .acpi_tables(acpi_path.to_str().expect("UTF-8 ACPI path"))
+        .kernel(kernel.to_str().expect("UTF-8 kernel path"))
+        .initrd(initrd.to_str().expect("UTF-8 initrd path"))
+        .maybe_kernel_cmdline(direct.cmdline.as_deref())
+        .boot_mode(BootMode::Direct)
+        .metadata_path(&metadata_path)
+        .create_acpi_table(false)
+        // The capture ran QEMU 8.2.2, which writes the initrd size and load address into the kernel setup header before OVMF hashes the kernel.
+        .qemu_release((8, 2))
+        // An OVMF version before 2024.11 also selects the page order of the capture's host stack, which adds all pages of a TDVF section before extending them.
+        .ovmf_version(parse_ovmf_version("2024.02-3+tdx1.0").expect("OVMF version"))
+        .build();
+    // Check the public measurement path against the captured registers without using the recorded event digests as inputs.
+    assert_eq!(
+        hex::encode(machine.measure_mrtd().unwrap()),
+        expected.mrtd,
+        "MRTD must reproduce the live TD capture"
+    );
+    assert_eq!(
+        hex::encode(machine.measure_rtmr0().unwrap()),
+        expected.rtmr0,
+        "RTMR0 must reproduce the live TD capture"
+    );
+    assert_eq!(
+        hex::encode(machine.measure_rtmr1().unwrap()),
+        expected.rtmr1,
+        "RTMR1 must reproduce the live TD capture"
+    );
+    // This firmware appends `initrd=initrd` to the command line that RTMR2 measures before the initrd.
+    assert_eq!(
+        hex::encode(machine.measure_rtmr2().unwrap()),
+        expected.rtmr2,
+        "RTMR2 must reproduce the live TD capture"
+    );
+}
+
 /// Reads metadata.json and returns the parsed config plus its path, for the caller to resolve fixture-relative fields and build a Machine to measure platform registers on.
 fn machine_for(fixture: &Path) -> (ImageConfig, PathBuf) {
     let raw = std::fs::read_to_string(fixture.join("metadata.json")).expect("read metadata.json");
@@ -159,7 +268,11 @@ fn machine_for(fixture: &Path) -> (ImageConfig, PathBuf) {
 fn shared_ovmf_present() {
     assert!(
         ovmf_path().is_file(),
-        "tests/fixtures/OVMF.fd missing — run `tests/fetch_ovmf.sh`"
+        "tests/fixtures/OVMF.fd missing — run `tests/fetch_fixtures.sh`"
+    );
+    assert!(
+        fixtures_dir().join("OVMF-2024.02-3+tdx1.0.fd").is_file(),
+        "tests/fixtures/OVMF-2024.02-3+tdx1.0.fd missing — run `tests/fetch_fixtures.sh`"
     );
 }
 
@@ -193,7 +306,7 @@ impl PlatformFixture {
 
         if !bios.is_file() {
             panic!(
-                "firmware file missing for {name}: {} — run `tests/fetch_ovmf.sh`",
+                "firmware file missing for {name}: {} — run `tests/fetch_fixtures.sh`",
                 bios.display()
             );
         }
@@ -406,9 +519,10 @@ fn measure_selected_mrtd_and_rtmr1_matches_individual_digests() {
     let initrd = directory.path().join("initrd.img");
     std::fs::write(&kernel, pe_kernel::synthetic_pe_kernel()).expect("write synthetic kernel");
     std::fs::write(&initrd, vec![0xab; 0x1000]).expect("write temporary initrd");
+    let missing_qcow2 = directory.path().join("missing.qcow2");
 
-    // Leave ACPI and OVMF version unset to verify MRTD + RTMR1 do not require RTMR0 or RTMR2 inputs.
-    let machine = Machine::builder()
+    // Leave ACPI and the kernel command line unset to verify MRTD and RTMR1 do not need those RTMR0 and RTMR2 inputs.
+    let mut machine = Machine::builder()
         .memory_size(config.memory_size().expect("memory_size"))
         .firmware(firmware.to_str().unwrap())
         .kernel(kernel.to_str().unwrap())
@@ -417,6 +531,7 @@ fn measure_selected_mrtd_and_rtmr1_matches_individual_digests() {
         .metadata_path(&metadata_path)
         .create_acpi_table(false)
         .qemu_release((9, 2))
+        .ovmf_version((2024, 11))
         .build();
 
     let selected = machine
@@ -434,6 +549,72 @@ fn measure_selected_mrtd_and_rtmr1_matches_individual_digests() {
     assert_eq!(selected.rtmr1, machine.measure_rtmr1().unwrap());
     assert!(selected.rtmr0.is_empty());
     assert!(selected.rtmr2.is_empty());
+
+    // Omitting OVMF makes the page order of MRTD and the separator placement of RTMR0 and RTMR1 ambiguous.
+    // The indirect boot disk does not exist, so the version check must fail before any boot input is read.
+    machine.ovmf_version = None;
+    machine.qcow2 = Some(missing_qcow2.to_str().unwrap());
+    for boot_mode in [BootMode::Direct, BootMode::Indirect] {
+        machine.boot_mode = boot_mode;
+        for result in [
+            machine.measure_mrtd(),
+            machine.measure_rtmr0(),
+            machine.measure_rtmr1(),
+        ] {
+            let error = result.unwrap_err();
+            assert!(
+                error
+                    .root_cause()
+                    .to_string()
+                    .contains("OVMF version is required"),
+                "{error:#}"
+            );
+        }
+    }
+}
+
+#[test]
+fn direct_rtmr1_places_separator_at_ovmf_2024_11_cutoff() {
+    let directory = tempfile::tempdir().unwrap();
+    let kernel = directory.path().join("vmlinuz");
+    std::fs::write(&kernel, pe_kernel::synthetic_pe_kernel()).unwrap();
+    // QEMU 10.2 leaves the synthetic kernel unpatched, so only the OVMF version varies between cases.
+    let mut machine = Machine::builder()
+        .kernel(kernel.to_str().unwrap())
+        .boot_mode(BootMode::Direct)
+        .metadata_path(directory.path())
+        .create_acpi_table(false)
+        .qemu_release((10, 2))
+        .build();
+    let selection = MeasurementSelection {
+        rtmr1: true,
+        ..MeasurementSelection::default()
+    };
+
+    // The expected digests were computed offline with Node.js by extending a zeroed RTMR1 with the kernel's Authenticode digest and the ordered SHA-384 event digests.
+    // Starting with OVMF 2024.11, RTMR1 includes the separator digest for four zero bytes immediately after the EFI application event.
+    for (version, expected) in [
+        (
+            (2024, 8),
+            "3e6bff2aa8dec5f149e8710c9fa873bd87c2db372ad79286cd1139273679a4dd8f4eac4ef2722ddd8070f7a9f45e5372",
+        ),
+        (
+            (2024, 11),
+            "ff23556bb6fbe26121447491685064de188f9614dbbbe9b3dd17f5af8d24b742108f7cbf3f286499439b9e9240a4acaf",
+        ),
+    ] {
+        machine.ovmf_version = Some(version);
+
+        // Check each public entry point against the fixed digest because both can agree while choosing the wrong layout.
+        let individual = machine.measure_rtmr1().unwrap();
+        let selected = machine.measure_selected(selection).unwrap();
+        assert_eq!(hex::encode(individual), expected, "RTMR1 for {version:?}");
+        assert_eq!(
+            hex::encode(selected.rtmr1),
+            expected,
+            "selected RTMR1 for {version:?}"
+        );
+    }
 }
 
 #[test]

@@ -8,7 +8,7 @@
 # need Docker or KVM on the developer's machine.
 #
 # Requirements: Docker, and `tests/fixtures/OVMF.fd` already
-# fetched (run tests/fetch_ovmf.sh first).
+# fetched (run tests/fetch_fixtures.sh first).
 #
 # For the `canonical-defaults` fixture (no `qemu` block — falls through to
 # Canonical direct-boot args, which hardcode `-accel kvm`) this additionally
@@ -35,7 +35,7 @@ if [[ ! -x "$tdx_measure" ]]; then
     exit 1
 fi
 if [[ ! -f "$fixtures/OVMF.fd" ]]; then
-    echo "$fixtures/OVMF.fd missing; run $here/fetch_ovmf.sh first" >&2
+    echo "$fixtures/OVMF.fd missing; run $here/fetch_fixtures.sh first" >&2
     exit 1
 fi
 
@@ -50,7 +50,7 @@ distro_for() {
 }
 
 # `upstream-edk2-<YYYYMM>` fixtures pin their own versioned firmware built from the matching `edk2-stableYYYYMM` tag (see tests/fixtures/README.md).
-# Every other fixture uses the shared OVMF.fd, built from the Ubuntu `2025.02-3ubuntu2.2` package pinned in tests/fetch_ovmf.sh.
+# Every other fixture uses the shared OVMF.fd, built from the Ubuntu `2025.02-3ubuntu2.2` package pinned in tests/fetch_fixtures.sh.
 ovmf_version_for() {
     case "$1" in
         upstream-edk2-*) echo "edk2-stable${1#upstream-edk2-}" ;;
@@ -66,7 +66,7 @@ for dir in "$fixtures"/*/; do
     # The virtual firmware filename is fixture-specific and is declared by its metadata.
     bios="$(jq -er '.boot_config.bios' "$dir/metadata.json")"
     if [[ ! -f "$dir/$bios" ]]; then
-        echo "$dir/$bios missing; run $here/fetch_ovmf.sh first" >&2
+        echo "$dir/$bios missing; run $here/fetch_fixtures.sh first" >&2
         fail+=1
         continue
     fi

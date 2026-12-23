@@ -189,8 +189,27 @@ fn extract_kernel_version_from_cmdline(cmdline: &str) -> Result<String> {
     );
 }
 
+fn build_rtmr1_indirect_log(
+    gpt_hash: Vec<u8>,
+    shim_hash: Vec<u8>,
+    grub_hash: Vec<u8>,
+    separator_in_rtmr0: bool,
+) -> Vec<Vec<u8>> {
+    let mut rtmr1_log = vec![measure_sha384(b"Calling EFI Application from Boot Option")];
+    // OVMF measures the boot-services separator into RTMR0 before upstream 2024.11 and into RTMR1 starting with upstream 2024.11.
+    if !separator_in_rtmr0 {
+        rtmr1_log.push(measure_sha384(&[0x00, 0x00, 0x00, 0x00])); // Separator
+    }
+    rtmr1_log.push(gpt_hash);
+    rtmr1_log.push(shim_hash);
+    rtmr1_log.push(grub_hash);
+    rtmr1_log.push(measure_sha384(b"Exit Boot Services Invocation"));
+    rtmr1_log.push(measure_sha384(b"Exit Boot Services Returned with Success"));
+    rtmr1_log
+}
+
 /// Main function to measure RTMR1 from a qcow2 disk image
-pub fn measure_rtmr1_from_qcow2(qcow2_path: &str) -> Result<Vec<u8>> {
+pub fn measure_rtmr1_from_qcow2(qcow2_path: &str, separator_in_rtmr0: bool) -> Result<Vec<u8>> {
     // Extract bootloader files
     let gpt_data = extract_gpt_event_data(qcow2_path)?;
     let shim_data = guestfish_download(qcow2_path, "/boot/efi/EFI/ubuntu/shimx64.efi")?;
@@ -201,16 +220,7 @@ pub fn measure_rtmr1_from_qcow2(qcow2_path: &str) -> Result<Vec<u8>> {
     let shim_hash = authenticode_sha384_hash(&shim_data).context("Failed to compute shim hash")?;
     let grub_hash = authenticode_sha384_hash(&grub_data).context("Failed to compute grub hash")?;
 
-    // Compute RTMR1 log
-    let rtmr1_log = vec![
-        measure_sha384(b"Calling EFI Application from Boot Option"),
-        measure_sha384(&[0x00, 0x00, 0x00, 0x00]), // Separator
-        gpt_hash,
-        shim_hash,
-        grub_hash,
-        measure_sha384(b"Exit Boot Services Invocation"),
-        measure_sha384(b"Exit Boot Services Returned with Success"),
-    ];
+    let rtmr1_log = build_rtmr1_indirect_log(gpt_hash, shim_hash, grub_hash, separator_in_rtmr0);
 
     debug_print_log("RTMR1", &rtmr1_log);
     Ok(measure_log(&rtmr1_log))
@@ -293,6 +303,37 @@ mod tests {
             err.to_string()
                 .contains("Could not extract kernel version from command line"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn indirect_rtmr1_log_omits_separator_when_measured_in_rtmr0() {
+        // Use synthetic digests to test event ordering independently of disk extraction and Authenticode hashing.
+        let gpt = measure_sha384(b"gpt");
+        let shim = measure_sha384(b"shim");
+        let grub = measure_sha384(b"grub");
+        let mut expected = vec![
+            measure_sha384(b"Calling EFI Application from Boot Option"),
+            measure_sha384(&[0u8; 4]),
+            gpt.clone(),
+            shim.clone(),
+            grub.clone(),
+            measure_sha384(b"Exit Boot Services Invocation"),
+            measure_sha384(b"Exit Boot Services Returned with Success"),
+        ];
+
+        assert_eq!(
+            build_rtmr1_indirect_log(gpt.clone(), shim.clone(), grub.clone(), false),
+            expected,
+            "the boot-services separator belongs after the EFI application marker"
+        );
+
+        // Remove the separator at its expected position so the RTMR0 case must preserve every other RTMR1 event in order.
+        expected.remove(1);
+        assert_eq!(
+            build_rtmr1_indirect_log(gpt, shim, grub, true),
+            expected,
+            "only the boot-services separator should be omitted from RTMR1"
         );
     }
 }
