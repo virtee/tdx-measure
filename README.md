@@ -22,7 +22,7 @@ This project is a fork of dstack-mr from the [Dstack-TEE/dstack](https://github.
 
 ### Options
 ```
-      --boot-mode <BOOT_MODE>               Override the boot mode inferred from metadata [possible values: direct, indirect]
+      --boot-mode <BOOT_MODE>               Override the boot mode inferred from metadata [possible values: direct, indirect, uki]
       --json                                Output JSON
       --json-file <JSON_FILE>               Output JSON to file
       --measurements <MEASUREMENTS>         Calculate only the listed measurements (comma-separated: mrtd,rtmr0,rtmr1,rtmr2)
@@ -71,10 +71,10 @@ Metadata fields that none of the selected measurements use may be omitted.
 
 | Measurement | Required metadata | Version requirements |
 | --- | --- | --- |
-| MRTD | <ul><li>Direct and indirect boot: <code>boot_config.bios</code></li></ul> | <ul><li>Direct and indirect boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li></ul> |
-| RTMR0 | <ul><li>Direct and indirect boot: <code>boot_config.bios</code>, <code>boot_config.memory</code>, <code>boot_config.acpi_tables</code>, plus <code>boot_config.smbios</code> for OVMF 2025.05 or later</li><li>Indirect boot also needs: <code>boot_config.boot_order</code>, <code>boot_config.path_boot_xxxx</code>, plus <code>indirect.qcow2</code>, <code>indirect.boot_current</code> or <code>indirect.shim_fallback</code> for firmware without Secure Boot support (see <a href="#shim-fallback-boot">Shim fallback boot</a>)</li></ul> | <ul><li>Direct and indirect boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li></ul> |
-| RTMR1 | <ul><li>Direct boot: <code>direct.kernel</code>; optional <code>direct.initrd</code> (when supplied and OVMF measures a patched kernel, also set <code>boot_config.memory</code> to the guest's configured RAM size)</li><li>Indirect boot: <code>indirect.qcow2</code> or <code>indirect.disk</code> (mutually exclusive; use <code>indirect.disk</code> inside the TD), plus <code>boot_config.bios</code> unless <code>indirect.shim_fallback</code> or <code>indirect.boot_current</code> (with <code>boot_config.path_boot_xxxx</code>) is set</li></ul> | <ul><li>Direct and indirect boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li><li>Direct boot also needs: QEMU version (via <code>--distribution</code> or <code>--qemu-version</code>)</li></ul> |
-| RTMR2 | <ul><li>Direct boot: <code>direct</code> section (may be empty); optional <code>direct.initrd</code> and <code>direct.cmdline</code> (defaults to an empty command line)</li><li>Indirect boot: <code>indirect.qcow2</code> or <code>indirect.disk</code> (mutually exclusive; use <code>indirect.disk</code> inside the TD), nonempty <code>indirect.cmdline</code> (including a <code>BOOT_IMAGE</code> entry that identifies the kernel version), <code>indirect.mok_list</code>, <code>indirect.mok_list_trusted</code>, <code>indirect.mok_list_x</code>, plus <code>boot_config.bios</code> unless <code>indirect.shim_fallback</code> or <code>indirect.boot_current</code> (with <code>boot_config.path_boot_xxxx</code>) is set</li></ul> | <ul><li>Direct boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li><li>Indirect boot: no version flag required</li></ul> |
+| MRTD | <ul><li>Direct, indirect, and UKI boot: <code>boot_config.bios</code></li></ul> | <ul><li>Direct, indirect, and UKI boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li></ul> |
+| RTMR0 | <ul><li>Direct, indirect, and UKI boot: <code>boot_config.bios</code>, <code>boot_config.memory</code>, <code>boot_config.acpi_tables</code>, plus <code>boot_config.smbios</code> for OVMF 2025.05 or later</li><li>Indirect and UKI boot also need: <code>boot_config.boot_order</code>, <code>boot_config.path_boot_xxxx</code></li><li>Indirect boot with firmware without Secure Boot support also needs: <code>indirect.qcow2</code>, <code>indirect.boot_current</code> or <code>indirect.shim_fallback</code> (see <a href="#shim-fallback-boot">Shim fallback boot</a>)</li></ul> | <ul><li>Direct, indirect, and UKI boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li></ul> |
+| RTMR1 | <ul><li>Direct boot: <code>direct.kernel</code>; optional <code>direct.initrd</code> (when supplied and OVMF measures a patched kernel, also set <code>boot_config.memory</code> to the guest's configured RAM size)</li><li>Indirect boot: <code>indirect.qcow2</code> or <code>indirect.disk</code> (mutually exclusive; use <code>indirect.disk</code> inside the TD), plus <code>boot_config.bios</code> unless <code>indirect.shim_fallback</code> or <code>indirect.boot_current</code> (with <code>boot_config.path_boot_xxxx</code>) is set</li><li>UKI boot: <code>uki.qcow2</code> or <code>uki.disk</code> (mutually exclusive; use <code>uki.disk</code> inside the TD)</li></ul> | <ul><li>Direct, indirect, and UKI boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li><li>Direct boot also needs: QEMU version (via <code>--distribution</code> or <code>--qemu-version</code>)</li></ul> |
+| RTMR2 | <ul><li>Direct boot: <code>direct</code> section (may be empty); optional <code>direct.initrd</code> and <code>direct.cmdline</code> (defaults to an empty command line)</li><li>Indirect boot: <code>indirect.qcow2</code> or <code>indirect.disk</code> (mutually exclusive; use <code>indirect.disk</code> inside the TD), nonempty <code>indirect.cmdline</code> (including a <code>BOOT_IMAGE</code> entry that identifies the kernel version), <code>indirect.mok_list</code>, <code>indirect.mok_list_trusted</code>, <code>indirect.mok_list_x</code>, plus <code>boot_config.bios</code> unless <code>indirect.shim_fallback</code> or <code>indirect.boot_current</code> (with <code>boot_config.path_boot_xxxx</code>) is set</li><li>UKI boot: <code>uki.qcow2</code> or <code>uki.disk</code> (mutually exclusive; use <code>uki.disk</code> inside the TD)</li></ul> | <ul><li>Direct boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li><li>Indirect and UKI boot: no version flag required</li></ul> |
 
 Once you know which inputs your measurements require, use the following rules to set file paths and determine what the tool can derive or look up for you:
 
@@ -241,6 +241,9 @@ Create `metadata.json` file with the below metadata:
     - `serial` *(optional)*: value passed to `-serial`.
       When omitted, no `-serial` flag is emitted.
       **Only `"stdio"` is currently supported**; the field is rejected at parse time if set to anything else.
+
+The boot section selects the boot mode when `--boot-mode` is omitted: `direct`, `indirect`, or [`uki`](#uki-boot); specify at most one.
+Without one, only platform measurements (`mrtd`, `rtmr0`) work, defaulting to direct boot unless `--boot-mode` overrides it.
 
 - `direct`: Direct boot specific configuration used to compute RTMR[1] and RTMR[2].
   The following list is complete; any other key causes a metadata parse error.
@@ -474,6 +477,53 @@ cd .. && sudo tdx-measure metadata.json --ovmf-version <OVMF version> --json
 Inside the TD, `/boot/efi/NvVars` tells nothing about the running boot, since OVMF writes it during the boot, so tdx-measure requires `boot_current` or `shim_fallback` with `disk`.
 The measurement matches the running boot only while the files it measured are unchanged: the GPT of `disk` (e.g. cloud-init's `growpart` rewrites it on the first boot), shim, Grub, the kernel and the initrd.
 
+### UKI Boot
+
+A Unified Kernel Image (UKI) bundles systemd-stub with the kernel (`.linux` section), the initrd (`.initrd`) and the kernel command line (`.cmdline`), e.g. as built by `ukify`.
+OVMF starts it as the removable-media loader `EFI/BOOT/BOOTX64.EFI` on the ESP, systemd-stub starts the kernel, and the kernel EFI stub measures the command line and the initrd.
+tdx-measure reads the UKI from the disk and its sections, so `metadata.json` only names the disk:
+
+```
+{
+  "boot_config": { ... as for indirect boot ... },
+  "uki": {
+    "qcow2": "[path to the disk image with the UKI as /boot/efi/EFI/BOOT/BOOTX64.EFI]"
+  }
+}
+```
+
+- `uki`: UKI boot specific configuration used to compute RTMR[1] and RTMR[2]
+  - `qcow2`: Path to guest OS disk image in QCOW2 format, whose ESP is mounted at `/boot/efi`.
+  - `disk`, `rootfs`: Instead of `qcow2`, as for [indirect boot](#measuring-inside-the-td); `extract_config_files.py` prints the boot disk inside the TD.
+
+`RTMR[1]` holds the GPT, the UKI and the kernel; `RTMR[2]` holds the command line as systemd-stub passes it and the initrd.
+tdx-measure logs the systemd-stub, kernel EFI stub and kernel versions it reads from the UKI, the command line and the initrd size, and `--transcript` includes them.
+How systemd-stub mangles `.cmdline` depends on its version, which tdx-measure reads from the `.sdmagic` section:
+
+| systemd-stub | Distributions | `.cmdline` as passed to the kernel |
+|---|---|---|
+| 252.3 to 252.5 | Early systemd 252 | Control characters turned into spaces (trailing spaces preserved) |
+| 252.6 to 254.x | veLinux, Debian 12 (252.39) | Control characters turned into spaces, trailing spaces trimmed |
+| 255.0 to 255.x | Ubuntu 24.04 (255.4) | Control characters and DEL turned into spaces, leading and trailing whitespace trimmed (empty or all-whitespace `.cmdline` rejected) |
+
+Like systemd-stub, tdx-measure uses the last section whose name starts with the expected one, e.g. `.initrdX` after `.initrd`.
+`RTMR[0]` is measured as for indirect boot, without `SbatLevel`.
+Only this layout is supported: the UKI is the removable-media loader `EFI/BOOT/BOOTX64.EFI` on the ESP of the boot disk, which OVMF starts from the boot option it creates for the disk.
+UKIs that systemd-boot starts, e.g. from `EFI/Linux`, or that a boot option starts from another path are not, since the boot chain and its measurements differ.
+
+tdx-measure fails rather than mispredict for:
+- systemd-stub before 252.3, which passes `.cmdline` unmangled, and 256 or later, which measures the UKI sections into the RTMRs itself.
+- `.pcrsig*` / `.pcrpkey*` sections, `EFI/BOOT/BOOTX64.EFI.extra.d`, `loader/addons` and `loader/credentials` on the ESP, from which systemd-stub extends the command line or the initrd.
+- Kernels whose EFI stub predates version 1.0, which systemd-stub starts through the EFI handover protocol.
+- An `.initrd` section with `noinitrd` anywhere in the command line, with which the kernel may ignore the initrd.
+- Sections whose `VirtualSize` exceeds 1 GiB.
+
+Other sections are accepted, e.g. `.dtb`, which systemd-stub installs as a devicetree without changing the command line or the initrd, and `.ucode`, `.dtbauto` and `.profile`, which only systemd-stub 256 and later process.
+
+The kernel EFI stub must measure into the TDX RTMRs: Linux 6.9 and later do, and so do Ubuntu 24.04's 6.8 kernels (validated with 6.8.0-51 and 6.8.0-147) and veLinux's 6.6.63 kernel, which backports it; upstream 6.6.y kernels do not.
+tdx-measure reads the kernel version from the setup header of `.linux` and warns, without failing, when it is older than 6.9 or unknown, since the version alone cannot tell whether a distribution backported the measurement.
+The prediction also assumes that OVMF starts the UKI from the boot option it creates for the disk, which passes no load options: systemd-stub would otherwise use them as the command line, unless Secure Boot is enabled.
+
 ### Secure Boot
 
 OVMF can be built with Secure Boot support (`SECURE_BOOT_ENABLE`).
@@ -498,7 +548,7 @@ The tool reports an error if the variable store of such firmware contains a non-
 
 The transcript flag makes it possible to generate a human-readable transcript from the different binary configuration files.
 The command line tool `iasl` needs to be installed in order to disassembled the ACPI tables and include its representation in the transcript.
-Transcripts include ACPI and boot-variable details only when RTMR0 is selected, and the command line and indirect-boot MOK/SBAT details only when RTMR2 is selected.
+Transcripts include ACPI and boot-variable details only when RTMR0 is selected, and the command line, UKI details, and indirect-boot MOK/SBAT details only when RTMR2 is selected.
 `indirect.sbat_level` is optional and is used only for the transcript, not for measurement.
 MRTD-only and RTMR1-only transcripts contain the transcript header without unrelated metadata sections.
 
@@ -608,6 +658,9 @@ In this mode, the `kernel`, optional `initrd` and the kernel `cmdline` are direc
 2) Indirect Boot:
 With this method, `tdvirsh` is used to run TDs, the boot chain is more complex and involves `OVMF`, a `SHIM`, `Grub`, and finally the `kernel`+`initrd` image.
 
+3) [UKI Boot](#uki-boot):
+`OVMF` starts a Unified Kernel Image on the ESP, whose systemd-stub starts the `kernel` with the `initrd` and the `cmdline` it embeds.
+
 ### What goes in the measurements
 
 TDX attestation reports expose 4 measurement registers (MR).
@@ -617,7 +670,7 @@ The first one, `MRTD`, represent the measurements for the TD virtual firmware bi
 Three other runtime measurement registers (`RTMR`) correspond to different boot stages and vary depending on the boot chain.
 
 `RTMR[0]` contains firmware configuration and platform-specific measurements:
-- **Direct and indirect boot:**
+- **Direct, indirect, and UKI boot:**
   - The TD HOB, which describes the memory accessible to the TD.
   - The configuration firmware volume (CFV), which holds the firmware's initial UEFI variable store.
   - [Upstream OVMF 2025.05 and later] The `BootMenu` fw_cfg item (see [Known Limitations](#known-limitations)).
@@ -631,12 +684,13 @@ Three other runtime measurement registers (`RTMR`) correspond to different boot 
 - **Direct boot only:**
   - [Upstream OVMF 2025.05 and later] The `bootorder` fw_cfg item.
   - Boot variables (`BootOrder` and `Boot####` entries) generated by the tool, with one boot entry before upstream OVMF 2025.05 and two from 2025.05 on.
-- **Indirect boot only:**
+- **Indirect and UKI boot:**
   - Boot variables (`BootOrder` and `Boot####` entries) read from the supplied files.
+- **Indirect boot only:**
   - The [SbatLevel](https://github.com/rhboot/shim/blob/main/SbatLevel_Variable.txt) variable, twice on a [shim fallback boot](#shim-fallback-boot).
 
 `RTMR[1]` contains measurements of:
-- **Direct and indirect boot:**
+- **Direct, indirect, and UKI boot:**
   - The `EV_EFI_ACTION` events "Calling EFI Application from Boot Option", "Exit Boot Services Invocation", and "Exit Boot Services Returned with Success".
   - [Upstream OVMF 2024.11 and later] The boot-services separator.
 - **Direct boot only:**
@@ -646,6 +700,10 @@ Three other runtime measurement registers (`RTMR`) correspond to different boot 
   - [On a [shim fallback boot](#shim-fallback-boot)] `BOOTX64.EFI` and `fbx64.efi`.
   - `shim`.
   - `grub`.
+- **[UKI boot](#uki-boot) only:**
+  - The GUID Partition Table (GPT).
+  - The UKI.
+  - The kernel in the UKI.
 
 For direct boot, the QEMU and OVMF versions determine whether `RTMR[1]` reflects the original kernel or the kernel with QEMU's setup-header patch.
 QEMU 10.0 [makes the unpatched kernel available as `etc/boot/kernel`](https://gitlab.com/qemu-project/qemu/-/commit/f2594d928444), but OVMF only [prefers that copy starting with upstream 2025.02](https://github.com/tianocore/edk2/commit/20df7c42bd44).
@@ -661,7 +719,7 @@ The following table summarizes the patching rules:
 | 10.2 or later | Any | Unpatched |
 
 `RTMR[2]` contains measurements of:
-- **Direct and indirect boot:**
+- **Direct, indirect, and UKI boot:**
   - The kernel command line (`cmdline`).
   - The initial RAM disk (`initrd`).
 - **Direct boot only:**
@@ -671,6 +729,8 @@ The following table summarizes the patching rules:
 - **Indirect boot only:**
   - The machine owner key [(MOK) variables](https://github.com/rhboot/shim/blob/main/MokVars.txt) `MokList`, `MokListX`, and `MokListTrusted`, measured before the command line, and twice on a [shim fallback boot](#shim-fallback-boot).
   - The supplied command line is measured, and the initrd is extracted from the guest disk image using the kernel version in the command line's `BOOT_IMAGE` entry.
+- **[UKI boot](#uki-boot) only:**
+  - The command line and the initrd come from the UKI, and each is measured only if the UKI contains it.
 
 ### Known Limitations
 

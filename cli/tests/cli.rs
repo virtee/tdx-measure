@@ -6,6 +6,9 @@
 #[path = "cli/helpers.rs"]
 mod helpers;
 
+#[path = "cli/boot_config.rs"]
+mod boot_config;
+
 #[path = "cli/distribution_flag.rs"]
 mod distribution_flag;
 

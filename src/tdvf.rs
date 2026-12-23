@@ -175,7 +175,7 @@ pub fn direct_boot_boot_variable_payloads(ovmf_version: Option<(u16, u8)>) -> Re
 
 /// Returns (boot_order_bytes, boot_entry_numbers) for the given boot mode.
 /// For direct boot, returns simulated BootOrder bytes (OVMF-version-dependent) and an empty entry list.
-/// For indirect boot, reads the boot order file and parses the UINT16 entry numbers.
+/// For indirect and UKI boot, reads the boot order file and parses the UINT16 entry numbers.
 fn parse_boot_order(machine: &Machine) -> Result<(Vec<u8>, Vec<u16>)> {
     match machine.boot_mode {
         BootMode::Direct => {
@@ -184,11 +184,15 @@ fn parse_boot_order(machine: &Machine) -> Result<(Vec<u8>, Vec<u16>)> {
             })?;
             Ok((direct_boot_boot_order_bytes(Some(ovmf_version)), Vec::new()))
         }
-        BootMode::Indirect => {
+        BootMode::Indirect | BootMode::Uki => {
+            let mode = match machine.boot_mode {
+                BootMode::Uki => "UKI boot",
+                _ => "indirect boot",
+            };
             let boot_order = machine
                 .boot_order
                 .filter(|path| !path.is_empty())
-                .ok_or_else(|| anyhow!("Boot order file is required for indirect boot"))?;
+                .ok_or_else(|| anyhow!("Boot order file is required for {mode}"))?;
             let boot_order_data = read_file_data(boot_order)?;
 
             // Validate and parse boot order data
@@ -617,7 +621,9 @@ impl Tdvf {
                 boot_order_data,
                 direct_boot_boot_variable_payloads(machine.ovmf_version)?,
             ),
-            BootMode::Indirect => measured_boot_options(machine, &boot_entries, shim_fallback)?,
+            BootMode::Indirect | BootMode::Uki => {
+                measured_boot_options(machine, &boot_entries, shim_fallback)?
+            }
         };
 
         rtmr0_log.push(measure_sha384(&boot_order_data));
@@ -1429,6 +1435,89 @@ pub(crate) mod tests {
         // Reading Boot0002 propagates the directory read error to the caller.
         let error = load_boot_variable_if_exists(2, &machine).unwrap_err();
         assert!(error.to_string().contains("Boot0002.bin"), "{error}");
+    }
+
+    #[test]
+    fn uki_boot_excludes_sbat_level_and_fw_cfg_bootorder_from_rtmr0() {
+        let dir = tempfile::tempdir().unwrap();
+        let acpi = dir.path().join("acpi_tables.bin");
+        let rsdp = dir.path().join("rsdp.bin");
+        let loader = dir.path().join("table_loader.bin");
+        let boot_order = dir.path().join("BootOrder.bin");
+        let smbios = dir.path().join("smbios.bin");
+        std::fs::write(&acpi, b"acpi").unwrap();
+        std::fs::write(&rsdp, b"rsdp").unwrap();
+        std::fs::write(&loader, b"loader").unwrap();
+        std::fs::write(&boot_order, [0u8, 0]).unwrap();
+        std::fs::write(
+            dir.path().join("Boot0000.bin"),
+            hex::decode(UI_APP_OPTION).unwrap(),
+        )
+        .unwrap();
+        // Minimal valid SMBIOS 3.0 entry point + End-of-Table structure (type 127).
+        let mut smbios_bytes = vec![0u8; 32];
+        smbios_bytes[0..5].copy_from_slice(b"_SM3_");
+        smbios_bytes[6] = 24;
+        smbios_bytes[12..16].copy_from_slice(&4u32.to_le_bytes());
+        smbios_bytes[24..28].copy_from_slice(&[127, 4, 0, 0]);
+        std::fs::write(&smbios, &smbios_bytes).unwrap();
+
+        let (fw, sections) = synthetic_tdvf_image(false);
+        let tdvf = synthetic_tdvf(fw, sections);
+
+        let acpi_s = acpi.to_str().unwrap();
+        let rsdp_s = rsdp.to_str().unwrap();
+        let loader_s = loader.to_str().unwrap();
+        let boot_dir_s = dir.path().to_str().unwrap();
+        let smbios_s = smbios.to_str().unwrap();
+        let boot_order_s = boot_order.to_str().unwrap();
+
+        let build = |boot_mode: BootMode, has_boot_order: bool| {
+            Machine::builder()
+                .cpu_count(4)
+                .memory_size(0x80000000)
+                .firmware("")
+                .kernel_cmdline("")
+                .acpi_tables(acpi_s)
+                .rsdp(rsdp_s)
+                .table_loader(loader_s)
+                .boot_order(if has_boot_order { boot_order_s } else { "" })
+                .path_boot_xxxx(boot_dir_s)
+                .smbios(smbios_s)
+                .boot_mode(boot_mode)
+                .metadata_path(dir.path())
+                .create_acpi_table(false)
+                .maybe_ovmf_version(crate::parse_ovmf_version("edk2-stable202505"))
+                .build()
+        };
+
+        let uki_machine = build(BootMode::Uki, true);
+        let indirect_machine = build(BootMode::Indirect, true);
+        let uki_log = tdvf.build_rtmr0_log(&uki_machine, false).unwrap();
+        let indirect_log = tdvf.build_rtmr0_log(&indirect_machine, false).unwrap();
+
+        let sbat = measure_tdx_efi_variable(
+            "605DAB50-E046-4300-ABB6-3DD810DD8B23",
+            "SbatLevel",
+            Some(b"sbat,1,2021030218\n"),
+        )
+        .unwrap();
+        let fw_cfg_bootorder = measure_sha384(FW_CFG_BOOTORDER);
+        let ui_app_hash = measure_sha384(&hex::decode(UI_APP_OPTION).unwrap());
+
+        // UKI RTMR0 matches indirect RTMR0 without the trailing SbatLevel, excludes FW_CFG_BOOTORDER,
+        // and measures BootOrder + Boot0000 from disk.
+        assert_eq!(indirect_log.len(), uki_log.len() + 1);
+        assert_eq!(indirect_log[..uki_log.len()], uki_log[..]);
+        assert_eq!(indirect_log.last().unwrap(), &sbat);
+        assert!(!uki_log.contains(&sbat));
+        assert!(!uki_log.contains(&fw_cfg_bootorder));
+        assert_eq!(uki_log.last().unwrap(), &ui_app_hash);
+
+        // Missing BootOrder on UKI boot reports a UKI-specific diagnostic.
+        let missing_order = build(BootMode::Uki, false);
+        let err = parse_boot_order(&missing_order).unwrap_err().to_string();
+        assert!(err.contains("UKI boot"), "unexpected error: {err}");
     }
 
     #[test]

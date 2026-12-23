@@ -256,7 +256,7 @@ def main():
     disk = boot_disk()
     if disk:
         print(
-            f"\nCandidate boot disk backing /boot/efi (verify it matches the firmware boot disk for indirect.disk): {disk}"
+            f"\nCandidate boot disk backing /boot/efi (verify it matches the firmware boot disk for indirect.disk or uki.disk): {disk}"
         )
 
 if __name__ == "__main__":

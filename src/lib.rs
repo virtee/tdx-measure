@@ -15,6 +15,7 @@ pub use tdvf::{
     direct_boot_boot_order_bytes, direct_boot_boot_variable_payloads, load_option_starts_fallback,
     ovmf_exposes_smbios_measurement,
 };
+pub use uki::UkiInfo;
 
 use util::{measure_log, measure_sha384};
 
@@ -28,6 +29,7 @@ mod num;
 mod secure_boot;
 mod smbios;
 mod tdvf;
+mod uki;
 mod util;
 mod varstore;
 
@@ -318,10 +320,12 @@ pub struct DirectBoot {
     pub cmdline: Option<String>,
 }
 
-/// Indirect boot specific information
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IndirectBoot {
+/// The disk that indirect and UKI boot read the boot chain from: a disk image on the host, or the boot disk of the
+/// running TD
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BootDiskConfig {
     /// Guest disk image, to measure on the host
+    #[serde(default)]
     pub qcow2: Option<String>,
     /// Raw boot disk of the running TD (e.g. `/dev/vda`), to measure inside it instead of `qcow2`
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -329,6 +333,26 @@ pub struct IndirectBoot {
     /// Where the root filesystem of `disk` is mounted; `/` when omitted
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootfs: Option<String>,
+}
+
+impl BootDiskConfig {
+    /// Validate that at most one of `qcow2` and `disk` is given for `mode`.
+    /// Neither is fine for `--platform-only`; the measurements that need the disk report its absence.
+    fn validate(&self, mode: &str) -> Result<(), String> {
+        let set = |p: &Option<String>| p.as_deref().is_some_and(|p| !p.is_empty());
+        if set(&self.qcow2) && set(&self.disk) {
+            Err(format!("Cannot specify both qcow2 and disk for {mode}"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Indirect boot specific information
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndirectBoot {
+    #[serde(flatten)]
+    pub boot_disk: BootDiskConfig,
     pub cmdline: Option<String>,
     pub mok_list: Option<String>,
     pub mok_list_trusted: Option<String>,
@@ -342,6 +366,14 @@ pub struct IndirectBoot {
     pub boot_current: Option<String>,
 }
 
+/// Boot through a Unified Kernel Image (systemd-stub) that OVMF starts as `EFI/BOOT/BOOTX64.EFI` on the ESP; the
+/// kernel, the initrd and the command line are read from its sections
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UkiBoot {
+    #[serde(flatten)]
+    pub boot_disk: BootDiskConfig,
+}
+
 /// Complete image configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageConfig {
@@ -351,24 +383,18 @@ pub struct ImageConfig {
     pub direct: Option<DirectBoot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub indirect: Option<IndirectBoot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uki: Option<UkiBoot>,
 }
 
 impl ImageConfig {
-    /// Validate that exactly one boot mode is specified
+    /// Validate that at most one boot mode is specified, and that indirect and UKI boot name at most one disk
     pub fn validate(&self) -> Result<(), String> {
-        match (&self.direct, &self.indirect) {
-            (Some(_), None) => Ok(()),
-            // Neither is fine for `--platform-only`; the measurements that need the image report its absence.
-            (None, Some(indirect)) => {
-                let set = |p: &Option<String>| p.as_deref().is_some_and(|p| !p.is_empty());
-                if set(&indirect.qcow2) && set(&indirect.disk) {
-                    Err("Cannot specify both qcow2 and disk for indirect boot".to_string())
-                } else {
-                    Ok(())
-                }
-            }
-            (Some(_), Some(_)) => Err("Cannot specify both direct and indirect boot".to_string()),
-            (None, None) => Ok(()),
+        match (&self.direct, &self.indirect, &self.uki) {
+            (_, None, None) => Ok(()),
+            (None, Some(indirect), None) => indirect.boot_disk.validate("indirect boot"),
+            (None, None, Some(uki)) => uki.boot_disk.validate("UKI boot"),
+            _ => Err("Specify only one of direct, indirect and uki boot".to_string()),
         }
     }
 
@@ -387,13 +413,27 @@ impl ImageConfig {
         self.indirect.as_ref()
     }
 
+    /// Get UKI boot info
+    pub fn uki_boot(&self) -> Option<&UkiBoot> {
+        self.uki.as_ref()
+    }
+
+    /// The disk that indirect or UKI boot reads the boot chain from, if configured
+    pub fn boot_disk(&self) -> Option<&BootDiskConfig> {
+        match (&self.indirect, &self.uki) {
+            (Some(indirect), _) => Some(&indirect.boot_disk),
+            (None, Some(uki)) => Some(&uki.boot_disk),
+            (None, None) => None,
+        }
+    }
+
     /// Get command line regardless of boot mode
     pub fn cmdline(&self) -> Result<Option<&str>> {
-        match (&self.direct, &self.indirect) {
-            (Some(direct), None) => Ok(direct.cmdline.as_deref()),
-            (None, Some(indirect)) => Ok(indirect.cmdline.as_deref()),
-            (None, None) => Ok(None),
-            (Some(_), Some(_)) => Err(anyhow!("Cannot specify both direct and indirect boot")),
+        match (&self.direct, &self.indirect, &self.uki) {
+            (Some(direct), None, None) => Ok(direct.cmdline.as_deref()),
+            (None, Some(indirect), None) => Ok(indirect.cmdline.as_deref()),
+            (None, None, _) => Ok(None),
+            _ => Err(anyhow!("Specify only one of direct, indirect and uki boot")),
         }
     }
 
@@ -493,6 +533,33 @@ mod tests {
         assert!(config(None, None).validate().is_ok());
         assert!(config(Some(""), Some("/dev/vda")).validate().is_ok());
         assert!(config(Some("a.qcow2"), Some("")).validate().is_ok());
+    }
+
+    #[test]
+    fn image_config_validates_uki_boot() {
+        let parse = |val: serde_json::Value| serde_json::from_value::<ImageConfig>(val).unwrap();
+        let uki = parse(serde_json::json!({ "uki": { "qcow2": "guest.qcow2" } }));
+        assert!(uki.validate().is_ok());
+        assert_eq!(
+            uki.boot_disk().and_then(|d| d.qcow2.as_deref()),
+            Some("guest.qcow2")
+        );
+        assert!(uki.uki_boot().is_some());
+
+        // Reject both qcow2 and disk under uki.
+        let both_disks =
+            parse(serde_json::json!({ "uki": { "qcow2": "guest.qcow2", "disk": "/dev/vda" } }));
+        assert!(both_disks.validate().unwrap_err().contains("UKI boot"));
+
+        // Reject multiple boot sections.
+        let both_modes = parse(serde_json::json!({
+            "direct": { "kernel": "vmlinuz", "initrd": "initrd", "cmdline": "" },
+            "uki": { "qcow2": "guest.qcow2" }
+        }));
+        assert!(both_modes
+            .validate()
+            .unwrap_err()
+            .contains("Specify only one"));
     }
 
     #[test]
@@ -690,6 +757,17 @@ mod tests {
     }
 
     #[test]
+    fn indirect_boot_omitted_qcow2_serializes_as_null() {
+        let omitted: IndirectBoot = serde_json::from_str(
+            r#"{"cmdline":"","mok_list":"a","mok_list_trusted":"b","mok_list_x":"c","sbat_level":"d"}"#,
+        )
+        .expect("deserialize without qcow2");
+        // An omitted qcow2 still serializes as null, as it did before it moved into BootDiskConfig.
+        let serialized = serde_json::to_value(&omitted).expect("serialize without qcow2");
+        assert_eq!(serialized.get("qcow2"), Some(&serde_json::Value::Null));
+    }
+
+    #[test]
     fn every_distribution_default_qemu_version_is_parseable() {
         for name in SUPPORTED_DISTRIBUTIONS.names() {
             let def = SUPPORTED_DISTRIBUTIONS.find(name).unwrap();
@@ -713,7 +791,7 @@ mod tests {
         let both: ImageConfig = serde_json::from_str(r#"{"direct": {}, "indirect": {}}"#).unwrap();
         assert_eq!(
             both.cmdline().unwrap_err().to_string(),
-            "Cannot specify both direct and indirect boot"
+            "Specify only one of direct, indirect and uki boot"
         );
     }
 

@@ -196,30 +196,62 @@ pub(crate) fn authenticode_sha384_hash(data: &[u8]) -> Result<Vec<u8>> {
 
     let file_size = data.len();
 
-    let cert_table_addr_offset = cert_dir_offset;
-    let cert_table_size_offset = cert_dir_offset + 4;
-
-    let cert_table_addr =
-        read_le::<u32>(data, cert_table_addr_offset, "certificate table address")? as usize;
     let cert_table_size =
-        read_le::<u32>(data, cert_table_size_offset, "certificate table size")? as usize;
+        read_le::<u32>(data, cert_dir_offset + 4, "certificate table size")? as usize;
 
-    if cert_table_addr > 0 && cert_table_size > 0 && file_size > sum_of_bytes_hashed {
+    // Step 16 of PE/COFF Authenticode hashing (EDK2 MeasurePeImageAndExtend):
+    // hash trailing data between the end of the sections and the certificate table,
+    // including when the certificate directory is empty (unsigned image with an overlay).
+    if file_size > sum_of_bytes_hashed {
         let trailing_data_len = file_size - sum_of_bytes_hashed;
-
-        if trailing_data_len > cert_table_size {
-            let hashed_trailing_len = trailing_data_len - cert_table_size;
+        if cert_table_size > trailing_data_len {
+            bail!(
+                "PE certificate table size ({cert_table_size}) exceeds trailing data ({trailing_data_len})"
+            );
+        }
+        let hashed_trailing_len = trailing_data_len - cert_table_size;
+        if hashed_trailing_len > 0 {
             let trailing_start = sum_of_bytes_hashed;
-
-            if trailing_start + hashed_trailing_len <= data.len() {
-                hasher.update(&data[trailing_start..trailing_start + hashed_trailing_len]);
-            }
+            hasher.update(&data[trailing_start..trailing_start + hashed_trailing_len]);
         }
     }
-    let remainder = file_size % 8;
-    if remainder != 0 {
-        let padding = vec![0u8; 8 - remainder];
-        hasher.update(&padding);
-    }
     Ok(hasher.finalize().to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pe_kernel::synthetic_pe_kernel;
+
+    #[test]
+    fn authenticode_sha384_hashes_unsigned_trailing_overlay() {
+        let base = synthetic_pe_kernel();
+        let mut overlay_a = base.clone();
+        overlay_a.extend_from_slice(b"TAIL1");
+        let mut overlay_b = base.clone();
+        overlay_b.extend_from_slice(b"TAIL2");
+
+        let hash_base = authenticode_sha384_hash(&base).unwrap();
+        let hash_a = authenticode_sha384_hash(&overlay_a).unwrap();
+        let hash_b = authenticode_sha384_hash(&overlay_b).unwrap();
+
+        // Changing unsigned trailing bytes without changing file length must change the digest.
+        assert_ne!(hash_a, hash_base);
+        assert_ne!(hash_a, hash_b);
+
+        // Matches EDK2 MeasurePeImageAndExtend: headers (excluding checksum and cert dir) + trailing bytes, no 8-byte padding.
+        let checksum_offset = 0x300 + 4 + 20 + 64;
+        let cert_dir_offset = 0x300 + 4 + 20 + 112 + pe::IMAGE_DIRECTORY_ENTRY_SECURITY * 8;
+        let mut expected = Sha384::new();
+        expected.update(&overlay_a[0..checksum_offset]);
+        expected.update(&overlay_a[checksum_offset + 4..cert_dir_offset]);
+        expected.update(&overlay_a[cert_dir_offset + 8..0x1000]);
+        expected.update(b"TAIL1");
+        assert_eq!(hash_a, expected.finalize().to_vec());
+
+        // Certificate table size exceeding trailing data is rejected as in EDK2.
+        let mut bad_cert = overlay_a.clone();
+        bad_cert[cert_dir_offset + 4..cert_dir_offset + 8].copy_from_slice(&16u32.to_le_bytes());
+        assert!(authenticode_sha384_hash(&bad_cert).is_err());
+    }
 }

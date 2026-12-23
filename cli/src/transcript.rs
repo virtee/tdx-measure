@@ -9,10 +9,20 @@ use fs_err as fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
-use tdx_measure::BootMode;
+use tdx_measure::{BootMode, Machine, UkiInfo};
 
 /// Generate a human-readable transcript of metadata files
+#[cfg(test)]
 pub fn generate_transcript(output_file: &Path, inputs: &PreparedInputs<'_>) -> Result<()> {
+    generate_transcript_with_machine(output_file, inputs, &crate::prepared_machine(inputs))
+}
+
+/// Generate a human-readable transcript of metadata files, reusing cached state on `machine`
+pub fn generate_transcript_with_machine(
+    output_file: &Path,
+    inputs: &PreparedInputs<'_>,
+    machine: &Machine<'_>,
+) -> Result<()> {
     let mut output = Vec::new();
 
     writeln!(output, "=== TDX Metadata Transcript ===").unwrap();
@@ -36,7 +46,7 @@ pub fn generate_transcript(output_file: &Path, inputs: &PreparedInputs<'_>) -> R
         write_acpi_tables_with_iasl(&mut output, acpi_tables)?;
 
         // Display boot order and boot variables
-        let shim_fallback = resolve_shim_fallback(inputs, &mut shim_fallback)?;
+        let shim_fallback = resolve_shim_fallback(machine, &mut shim_fallback)?;
         write_boot_variables(
             &mut output,
             &inputs.boot_inputs,
@@ -49,6 +59,11 @@ pub fn generate_transcript(output_file: &Path, inputs: &PreparedInputs<'_>) -> R
     if inputs.selection.rtmr2 {
         // Display command line
         writeln!(output, "=== Kernel Command Line ===").unwrap();
+        // UKI boot reads the command line, the kernel and the initrd from the UKI.
+        let uki_info = match inputs.boot_mode {
+            BootMode::Uki => machine.uki_info()?,
+            _ => None,
+        };
         let cmdline = match inputs.boot_mode {
             BootMode::Direct => inputs.boot_inputs.cmdline.as_deref().unwrap_or(""),
             BootMode::Indirect => inputs
@@ -56,13 +71,21 @@ pub fn generate_transcript(output_file: &Path, inputs: &PreparedInputs<'_>) -> R
                 .cmdline
                 .as_deref()
                 .context("indirect.cmdline is required for transcript generation")?,
+            BootMode::Uki => uki_info
+                .as_ref()
+                .and_then(|uki| uki.cmdline.as_deref())
+                .unwrap_or("(none: the UKI has no .cmdline section)"),
         };
         writeln!(output, "{}", cmdline).unwrap();
         writeln!(output).unwrap();
 
-        // Display MOK variables and SBAT level for indirect boot
+        if let Some(uki) = &uki_info {
+            write_uki_info(&mut output, uki);
+        }
+
+        // Display MOK variables and SBAT level for indirect boot through shim
         if inputs.boot_mode.is_indirect() {
-            let shim_fallback = resolve_shim_fallback(inputs, &mut shim_fallback)?;
+            let shim_fallback = resolve_shim_fallback(machine, &mut shim_fallback)?;
             write_mok_variables(&mut output, &inputs.boot_inputs, shim_fallback)?;
             write_sbat_level(&mut output, &inputs.boot_inputs, shim_fallback)?;
         }
@@ -77,13 +100,31 @@ pub fn generate_transcript(output_file: &Path, inputs: &PreparedInputs<'_>) -> R
     Ok(())
 }
 
+/// Write what the UKI holds besides the command line
+fn write_uki_info(output: &mut Vec<u8>, uki: &UkiInfo) {
+    writeln!(output, "=== UKI ===").unwrap();
+    writeln!(output, "systemd-stub: {}", uki.stub_version).unwrap();
+    writeln!(output, "Kernel EFI stub: {}", uki.kernel_stub_version).unwrap();
+    writeln!(
+        output,
+        "Kernel: {}",
+        uki.kernel_version.as_deref().unwrap_or("(unknown version)")
+    )
+    .unwrap();
+    match uki.initrd_size {
+        Some(size) => writeln!(output, "Initrd: {size} bytes").unwrap(),
+        None => writeln!(output, "Initrd: (none: the UKI has no .initrd section)").unwrap(),
+    }
+    writeln!(output).unwrap();
+}
+
 /// Returns whether shim boots through its fallback, which changes the boot options and SbatLevel measured into RTMR0 and the MOK variables measured into RTMR2 on indirect boot.
 /// `cached` keeps the result so that the firmware and the disk are inspected once.
-fn resolve_shim_fallback(inputs: &PreparedInputs<'_>, cached: &mut Option<bool>) -> Result<bool> {
+fn resolve_shim_fallback(machine: &Machine<'_>, cached: &mut Option<bool>) -> Result<bool> {
     if let Some(shim_fallback) = *cached {
         return Ok(shim_fallback);
     }
-    let shim_fallback = crate::prepared_machine(inputs).resolve_shim_fallback()?;
+    let shim_fallback = machine.resolve_shim_fallback()?;
     *cached = Some(shim_fallback);
     Ok(shim_fallback)
 }
@@ -776,7 +817,8 @@ fn write_boot_variables(
                 write_boot_option_analysis(output, &format!("Boot{:04X}", boot_entry), data)?;
             }
         }
-        BootMode::Indirect => {
+        // Indirect and UKI boot measure the captured BootOrder and Boot#### variables.
+        BootMode::Indirect | BootMode::Uki => {
             let boot_order_path = paths
                 .boot_order
                 .as_deref()
@@ -1308,5 +1350,41 @@ mod tests {
         assert!(!transcript.contains("--- Boot0003 Analysis ---"));
         assert!(transcript.contains("MOK variables are measured twice into RTMR2."));
         assert!(transcript.contains("SbatLevel is measured twice into RTMR0."));
+    }
+
+    #[test]
+    fn uki_transcript_renders_uki_info_with_and_without_optional_fields() {
+        let mut full = Vec::new();
+        write_uki_info(
+            &mut full,
+            &UkiInfo {
+                stub_version: "255.4".to_string(),
+                kernel_stub_version: "1.0".to_string(),
+                kernel_version: Some("6.8.0-147-generic".to_string()),
+                cmdline: Some("console=ttyS0".to_string()),
+                initrd_size: Some(12345),
+            },
+        );
+        let full = String::from_utf8(full).unwrap();
+        assert!(full.contains("=== UKI ===\n"));
+        assert!(full.contains("systemd-stub: 255.4\n"));
+        assert!(full.contains("Kernel EFI stub: 1.0\n"));
+        assert!(full.contains("Kernel: 6.8.0-147-generic\n"));
+        assert!(full.contains("Initrd: 12345 bytes\n"));
+
+        let mut minimal = Vec::new();
+        write_uki_info(
+            &mut minimal,
+            &UkiInfo {
+                stub_version: "252.39".to_string(),
+                kernel_stub_version: "1.0".to_string(),
+                kernel_version: None,
+                cmdline: None,
+                initrd_size: None,
+            },
+        );
+        let minimal = String::from_utf8(minimal).unwrap();
+        assert!(minimal.contains("Kernel: (unknown version)\n"));
+        assert!(minimal.contains("Initrd: (none: the UKI has no .initrd section)\n"));
     }
 }
