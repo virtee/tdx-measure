@@ -46,6 +46,14 @@ tests/fixtures/
 │   ├── OVMF-edk2-stable202511.fd    # Firmware from edk2-stable202511 with Secure Boot support in setup mode; built locally, not committed.
 │   ├── OVMF-edk2-stable202511.ms.fd # Firmware from edk2-stable202511 with Secure Boot support and enrolled keys (including PK); built locally, not committed.
 │   └── … (same layout as upstream-edk2-202505)
+├── shim-fallback/               # indirect boot, checked by tests/shim_fallback.rs instead of tests/parse.rs
+│   ├── captures/                # UEFI variables and SMBIOS table captured in the TDs
+│   ├── first-boot/              # metadata.json, expected.json { mrtd, rtmr0, rtmr1, rtmr2 }
+│   ├── later-boot/              # (same layout)
+│   ├── secure-boot-firmware/    # (same layout)
+│   ├── SOURCE-OF-TRUTH.md
+│   ├── ubuntu-24.04-server-cloudimg-amd64.img # downloaded by tests/fetch_fixtures.sh --shim-fallback; not committed
+│   └── later-boot.qcow2         # overlay of the image with NvVars, created by tests/fetch_fixtures.sh --shim-fallback; not committed
 └── README.md                    # (this file)
 ```
 
@@ -104,6 +112,7 @@ The fixtures fall into two flavours depending on where the ground-truth bytes in
 | `upstream-edk2-202511` | runtime-captured | The ACPI and SMBIOS tables in `q35-32vcpu-16g-tables/`, captured again with the same `ubuntu:26.04` TD shape (32 vCPU / 16 GiB, q35 with `kernel_irqchip=split`) with `-bios OVMF-edk2-stable202511.fd` built without Secure Boot support; see `SOURCE-OF-TRUTH.md` for live Ubuntu 26.04 TDREPORT verification. Pairs with `upstream-edk2-202511-secure-boot` to verify MRTD and RTMR0 changes from Secure Boot firmware. |
 | `upstream-edk2-202511-secure-boot` | runtime-captured | The same `metadata.json` and shared tables as `upstream-edk2-202511`, measured with the Secure Boot build of `edk2-stable202511` in setup mode (`KEK`, `db`, `dbx` populated); see `SOURCE-OF-TRUTH.md` for live Ubuntu 26.04 TDREPORT verification. `tests/parse.rs` checks that the key-enrolled `OVMF-edk2-stable202511.ms.fd` is rejected. |
 | `tdvf-before-202411` | runtime-captured | MRTD, RTMR0, RTMR1, RTMR2 and the ordered CCEL event digests of the RTMRs captured from a live Intel TDX guest (4 vCPU / 2 GiB, Ubuntu 24.04 host with the 6.8.0-1028-intel kernel and QEMU 8.2.2 from `ppa:kobuk-team/tdx-release`) booted with `OVMF-2024.02-3+tdx1.0.fd`; see `SOURCE-OF-TRUTH.md`. This firmware measures the boot-services separator into RTMR0 instead of RTMR1. The test reproduces the four registers from the captured ACPI tables and the downloaded kernel and initrd with `Machine::measure_mrtd()`, `Machine::measure_rtmr0()`, `Machine::measure_rtmr1()` and `Machine::measure_rtmr2()`, computing MRTD with the two-pass page order that tdx-measure selects for OVMF before 2024.11, because the KVM of this host stack adds all pages of a TDVF section before extending them. Omits `metadata.json` so platform discovery and `tests/regen_fixtures.sh` skip it; `tests/fetch_fixtures.sh` downloads its kernel and initrd. |
+| `shim-fallback` | runtime-captured | Indirect boot of the Ubuntu 24.04 cloud image in live TDs (32 vCPU / 16 GiB, the `upstream-edk2-202505` shape), in three cases: the first boot and a later boot with `edk2-stable202511` without Secure Boot support, and a boot with its Secure Boot build. `expected.json` holds the MRTD and RTMR0-2 of each TDREPORT, and `captures/` the boot variables, MOK variables, `SbatLevel` and SMBIOS table captured in the TDs. Reuses `q35-32vcpu-16g-tables/acpi_tables.bin`, which the TDs had. `tests/shim_fallback.rs` measures each case with the shim fallback detected from the firmware and the disk image; see `SOURCE-OF-TRUTH.md`. |
 
 Adding a new tool-generated fixture: `mkdir tests/fixtures/<name>/` + a new `metadata.json`, then `tests/regen_fixtures.sh` populates the rest.
 
@@ -158,4 +167,8 @@ cargo test --release --test parse
 
 # Slow tests (needs Docker + buildx; KVM optional, only used by canonical-defaults):
 cargo test --release --test regen -- --ignored --nocapture
+
+# Indirect-boot tests (needs wget, python3, qemu-img and guestfish; KVM optional, it only speeds up guestfish):
+./tests/fetch_fixtures.sh --shim-fallback
+cargo test --release --test shim_fallback -- --ignored --nocapture
 ```

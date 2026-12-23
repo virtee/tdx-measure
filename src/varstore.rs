@@ -124,6 +124,36 @@ impl<'a> VariableStore<'a> {
         }
         Ok(Some(first))
     }
+
+    /// Returns the names of any active `BootOrder` or `Boot####` variables under `EFI_GLOBAL_VARIABLE`.
+    pub(crate) fn boot_variable_names(&self) -> Result<Vec<String>> {
+        let global_vendor = encode_guid("8BE4DF61-93CA-11D2-AA0D-00E098032B8C")?;
+        let mut names = Vec::new();
+        for variable in &self.variables {
+            if !matches!(variable.state, VAR_ADDED | VAR_ADDED_IN_DELETED_TRANSITION)
+                || variable.vendor != global_vendor.as_slice()
+            {
+                continue;
+            }
+            let utf16: Vec<u16> = variable
+                .name
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let name = String::from_utf16_lossy(&utf16);
+            let is_boot_var = name == "BootOrder"
+                || name.strip_prefix("Boot").is_some_and(|hex| {
+                    hex.len() == 4
+                        && hex
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())
+                });
+            if is_boot_var && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
 }
 
 /// Returns the variable records of the CFV after validating its firmware volume header and variable store header.

@@ -9,6 +9,9 @@ mod helpers;
 #[path = "cli/distribution_flag.rs"]
 mod distribution_flag;
 
+#[path = "cli/indirect_boot.rs"]
+mod indirect_boot;
+
 #[path = "cli/ovmf_version_flag.rs"]
 mod ovmf_version_flag;
 

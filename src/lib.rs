@@ -12,7 +12,7 @@ pub use docker::{resolve_qemu_archive_version, QemuPkg};
 pub use kernel::measured_kernel_is_patched;
 pub use machine::{BootMode, Machine, MeasurementSelection};
 pub use tdvf::{
-    direct_boot_boot_order_bytes, direct_boot_boot_variable_payloads,
+    direct_boot_boot_order_bytes, direct_boot_boot_variable_payloads, load_option_starts_fallback,
     ovmf_exposes_smbios_measurement,
 };
 
@@ -327,6 +327,9 @@ pub struct IndirectBoot {
     pub mok_list_trusted: Option<String>,
     pub mok_list_x: Option<String>,
     pub sbat_level: Option<String>,
+    /// Whether shim boots through its fallback (`fbx64.efi`); detected from the firmware and the ESP when omitted
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_fallback: Option<bool>,
 }
 
 /// Complete image configuration

@@ -145,7 +145,8 @@ fn skipped_boot_variable_warning_stays_on_stderr() {
             "boot_order": "BootOrder.bin",
             "path_boot_xxxx": "."
         },
-        "indirect": {}
+        // OVMF.fd lacks Secure Boot support, so RTMR0 needs to know whether shim booted through its fallback.
+        "indirect": {"shim_fallback": false}
     });
     fs::write(&metadata, config.to_string()).unwrap();
     let output = Command::new(cli())
