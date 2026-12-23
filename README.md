@@ -3,7 +3,8 @@
 ## Scope
 Command-line tool and Rust library to calculate expected measurement of an Intel TDX guest VM for confidential computing.
 
-The `tdx-measure` tool takes a set of image binaries and platform config files as an input and outputs the corresponding TDX measurements. This makes it possible to exhaustively publish all images and config files that uniquely identify a TDX workload on a machine, making TD environments transparent and auditable.
+The `tdx-measure` tool takes a set of image binaries and platform config files as an input and outputs the corresponding TDX measurements.
+This makes it possible to exhaustively publish all images and config files that uniquely identify a TDX workload on a machine, making TD environments transparent and auditable.
 
 Currently, the tool is able to pre-calculate measurements for the boot chains from the Canonical's Intel TDX [repo](https://github.com/canonical/tdx) for Ubuntu 25.04, and from [Ubuntu's Intel TDX setup guide](https://ubuntu.com/server/docs/how-to/virtualisation/intel-tdx/) for Ubuntu 26.04.
 In particular, the measurement calculation was validated for TDs using Ubuntu 25.04 or Ubuntu 26.04 as guest OS running on the corresponding Ubuntu version as host OS.
@@ -68,14 +69,24 @@ Metadata fields that none of the selected measurements use may be omitted.
 | --- | --- | --- |
 | MRTD | <ul><li>Direct and indirect boot: <code>boot_config.bios</code></li></ul> | <ul><li>Direct and indirect boot: no version flag required</li></ul> |
 | RTMR0 | <ul><li>Direct and indirect boot: <code>boot_config.bios</code>, <code>boot_config.memory</code>, <code>boot_config.acpi_tables</code>, plus <code>boot_config.smbios</code> for OVMF 2025.05 or later</li><li>Indirect boot also needs: <code>boot_config.boot_order</code>, <code>boot_config.path_boot_xxxx</code></li></ul> | <ul><li>Direct boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li><li>Indirect boot: no version flag required</li></ul> |
-| RTMR1 | <ul><li>Direct boot: <code>direct.kernel</code>, <code>direct.initrd</code>; when OVMF measures a patched kernel, also set <code>boot_config.memory</code> to the guest's configured RAM size</li><li>Indirect boot: <code>indirect.qcow2</code></li></ul> | <ul><li>Direct boot: QEMU version (via <code>--distribution</code> or <code>--qemu-version</code>), plus the OVMF version for QEMU 10.0 or 10.1</li><li>Indirect boot: no version flag required</li></ul> |
-| RTMR2 | <ul><li>Direct boot: <code>direct.initrd</code>; optional <code>direct.cmdline</code> (defaults to an empty command line)</li><li>Indirect boot: <code>indirect.qcow2</code>, nonempty <code>indirect.cmdline</code> (including a <code>BOOT_IMAGE</code> entry that identifies the kernel version), <code>indirect.mok_list</code>, <code>indirect.mok_list_trusted</code>, <code>indirect.mok_list_x</code></li></ul> | <ul><li>Direct boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li><li>Indirect boot: no version flag required</li></ul> |
+| RTMR1 | <ul><li>Direct boot: <code>direct.kernel</code>; optional <code>direct.initrd</code> (when supplied and OVMF measures a patched kernel, also set <code>boot_config.memory</code> to the guest's configured RAM size)</li><li>Indirect boot: <code>indirect.qcow2</code></li></ul> | <ul><li>Direct boot: QEMU version (via <code>--distribution</code> or <code>--qemu-version</code>), plus the OVMF version for QEMU 10.0 or 10.1</li><li>Indirect boot: no version flag required</li></ul> |
+| RTMR2 | <ul><li>Direct boot: <code>direct</code> section (may be empty); optional <code>direct.initrd</code> and <code>direct.cmdline</code> (defaults to an empty command line)</li><li>Indirect boot: <code>indirect.qcow2</code>, nonempty <code>indirect.cmdline</code> (including a <code>BOOT_IMAGE</code> entry that identifies the kernel version), <code>indirect.mok_list</code>, <code>indirect.mok_list_trusted</code>, <code>indirect.mok_list_x</code></li></ul> | <ul><li>Direct boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li><li>Indirect boot: no version flag required</li></ul> |
 
 Once you know which inputs your measurements require, use the following rules to set file paths and determine what the tool can derive or look up for you:
 
 - Direct-boot RTMR1 requires a QEMU version with both major and minor components.
   For QEMU 10.0 or 10.1, provide the OVMF version via `--distribution` or `--ovmf-version`.
   OVMF measures a patched kernel with QEMU before 10.0, or with QEMU 10.0 or 10.1 and OVMF before upstream 2025.02.
+- Optional `direct.initrd`: Omit `direct.initrd` or set it to `null` when QEMU is launched without `-initrd`.
+  When OVMF measures a patched kernel, omitting the initrd preserves the ramdisk address and size and still applies the other setup-header changes.
+  Supplying a file, including a zero-byte file, requires `boot_config.memory` to patch the ramdisk fields.
+  When OVMF measures the unpatched kernel, RTMR1 ignores guest memory and initrd size.
+  When supplied, the initrd path must identify an existing file; an empty path is not treated as omission.
+  Omitting `direct.initrd` does not relax the QEMU or OVMF version requirements.
+- Direct-boot RTMR2 without initrd or command line: An absent or zero-byte initrd contributes neither an `initrd=initrd` argument nor an initrd digest.
+  Only a nonempty resulting command line is measured.
+  If `direct.cmdline` is also omitted or empty, no events are extended and RTMR2 remains 48 zero bytes (so the `direct` section may be empty).
+  A nonempty initrd still adds the version-dependent argument and contributes its digest, even when `direct.cmdline` is empty.
 - QEMU version lookup: An empty `--qemu-version` resolves the archive tip only when calculating direct-boot RTMR1 or [generating ACPI tables](#generating-acpi-tables).
 - File paths: Input paths must point to existing files or directories.
   Omit optional paths instead of setting them to empty strings.
@@ -186,19 +197,30 @@ Create `metadata.json` file with the below metadata:
   - `qemu` *(optional)*: Generic QEMU shape descriptor consumed by `--create-acpi-tables`.
     When present, the QEMU command is built from this block plus a minimal set of measurement-related core flags (`-smp ... -m ... -bios ... -nodefaults -vga none -nographic -no-reboot`).
     All fields except `machine` are passed verbatim; `machine` is normalized so `smm=off` and `pic=off` are present even when omitted.
-    When absent, the tool falls back to the Canonical direct-boot args (see Canonical's [`boot_direct.sh`](https://github.com/canonical/tdx/blob/a599cf54510ec81667cedfb183e4da9f96be536d/guest-tools/direct-boot/boot_direct.sh#L54-L68)). If your TD configuration does not match Canonical's, you need to provide the QEMU shape matching your TD configuration, otherwise the tool's `RTMR[0]` prediction will not match the value measured by a real TD.
+    When absent, the tool falls back to the Canonical direct-boot args (see Canonical's [`boot_direct.sh`](https://github.com/canonical/tdx/blob/a599cf54510ec81667cedfb183e4da9f96be536d/guest-tools/direct-boot/boot_direct.sh#L54-L68)).
+    If your TD configuration does not match Canonical's, you need to provide the QEMU shape matching your TD configuration, otherwise the tool's `RTMR[0]` prediction will not match the value measured by a real TD.
     Fields:
-    - `machine` *(required when block is present)*: value passed to `-machine`, with `smm=off` and `pic=off` appended when omitted. When duplicates exist, QEMU last-wins semantics apply: only the final value of each flag is checked, so `smm=on,smm=off` is accepted (effective value `off`) while `smm=off,smm=on` is rejected (effective value `on`). Example: `"q35,kernel_irqchip=split,memory-backend=mem0"`.
-    - `cpu` *(optional, default `"host"`)*: value passed verbatim to `-cpu`. Use a named model with an explicit `phys-bits=N` (e.g. `"Skylake-Server,phys-bits=46"`) to make the run independent of the host CPU.
-    - `accel` *(optional, default `"kvm"`)*: value passed verbatim to `-accel`. Use `"tcg"` to skip KVM (CI runners without `/dev/kvm`, ARM hosts via x86 emulation, …).
+    - `machine` *(required when block is present)*: value passed to `-machine`, with `smm=off` and `pic=off` appended when omitted.
+      When duplicates exist, QEMU last-wins semantics apply: only the final value of each flag is checked, so `smm=on,smm=off` is accepted (effective value `off`) while `smm=off,smm=on` is rejected (effective value `on`).
+      Example: `"q35,kernel_irqchip=split,memory-backend=mem0"`.
+    - `cpu` *(optional, default `"host"`)*: value passed verbatim to `-cpu`.
+      Use a named model with an explicit `phys-bits=N` (e.g. `"Skylake-Server,phys-bits=46"`) to make the run independent of the host CPU.
+    - `accel` *(optional, default `"kvm"`)*: value passed verbatim to `-accel`.
+      Use `"tcg"` to skip KVM (CI runners without `/dev/kvm`, ARM hosts via x86 emulation, …).
     - `globals`: list of strings, each emitted as `-global <value>`.
     - `objects`: list of strings, each emitted as `-object <value>`.
     - `netdevs`: list of strings, each emitted as `-netdev <value>`.
-    - `devices`: list of strings, each emitted as `-device <value>`. **Order is part of the API contract**: QEMU's PCI auto-slot assignment iterates `-device` arguments in command-line order and picks the lowest free slot, so `devices` must be authored in the same order as the reference launch you are mirroring. A `slot=N` argument on a `pcie-root-port` is only a hint and shifts if the slot is already taken by an earlier auto-assigned device. Order within `globals` / `objects` / `netdevs` / `fw_cfg` does not influence the ACPI tables.
+    - `devices`: list of strings, each emitted as `-device <value>`.
+      **Order is part of the API contract**: QEMU's PCI auto-slot assignment iterates `-device` arguments in command-line order and picks the lowest free slot, so `devices` must be authored in the same order as the reference launch you are mirroring.
+      A `slot=N` argument on a `pcie-root-port` is only a hint and shifts if the slot is already taken by an earlier auto-assigned device.
+      Order within `globals` / `objects` / `netdevs` / `fw_cfg` does not influence the ACPI tables.
     - `fw_cfg`: list of strings, each emitted as `-fw_cfg <value>`.
-    - `serial` *(optional)*: value passed to `-serial`. When omitted, no `-serial` flag is emitted. **Only `"stdio"` is currently supported**; the field is rejected at parse time if set to anything else.
+    - `serial` *(optional)*: value passed to `-serial`.
+      When omitted, no `-serial` flag is emitted.
+      **Only `"stdio"` is currently supported**; the field is rejected at parse time if set to anything else.
 
-- `direct`: Direct boot specific configuration used to compute RTMR[1] and RTMR[2]
+- `direct`: Direct boot specific configuration used to compute RTMR[1] and RTMR[2].
+  The following list is complete; any other key causes a metadata parse error.
   - `kernel`: Path to file (e.g., `vmlinuz`) of kernel image, which will be directly loaded and executed by OVMF.
     - **Ubuntu 25.04**: The file can be obtained by following [these instructions](https://github.com/canonical/tdx/tree/main/guest-tools/direct-boot#prerequisites).
     - **Ubuntu 26.04**: Download the TD guest cloud image and extract the kernel and initrd from it:
@@ -210,7 +232,8 @@ Create `metadata.json` file with the below metadata:
         > **Note:** The extractor connects the image to an NBD device and mounts its partitions read-only, so it requires root privileges but does not use or need access to the host kernel image.
         > It automatically disconnects the NBD device and preserves ownership of extracted files for the user who invoked `sudo`.
         > If the loaded NBD module cannot expose enough image partitions, the extractor reports the required `modprobe` commands.
-  - `initrd`: Path to file (e.g., `initrd.img`) of initial RAM disk, which is a temporary root filesystem loaded into memory during boot, containing drivers and tools needed to mount the actual root filesystem.
+  - `initrd` *(optional)*: Path to file (e.g., `initrd.img`) of initial RAM disk, which is a temporary root filesystem loaded into memory during boot, containing drivers and tools needed to mount the actual root filesystem.
+    Omit it or set it to `null` when no initrd is supplied to QEMU.
     - **Ubuntu 25.04**: The file can be obtained by following [these instructions](https://github.com/canonical/tdx/tree/main/guest-tools/direct-boot#prerequisites).
     - **Ubuntu 26.04**: Use the same guest image and [`extract_kernel_initrd.py`](extract_kernel_initrd.py) script as described for `kernel` above.
   - `cmdline`: Kernel command line parameters.
@@ -317,7 +340,8 @@ Create `metadata.json` file with the below metadata:
 
 ### Transcript
 
-The transcript flag makes it possible to generate a human-readable transcript from the different binary configuration files. The command line tool `iasl` needs to be installed in order to disassembled the ACPI tables and include its representation in the transcript.
+The transcript flag makes it possible to generate a human-readable transcript from the different binary configuration files.
+The command line tool `iasl` needs to be installed in order to disassembled the ACPI tables and include its representation in the transcript.
 Transcripts include ACPI and boot-variable details only when RTMR0 is selected, and the command line and indirect-boot MOK/SBAT details only when RTMR2 is selected.
 `indirect.sbat_level` is optional and is used only for the transcript, not for measurement.
 MRTD-only and RTMR1-only transcripts contain the transcript header without unrelated metadata sections.
@@ -418,7 +442,8 @@ cargo install --path cli
 Canonical repo offer two boot options:
 
 1) Direct Boot:
-With this method, `OVMF` (the TDVF or virtual firmware) directly boots the kernel image. In this mode, the `kernel`, `initrd` and the kernel `cmdline` are directly supplied to `qemu`.
+With this method, `OVMF` (the TDVF or virtual firmware) directly boots the kernel image.
+In this mode, the `kernel`, optional `initrd` and the kernel `cmdline` are directly supplied to `qemu`.
 
 2) Indirect Boot:
 With this method, `tdvirsh` is used to run TDs, the boot chain is more complex and involves `OVMF`, a `SHIM`, `Grub`, and finally the `kernel`+`initrd` image.
@@ -431,7 +456,8 @@ The first one, `MRTD`, represent the measurements for the TD virtual firmware bi
 
 Three other runtime measurement registers (`RTMR`) correspond to different boot stages and vary depending on the boot chain.
 
-`RTMR[0]` contains firmware configuration and platform specific measurements. This includes hashes of:
+`RTMR[0]` contains firmware configuration and platform specific measurements.
+This includes hashes of:
 - The TD HOB which mostly contains a description of the memory accessible to the TD.
 - TDX configuration values.
 - Various Secure Boot variables.
@@ -439,11 +465,12 @@ Three other runtime measurement registers (`RTMR`) correspond to different boot 
 - Boot variables (BootOrder and others).
 - [for indirect boot only] [SbatLevel](https://github.com/rhboot/shim/blob/main/SbatLevel_Variable.txt) variable.
 
-`RTMR[1]` contains measurements of the `kernel` for direct boot. For indirect boot, it contains measurement for the bootchain a.k.a. `gpt` (GUID Partition Table), `shim`, and `grub`.
+`RTMR[1]` contains measurements of the `kernel` for direct boot.
+For indirect boot, it contains measurement for the bootchain a.k.a. `gpt` (GUID Partition Table), `shim`, and `grub`.
 For direct boot, the QEMU and OVMF versions determine whether `RTMR[1]` reflects the original kernel or the kernel with QEMU's setup-header patch.
 QEMU 10.0 [makes the unpatched kernel available as `etc/boot/kernel`](https://gitlab.com/qemu-project/qemu/-/commit/f2594d928444), but OVMF only [prefers that copy starting with upstream 2025.02](https://github.com/tianocore/edk2/commit/20df7c42bd44).
 QEMU 10.2 [stops patching the traditional kernel blob for confidential guests](https://gitlab.com/qemu-project/qemu/-/commit/a7542a38f399), so the OVMF version no longer matters for this choice.
-When QEMU patches the kernel's setup header, the patch depends on the VM memory size and the initrd size.
+When QEMU patches the kernel's setup header and an initrd is supplied, the ramdisk fields depend on the VM memory size and the initrd size.
 The following table summarizes the patching rules:
 
 | QEMU version | OVMF version | Kernel measured |
@@ -453,7 +480,8 @@ The following table summarizes the patching rules:
 | 10.0 or 10.1 | Upstream 2025.02 or later | Unpatched |
 | 10.2 or later | Any | Unpatched |
 
-`RTMR[2]` contains measurements of the kernel `cmdline` and `initrd` for direct boot. For indirect boot, it also contains the measurements of machine owner key [(MOK) variables](https://github.com/rhboot/shim/blob/main/MokVars.txt).
+`RTMR[2]` contains measurements of the nonempty kernel `cmdline` and nonempty `initrd` for direct boot.
+For indirect boot, it also contains the measurements of machine owner key [(MOK) variables](https://github.com/rhboot/shim/blob/main/MokVars.txt).
 
 ### Known Limitations
 

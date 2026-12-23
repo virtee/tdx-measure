@@ -731,6 +731,7 @@ fn validate_rtmr0_inputs(
 fn validate_rtmr1_memory(
     selection: MeasurementSelection,
     direct_boot: bool,
+    has_initrd: bool,
     qemu_release: (u32, u32),
     ovmf_version: Option<(u16, u8)>,
     memory: Option<&str>,
@@ -738,7 +739,8 @@ fn validate_rtmr1_memory(
     if !selection.rtmr1 || !direct_boot {
         return Ok(None);
     }
-    if !measured_kernel_is_patched(qemu_release, ovmf_version)? {
+    // Even without an initrd, QEMU 10.0 and 10.1 need the OVMF version to select the kernel.
+    if !measured_kernel_is_patched(qemu_release, ovmf_version)? || !has_initrd {
         return Ok(None);
     }
 
@@ -760,22 +762,19 @@ fn validate_rtmr1_memory(
 /// Validates metadata inputs required to compute RTMR1 for the selected boot mode.
 fn validate_rtmr1_inputs(paths: &ResolvedBootInputs, direct_boot: bool, error_msgs: &mut String) {
     if direct_boot {
-        validate_requirements(
-            "RTMR1 in direct boot",
-            &[
-                InputRequirement {
-                    field: "direct.kernel",
-                    value: paths.kernel.as_deref(),
-                    kind: RequirementKind::File,
-                },
-                InputRequirement {
-                    field: "direct.initrd",
-                    value: paths.initrd.as_deref(),
-                    kind: RequirementKind::File,
-                },
-            ],
-            error_msgs,
-        );
+        let mut inputs = vec![InputRequirement {
+            field: "direct.kernel",
+            value: paths.kernel.as_deref(),
+            kind: RequirementKind::File,
+        }];
+        if let Some(initrd) = paths.initrd.as_deref() {
+            inputs.push(InputRequirement {
+                field: "direct.initrd",
+                value: Some(initrd),
+                kind: RequirementKind::File,
+            });
+        }
+        validate_requirements("RTMR1 in direct boot", &inputs, error_msgs);
     } else {
         validate_requirements(
             "RTMR1 in indirect boot",
@@ -792,15 +791,18 @@ fn validate_rtmr1_inputs(paths: &ResolvedBootInputs, direct_boot: bool, error_ms
 /// Validates metadata inputs required to compute RTMR2 for the selected boot mode.
 fn validate_rtmr2_inputs(paths: &ResolvedBootInputs, direct_boot: bool, error_msgs: &mut String) {
     if direct_boot {
-        validate_requirements(
-            "RTMR2 in direct boot",
-            &[InputRequirement {
-                field: "direct.initrd",
-                value: paths.initrd.as_deref(),
-                kind: RequirementKind::File,
-            }],
-            error_msgs,
-        );
+        // QEMU direct boot works without -initrd, so a missing initrd is valid.
+        if let Some(initrd) = paths.initrd.as_deref() {
+            validate_requirements(
+                "RTMR2 in direct boot",
+                &[InputRequirement {
+                    field: "direct.initrd",
+                    value: Some(initrd),
+                    kind: RequirementKind::File,
+                }],
+                error_msgs,
+            );
+        }
     } else {
         validate_requirements(
             "RTMR2 in indirect boot",
@@ -1006,6 +1008,7 @@ fn prepare_measurement_inputs<'a>(
                 match validate_rtmr1_memory(
                     selection,
                     direct_boot,
+                    boot_inputs.initrd.is_some(),
                     release,
                     ovmf_version,
                     boot_inputs.memory.as_deref(),
@@ -1047,6 +1050,7 @@ fn prepare_measurement_inputs<'a>(
             let memory_size = validate_rtmr1_memory(
                 selection,
                 direct_boot,
+                boot_inputs.initrd.is_some(),
                 release,
                 ovmf_version,
                 boot_inputs.memory.as_deref(),
@@ -1192,6 +1196,10 @@ fn main() -> Result<()> {
         &mut std::io::stdout().lock(),
     )
 }
+
+#[cfg(test)]
+#[path = "../../tests/support/pe_kernel.rs"]
+mod pe_kernel;
 
 #[cfg(test)]
 mod tests {
@@ -1960,9 +1968,8 @@ mod tests {
             )
         );
 
-        let file = Path::new(directory).join("src/main.rs");
         let error = validate_metadata(
-            serde_json::json!({"direct": {"kernel": file}}),
+            serde_json::json!({"direct": {"kernel": directory}}),
             &["--runtime-only", "--distribution", "ubuntu:26.04"],
         )
         .err()
@@ -1970,8 +1977,9 @@ mod tests {
         .to_string();
         assert_eq!(
             error,
-            "Error calculating RTMR1 in direct boot: provide in metadata.json: direct.initrd\n\
-             Error calculating RTMR2 in direct boot: provide in metadata.json: direct.initrd"
+            format!(
+                "Error calculating RTMR1 in direct boot: direct.kernel must be a regular file, not a directory ({directory})"
+            )
         );
     }
 
@@ -2059,6 +2067,12 @@ mod tests {
         let metadata = serde_json::json!({"direct": {"kernel": file, "initrd": file}});
         let flags = ["--measurements", "rtmr1", "--qemu-version", "10.1"];
         let error = validate_metadata(metadata.clone(), &flags).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("OVMF version required for direct boot RTMR1"));
+
+        let no_initrd = serde_json::json!({"direct": {"kernel": file}});
+        let error = validate_metadata(no_initrd, &flags).unwrap_err();
         assert!(error
             .to_string()
             .contains("OVMF version required for direct boot RTMR1"));
@@ -2762,12 +2776,7 @@ mod tests {
             (
                 "rtmr1",
                 serde_json::json!({"direct": {}}),
-                "Error calculating RTMR1 in direct boot: provide in metadata.json: direct.kernel, direct.initrd",
-            ),
-            (
-                "rtmr2",
-                serde_json::json!({"direct": {}}),
-                "Error calculating RTMR2 in direct boot: provide in metadata.json: direct.initrd",
+                "Error calculating RTMR1 in direct boot: provide in metadata.json: direct.kernel",
             ),
             (
                 "rtmr0",
@@ -2848,12 +2857,12 @@ mod tests {
                 true,
             ),
             (
-                serde_json::json!({"direct": {"kernel": file, "initrd": file}}),
+                serde_json::json!({"direct": {"kernel": file}}),
                 vec!["--measurements", "rtmr1", "--qemu-version", "10.2.1"],
                 true,
             ),
             (
-                serde_json::json!({"direct": {"initrd": file}}),
+                serde_json::json!({"direct": {}}),
                 vec![
                     "--measurements",
                     "rtmr2",
@@ -2897,6 +2906,66 @@ mod tests {
     }
 
     #[test]
+    fn measurements_accept_omitted_or_null_direct_initrd() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
+        for direct in [
+            serde_json::json!({"kernel": file}),
+            serde_json::json!({"kernel": file, "initrd": null}),
+        ] {
+            for selector in [
+                vec!["--measurements", "rtmr1"],
+                vec!["--measurements", "rtmr2"],
+                vec!["--measurements", "rtmr1,rtmr2"],
+                vec!["--runtime-only"],
+            ] {
+                for qemu_version in ["9.2.4", "10.2.1"] {
+                    let flags: Vec<_> = selector
+                        .iter()
+                        .copied()
+                        .chain([
+                            "--qemu-version",
+                            qemu_version,
+                            "--ovmf-version",
+                            "edk2-stable202505",
+                        ])
+                        .collect();
+                    // Omitted or null initrd does not require boot_config.memory even on QEMU < 10.
+                    for metadata in [
+                        serde_json::json!({"direct": direct}),
+                        serde_json::json!({
+                            "boot_config": {"memory": "not-a-memory-size"},
+                            "direct": direct
+                        }),
+                    ] {
+                        with_prepared_inputs(metadata, &flags, |inputs| {
+                            assert!(inputs.boot_inputs.initrd.is_none());
+                            assert_eq!(inputs.memory_size, None);
+                        })
+                        .unwrap_or_else(|error| panic!("{flags:?}: {error:#}"));
+                    }
+                }
+            }
+
+            // An archive tip resolving to QEMU < 10 also skips boot_config.memory when initrd is omitted.
+            let tip_config = parse_cli(&[
+                "--runtime-only",
+                "--distribution",
+                "ubuntu:26.04",
+                "--qemu-version",
+                "",
+            ]);
+            let image_config: ImageConfig =
+                serde_json::from_value(serde_json::json!({"direct": direct})).unwrap();
+            let prepared = prepare_measurement_inputs(&tip_config, &image_config, |_| {
+                Ok("1:9.2.1+ds-1ubuntu4".to_string())
+            })
+            .unwrap();
+            assert!(prepared.boot_inputs.initrd.is_none());
+            assert_eq!(prepared.memory_size, None);
+        }
+    }
+
+    #[test]
     fn measurements_runtime_versions_are_required_only_when_consumed() {
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
         for (measurement, metadata, required_flag) in [
@@ -2906,10 +2975,16 @@ mod tests {
                 "--qemu-version",
             ),
             (
+                "rtmr1",
+                serde_json::json!({"direct": {"kernel": file}}),
+                "--qemu-version",
+            ),
+            (
                 "rtmr2",
                 serde_json::json!({"direct": {"initrd": file}}),
                 "--ovmf-version",
             ),
+            ("rtmr2", serde_json::json!({"direct": {}}), "--ovmf-version"),
         ] {
             let error = validate_metadata(metadata, &["--measurements", measurement])
                 .err()
@@ -3340,6 +3415,86 @@ mod tests {
                 assert_eq!(file_json, serde_json::Value::Object(expected.clone()));
             }
         }
+    }
+
+    #[test]
+    fn measurements_run_direct_runtime_with_absent_or_empty_initrd() {
+        let directory = tempfile::tempdir().unwrap();
+        let metadata_path = directory.path().join("metadata.json");
+        fs::write(
+            directory.path().join("kernel.bin"),
+            pe_kernel::synthetic_pe_kernel(),
+        )
+        .unwrap();
+        fs::write(directory.path().join("empty-initrd.bin"), b"").unwrap();
+        let absent_initrd: ImageConfig = serde_json::from_value(serde_json::json!({
+            "direct": {"kernel": "kernel.bin"}
+        }))
+        .unwrap();
+        let empty_initrd_no_memory: ImageConfig = serde_json::from_value(serde_json::json!({
+            "direct": {"kernel": "kernel.bin", "initrd": "empty-initrd.bin"}
+        }))
+        .unwrap();
+        let empty_initrd_with_memory: ImageConfig = serde_json::from_value(serde_json::json!({
+            "boot_config": {"memory": "2G"},
+            "direct": {"kernel": "kernel.bin", "initrd": "empty-initrd.bin"}
+        }))
+        .unwrap();
+        let mut results = Vec::new();
+
+        for (qemu_version, ovmf_version, patched) in [
+            ("9.2.4", "edk2-stable202505", true),
+            ("10.1", "edk2-stable202411", true),
+            ("10.1", "edk2-stable202502", false),
+            ("10.2.1", "edk2-stable202411", false),
+        ] {
+            let config = Cli::parse_from([
+                "tdx-measure",
+                metadata_path.to_str().unwrap(),
+                "--runtime-only",
+                "--qemu-version",
+                qemu_version,
+                "--ovmf-version",
+                ovmf_version,
+            ]);
+            let inputs = prepare_measurement_inputs(&config, &absent_initrd, no_docker).unwrap();
+            let measurements = compute_measurements(&inputs).unwrap();
+            assert!(measurements.mrtd.is_empty());
+            assert!(measurements.rtmr0.is_empty());
+            assert_eq!(measurements.rtmr1.len(), 48);
+            assert_eq!(measurements.rtmr2, vec![0u8; 48]);
+
+            if patched {
+                // Even a zero-byte initrd patches ramdisk_image and requires boot_config.memory.
+                let error = prepare_measurement_inputs(&config, &empty_initrd_no_memory, no_docker)
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert_eq!(
+                    error,
+                    "Error calculating RTMR1 in direct boot: boot_config.memory is required to patch the kernel header"
+                );
+                let empty_initrd_inputs =
+                    prepare_measurement_inputs(&config, &empty_initrd_with_memory, no_docker)
+                        .unwrap();
+                let empty_initrd_measurements = compute_measurements(&empty_initrd_inputs).unwrap();
+                assert_eq!(empty_initrd_measurements.rtmr2, measurements.rtmr2);
+                assert_ne!(empty_initrd_measurements.rtmr1, measurements.rtmr1);
+            } else {
+                // An unpatched kernel needs no memory with either initrd input.
+                let empty_initrd_inputs =
+                    prepare_measurement_inputs(&config, &empty_initrd_no_memory, no_docker)
+                        .unwrap();
+                let empty_initrd_measurements = compute_measurements(&empty_initrd_inputs).unwrap();
+                assert_eq!(empty_initrd_measurements.rtmr2, measurements.rtmr2);
+                assert_eq!(empty_initrd_measurements.rtmr1, measurements.rtmr1);
+            }
+            results.push(measurements);
+        }
+
+        assert_eq!(results[0].rtmr1, results[1].rtmr1);
+        assert_ne!(results[1].rtmr1, results[2].rtmr1);
+        assert_eq!(results[2].rtmr1, results[3].rtmr1);
     }
 
     #[test]

@@ -79,7 +79,7 @@ pub struct Machine<'a> {
 enum Rtmr1Inputs<'a> {
     Direct {
         kernel: &'a str,
-        initrd: &'a str,
+        initrd: Option<&'a str>,
         memory_size: Option<u64>,
         patch_header: bool,
     },
@@ -106,7 +106,7 @@ impl Rtmr1Inputs<'_> {
 /// Validated runtime inputs required to compute RTMR2.
 enum Rtmr2Inputs<'a> {
     Direct {
-        initrd: &'a str,
+        initrd: Option<&'a str>,
         cmdline: Option<&'a str>,
         ovmf_version: (u16, u8),
     },
@@ -207,7 +207,7 @@ impl Machine<'_> {
 
     /// Computes RTMR1 for the configured boot mode.
     /// Direct boot with QEMU 10.0 or 10.1 requires the OVMF version to select the measured kernel.
-    /// Direct boot requires `memory_size` when OVMF measures the patched kernel.
+    /// For a patched direct-boot kernel, supplying an initrd requires `memory_size` to calculate its placement address.
     pub fn measure_rtmr1(&self) -> Result<Vec<u8>> {
         self.rtmr1_inputs()?.measure()
     }
@@ -230,15 +230,12 @@ impl Machine<'_> {
             let kernel_path = self
                 .kernel
                 .ok_or_else(|| anyhow::anyhow!("Kernel path required for direct boot"))?;
-            let initrd_path = self
-                .initrd
-                .ok_or_else(|| anyhow::anyhow!("Initrd path required for direct boot"))?;
             let qemu_release = self.qemu_release.ok_or_else(|| {
                 anyhow::anyhow!("QEMU version required for direct boot RTMR1 measurement")
             })?;
             Ok(Rtmr1Inputs::Direct {
                 kernel: kernel_path,
-                initrd: initrd_path,
+                initrd: self.initrd,
                 memory_size: self.memory_size,
                 patch_header: kernel::measured_kernel_is_patched(qemu_release, self.ovmf_version)?,
             })
@@ -252,14 +249,11 @@ impl Machine<'_> {
 
     fn rtmr2_inputs(&self) -> Result<Rtmr2Inputs<'_>> {
         if self.direct_boot {
-            let initrd_path = self
-                .initrd
-                .ok_or_else(|| anyhow::anyhow!("Initrd path required for direct boot"))?;
             let ovmf_version = self.ovmf_version.ok_or_else(|| {
                 anyhow::anyhow!("OVMF version required for direct boot RTMR2 measurement")
             })?;
             Ok(Rtmr2Inputs::Direct {
-                initrd: initrd_path,
+                initrd: self.initrd,
                 cmdline: self.kernel_cmdline,
                 ovmf_version,
             })
@@ -292,13 +286,9 @@ impl Machine<'_> {
 }
 
 #[cfg(test)]
-#[path = "../tests/support/pe_kernel.rs"]
-mod pe_kernel;
-
-#[cfg(test)]
 mod tests {
-    use super::pe_kernel::synthetic_pe_kernel;
     use super::*;
+    use crate::pe_kernel::synthetic_pe_kernel;
     use crate::QEMU_LOWMEM_THRESHOLD;
 
     /// Runtime paths for checking input validation before reading any files.
@@ -400,6 +390,39 @@ mod tests {
         let omitted_q10 = measure(None, (10, 2)).unwrap();
         let low_mem_q10 = measure(Some(QEMU_LOWMEM_THRESHOLD - 1), (10, 2)).unwrap();
         assert_eq!(omitted_q10.rtmr1, low_mem_q10.rtmr1);
+    }
+
+    #[test]
+    fn measure_runtime_without_initrd_omits_memory_requirement_and_produces_zero_rtmr2() {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel_path = dir.path().join("vmlinuz");
+        std::fs::write(&kernel_path, synthetic_pe_kernel()).unwrap();
+        let kernel_str = kernel_path.to_str().unwrap();
+
+        let measure = |memory_size: Option<u64>, qemu_release: (u32, u32)| {
+            Machine::builder()
+                .maybe_memory_size(memory_size)
+                .direct_boot(true)
+                .metadata_path(dir.path())
+                .create_acpi_table(false)
+                .kernel(kernel_str)
+                .ovmf_version((2025, 5))
+                .qemu_release(qemu_release)
+                .build()
+                .measure_selected(MeasurementSelection::RUNTIME)
+                .unwrap()
+        };
+
+        // Without an initrd, QEMU < 10 still patches non-ramdisk header fields without using guest memory.
+        let omitted_q9 = measure(None, (9, 2));
+        let low_mem_q9 = measure(Some(QEMU_LOWMEM_THRESHOLD - 1), (9, 2));
+        assert_eq!(omitted_q9.rtmr1, low_mem_q9.rtmr1);
+        assert_eq!(omitted_q9.rtmr2, vec![0u8; 48]);
+
+        // QEMU >= 10.2 leaves the kernel untouched, so RTMR1 differs from QEMU < 10 while RTMR2 stays all zero.
+        let omitted_q10 = measure(None, (10, 2));
+        assert_ne!(omitted_q9.rtmr1, omitted_q10.rtmr1);
+        assert_eq!(omitted_q10.rtmr2, vec![0u8; 48]);
     }
 
     #[test]
