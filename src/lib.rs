@@ -223,10 +223,10 @@ pub struct TdxMeasurements {
 /// Common boot configuration (platform-specific)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootConfig {
-    pub cpus: u8,
-    pub memory: String,
-    pub bios: String,
-    pub acpi_tables: String,
+    pub cpus: Option<u8>,
+    pub memory: Option<String>,
+    pub bios: Option<String>,
+    pub acpi_tables: Option<String>,
     pub rsdp: Option<String>,
     pub table_loader: Option<String>,
     pub boot_order: Option<String>,
@@ -282,20 +282,20 @@ where
 /// Direct boot specific information
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectBoot {
-    pub kernel: String,
-    pub initrd: String,
-    pub cmdline: String,
+    pub kernel: Option<String>,
+    pub initrd: Option<String>,
+    pub cmdline: Option<String>,
 }
 
 /// Indirect boot specific information
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndirectBoot {
-    pub qcow2: String,
-    pub cmdline: String,
-    pub mok_list: String,
-    pub mok_list_trusted: String,
-    pub mok_list_x: String,
-    pub sbat_level: String,
+    pub qcow2: Option<String>,
+    pub cmdline: Option<String>,
+    pub mok_list: Option<String>,
+    pub mok_list_trusted: Option<String>,
+    pub mok_list_x: Option<String>,
+    pub sbat_level: Option<String>,
 }
 
 /// Complete image configuration
@@ -336,11 +336,12 @@ impl ImageConfig {
     }
 
     /// Get command line regardless of boot mode
-    pub fn cmdline(&self) -> &str {
+    pub fn cmdline(&self) -> Result<Option<&str>> {
         match (&self.direct, &self.indirect) {
-            (Some(direct), None) => &direct.cmdline,
-            (None, Some(indirect)) => &indirect.cmdline,
-            _ => "", // Should not happen after validation
+            (Some(direct), None) => Ok(direct.cmdline.as_deref()),
+            (None, Some(indirect)) => Ok(indirect.cmdline.as_deref()),
+            (None, None) => Ok(None),
+            (Some(_), Some(_)) => Err(anyhow!("Cannot specify both direct and indirect boot")),
         }
     }
 
@@ -349,9 +350,11 @@ impl ImageConfig {
         let boot_config = self
             .boot_config
             .as_ref()
-            .ok_or_else(|| anyhow!("Boot config is required"))?;
+            .ok_or_else(|| anyhow!("Boot config not found"))?;
 
-        Ok(boot_config.cpus)
+        boot_config
+            .cpus
+            .ok_or_else(|| anyhow!("boot_config.cpus not found"))
     }
 
     /// Get memory size from boot config
@@ -359,9 +362,13 @@ impl ImageConfig {
         let boot_config = self
             .boot_config
             .as_ref()
-            .ok_or_else(|| anyhow!("Boot config is required"))?;
+            .ok_or_else(|| anyhow!("Boot config not found"))?;
 
-        parse_memory_size(&boot_config.memory)
+        let memory = boot_config
+            .memory
+            .as_deref()
+            .ok_or_else(|| anyhow!("boot_config.memory not found"))?;
+        parse_memory_size(memory)
     }
 }
 
@@ -581,5 +588,21 @@ mod tests {
                 def.qemu_default_version
             );
         }
+    }
+
+    #[test]
+    fn cmdline_distinguishes_omitted_boot_modes_from_conflicting_modes() {
+        let omitted: ImageConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(omitted.cmdline().unwrap(), None);
+
+        let direct: ImageConfig =
+            serde_json::from_str(r#"{"direct": {"cmdline": "console=ttyS0"}}"#).unwrap();
+        assert_eq!(direct.cmdline().unwrap(), Some("console=ttyS0"));
+
+        let both: ImageConfig = serde_json::from_str(r#"{"direct": {}, "indirect": {}}"#).unwrap();
+        assert_eq!(
+            both.cmdline().unwrap_err().to_string(),
+            "Cannot specify both direct and indirect boot"
+        );
     }
 }

@@ -17,3 +17,6 @@ hex.workspace = true
 serde_json.workspace = true
 tdx-measure = { path = ".." }
 tracing-subscriber = "0.3"
+
+[dev-dependencies]
+tempfile.workspace = true

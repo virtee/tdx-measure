@@ -28,6 +28,14 @@ tests/fixtures/
 ```
 
 `metadata.json` is the fixture input.
+The committed fixtures describe direct-boot platforms for MRTD/RTMR0 measurement and ACPI regeneration.
+Their metadata omits the `direct` section because those operations do not use a kernel, initrd, or runtime command line.
+The platform measurement, ACPI regeneration, and platform-only CLI integration tests select direct boot explicitly.
+The platform measurement calls in `tests/regen_fixtures.sh` rely on the CLI default of direct boot when metadata has no `indirect` section.
+
+CLI version-validation tests for full and runtime-only measurement use separate temporary metadata with placeholder files rather than reusing a committed platform fixture.
+The placeholder files satisfy regular-file checks so validation reaches the intended stage without computing real runtime measurements.
+
 During integration tests, paths in `boot_config.bios`, `boot_config.acpi_tables`, and `boot_config.smbios` are resolved relative to the fixture directory.
 The shared `tests/fixtures/OVMF.fd` file is downloaded by `tests/fetch_ovmf.sh` from the pinned Ubuntu OVMF package.
 It is intentionally not committed to the repository.

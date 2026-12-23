@@ -3,8 +3,8 @@
  * Copyright (c) 2025 Intel Corporation
  * SPDX-License-Identifier: Apache-2.0
  */
-use crate::{PathStorage, PreparedInputs};
-use anyhow::{anyhow, Context, Result};
+use crate::{PreparedInputs, ResolvedBootInputs};
+use anyhow::{anyhow, ensure, Context, Result};
 use fs_err as fs;
 use std::io::Write;
 use std::path::Path;
@@ -20,12 +20,21 @@ pub fn generate_transcript(output_file: &Path, inputs: &PreparedInputs<'_>) -> R
 
     if !inputs.runtime_only {
         // Parse and display ACPI tables using iasl
-        write_acpi_tables_with_iasl(&mut output, &inputs.path_resolver.paths.acpi_tables)?;
+        let acpi_tables = inputs
+            .boot_inputs
+            .acpi_tables
+            .as_deref()
+            .context("boot_config.acpi_tables is required for transcript generation")?;
+        ensure!(
+            !acpi_tables.is_empty(),
+            "boot_config.acpi_tables must not be empty"
+        );
+        write_acpi_tables_with_iasl(&mut output, acpi_tables)?;
 
         // Display boot order and boot variables
         write_boot_variables(
             &mut output,
-            &inputs.path_resolver.paths,
+            &inputs.boot_inputs,
             inputs.direct_boot,
             inputs.ovmf_version,
         )?;
@@ -34,13 +43,22 @@ pub fn generate_transcript(output_file: &Path, inputs: &PreparedInputs<'_>) -> R
     if !inputs.platform_only {
         // Display command line
         writeln!(output, "=== Kernel Command Line ===").unwrap();
-        writeln!(output, "{}", inputs.path_resolver.paths.cmdline).unwrap();
+        let cmdline = if inputs.direct_boot {
+            inputs.boot_inputs.cmdline.as_deref().unwrap_or("")
+        } else {
+            inputs
+                .boot_inputs
+                .cmdline
+                .as_deref()
+                .context("indirect.cmdline is required for transcript generation")?
+        };
+        writeln!(output, "{}", cmdline).unwrap();
         writeln!(output).unwrap();
 
         // Display MOK variables and SBAT level for indirect boot
         if !inputs.direct_boot {
-            write_mok_variables(&mut output, &inputs.path_resolver.paths)?;
-            write_sbat_level(&mut output, &inputs.path_resolver.paths)?;
+            write_mok_variables(&mut output, &inputs.boot_inputs)?;
+            write_sbat_level(&mut output, &inputs.boot_inputs)?;
         }
     }
 
@@ -713,7 +731,7 @@ fn format_load_option_attributes(attributes: u32) -> String {
 /// Write boot variables with pretty printing and hex dumps
 fn write_boot_variables(
     output: &mut Vec<u8>,
-    paths: &PathStorage,
+    paths: &ResolvedBootInputs,
     direct_boot: bool,
     ovmf_version: Option<(u16, u8)>,
 ) -> Result<()> {
@@ -733,7 +751,7 @@ fn write_boot_variables(
     // Parse and display BootOrder
     let boot_entries = write_boot_order_analysis(
         output,
-        paths.boot_order.as_deref().unwrap_or(""),
+        paths.boot_order.as_deref(),
         direct_boot,
         ovmf_version,
     )?;
@@ -747,13 +765,14 @@ fn write_boot_variables(
             write_boot_option_analysis(output, &format!("Boot{:04X}", boot_entry), data)?;
         }
     } else {
+        let boot_xxxx_dir = paths
+            .path_boot_xxxx
+            .as_deref()
+            .filter(|path| !path.is_empty())
+            .context("A nonempty Boot#### directory path is required to load boot variables")?;
         for boot_entry in boot_entries {
             let name = format!("Boot{:04X}", boot_entry);
-            let path = format!(
-                "{}/{}.bin",
-                paths.path_boot_xxxx.as_deref().unwrap_or(""),
-                name
-            );
+            let path = format!("{}/{}.bin", boot_xxxx_dir, name);
             let data = fs::read(&path)
                 .with_context(|| format!("Failed to read {} from {}", name, path))?;
             write_boot_option_analysis(output, &name, &data)?;
@@ -766,7 +785,7 @@ fn write_boot_variables(
 /// Write BootOrder analysis with pretty printing
 fn write_boot_order_analysis(
     output: &mut Vec<u8>,
-    boot_order_path: &str,
+    boot_order_path: Option<&str>,
     direct_boot: bool,
     ovmf_version: Option<(u16, u8)>,
 ) -> Result<Vec<u16>> {
@@ -775,6 +794,9 @@ fn write_boot_order_analysis(
     let data = if direct_boot {
         tdx_measure::direct_boot_boot_order_bytes(ovmf_version)
     } else {
+        let boot_order_path = boot_order_path
+            .filter(|path| !path.is_empty())
+            .context("BootOrder path is required for indirect boot")?;
         fs::read(boot_order_path)
             .with_context(|| format!("Failed to read BootOrder from {}", boot_order_path))?
     };
@@ -807,11 +829,7 @@ fn write_boot_order_analysis(
     writeln!(output).unwrap();
 
     // Also include hex dump
-    if direct_boot {
-        write_raw_hex_dump(output, &data, "BootOrder (hex dump)")?;
-    } else {
-        write_hex_dump(output, boot_order_path, "BootOrder (hex dump)")?;
-    }
+    write_raw_hex_dump(output, &data, "BootOrder (hex dump)")?;
 
     Ok(boot_order)
 }
@@ -900,7 +918,7 @@ fn write_boot_option_analysis(output: &mut Vec<u8>, name: &str, data: &[u8]) -> 
 }
 
 /// Write MOK variables for indirect boot
-fn write_mok_variables(output: &mut Vec<u8>, paths: &PathStorage) -> Result<()> {
+fn write_mok_variables(output: &mut Vec<u8>, paths: &ResolvedBootInputs) -> Result<()> {
     writeln!(output, "=== MOK Variables ===").unwrap();
     writeln!(output, "Machine Owner Key (MOK) variables for Secure Boot.").unwrap();
     writeln!(output).unwrap();
@@ -922,7 +940,7 @@ fn write_mok_variables(output: &mut Vec<u8>, paths: &PathStorage) -> Result<()> 
 }
 
 /// Write SBAT level for indirect boot
-fn write_sbat_level(output: &mut Vec<u8>, paths: &PathStorage) -> Result<()> {
+fn write_sbat_level(output: &mut Vec<u8>, paths: &ResolvedBootInputs) -> Result<()> {
     writeln!(output, "=== SBAT Level ===").unwrap();
     writeln!(
         output,
@@ -1014,13 +1032,13 @@ fn write_raw_hex_dump(output: &mut Vec<u8>, data: &[u8], name: &str) -> Result<(
 mod tests {
     use super::*;
 
-    fn empty_paths() -> PathStorage {
-        PathStorage {
-            cpu_count: 0,
-            memory_size: 0,
-            firmware: String::new(),
-            cmdline: String::new(),
-            acpi_tables: String::new(),
+    fn empty_paths() -> ResolvedBootInputs {
+        ResolvedBootInputs {
+            cpu_count: None,
+            memory: None,
+            firmware: None,
+            cmdline: None,
+            acpi_tables: None,
             rsdp: None,
             table_loader: None,
             boot_order: None,

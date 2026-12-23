@@ -51,19 +51,39 @@ pub fn run(args: &[&str]) -> Output {
 /// Run the CLI with `--direct-boot true` (no `--platform-only`) plus additional args.
 /// Used to test validation paths that only fire during full measurement.
 pub fn run_full(args: &[&str]) -> Output {
-    Command::new(cli())
-        .arg(direct_boot_metadata())
-        .args(["--direct-boot", "true"])
-        .args(args)
-        .output()
-        .expect("spawn tdx-measure")
+    run_with_runtime_metadata(true, &["--direct-boot", "true"], args)
 }
 
 /// Run the CLI with `--runtime-only --direct-boot true` plus additional args.
 pub fn run_runtime_only(args: &[&str]) -> Output {
+    run_with_runtime_metadata(false, &["--runtime-only", "--direct-boot", "true"], args)
+}
+
+fn run_with_runtime_metadata(include_boot_config: bool, mode: &[&str], args: &[&str]) -> Output {
+    let directory = tempfile::tempdir().expect("create temporary CLI fixture directory");
+    let kernel = "kernel";
+    let initrd = "initrd";
+    std::fs::write(directory.path().join(kernel), []).expect("create kernel placeholder");
+    std::fs::write(directory.path().join(initrd), []).expect("create initrd placeholder");
+    let mut metadata = serde_json::json!({"direct": {"kernel": kernel, "initrd": initrd}});
+    if include_boot_config {
+        let bios = "bios.fd";
+        let acpi_tables = "acpi_tables.bin";
+        std::fs::write(directory.path().join(bios), []).expect("create bios placeholder");
+        std::fs::write(directory.path().join(acpi_tables), [])
+            .expect("create acpi_tables placeholder");
+        metadata["boot_config"] = serde_json::json!({
+            "bios": bios,
+            "memory": "2G",
+            "acpi_tables": acpi_tables,
+        });
+    }
+    let metadata_path = directory.path().join("metadata.json");
+    std::fs::write(&metadata_path, metadata.to_string()).expect("write temporary CLI metadata");
+
     Command::new(cli())
-        .arg(direct_boot_metadata())
-        .args(["--runtime-only", "--direct-boot", "true"])
+        .arg(metadata_path)
+        .args(mode)
         .args(args)
         .output()
         .expect("spawn tdx-measure")

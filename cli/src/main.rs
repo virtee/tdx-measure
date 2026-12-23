@@ -10,8 +10,8 @@ use clap::Parser;
 use fs_err as fs;
 use std::path::{Path, PathBuf};
 use tdx_measure::{
-    parse_ovmf_version, parse_qemu_version, resolve_qemu_archive_version, ImageConfig, Machine,
-    QemuPkg, SUPPORTED_DISTRIBUTIONS,
+    parse_memory_size, parse_ovmf_version, parse_qemu_version, resolve_qemu_archive_version,
+    ImageConfig, Machine, QemuPkg, SUPPORTED_DISTRIBUTIONS,
 };
 
 mod transcript;
@@ -87,17 +87,13 @@ struct Cli {
     create_acpi_tables: bool,
 }
 
-/// Helper struct to resolve and store file paths
-struct PathResolver {
-    paths: PathStorage,
-}
-
-struct PathStorage {
-    cpu_count: u8,
-    memory_size: u64,
-    firmware: String,
-    cmdline: String,
-    acpi_tables: String,
+/// Metadata values and metadata-relative paths resolved from `metadata.json`.
+struct ResolvedBootInputs {
+    cpu_count: Option<u8>,
+    memory: Option<String>,
+    firmware: Option<String>,
+    cmdline: Option<String>,
+    acpi_tables: Option<String>,
     rsdp: Option<String>,
     table_loader: Option<String>,
     boot_order: Option<String>,
@@ -114,114 +110,62 @@ struct PathStorage {
     sbat_level: Option<String>,
 }
 
-impl PathResolver {
-    fn new(
-        metadata_path: &Path,
-        image_config: &ImageConfig,
-        require_boot_config: bool,
-    ) -> Result<Self> {
+impl ResolvedBootInputs {
+    /// Extracts optional boot settings and resolves relative paths against `metadata_path`'s directory.
+    /// Empty path strings are preserved so downstream validation can distinguish them from omitted fields.
+    fn new(metadata_path: &Path, image_config: &ImageConfig) -> Result<Self> {
+        // Resolve relative paths against the metadata directory without turning empty paths into directory paths.
         let parent_dir = metadata_path.parent().unwrap_or(".".as_ref());
-
-        // Handle optional boot_config
-        let paths = if let Some(boot_config) = &image_config.boot_config {
-            PathStorage {
-                cpu_count: boot_config.cpus,
-                memory_size: image_config.memory_size()?,
-                firmware: parent_dir.join(&boot_config.bios).display().to_string(),
-                cmdline: image_config.cmdline().to_string(),
-                acpi_tables: parent_dir
-                    .join(&boot_config.acpi_tables)
-                    .display()
-                    .to_string(),
-                rsdp: boot_config
-                    .rsdp
-                    .as_ref()
-                    .map(|p| parent_dir.join(p).display().to_string()),
-                table_loader: boot_config
-                    .table_loader
-                    .as_ref()
-                    .map(|p| parent_dir.join(p).display().to_string()),
-                boot_order: boot_config
-                    .boot_order
-                    .as_ref()
-                    .map(|p| parent_dir.join(p).display().to_string()),
-                path_boot_xxxx: boot_config
-                    .path_boot_xxxx
-                    .as_ref()
-                    .map(|p| parent_dir.join(p).display().to_string()),
-                smbios: boot_config
-                    .smbios
-                    .as_ref()
-                    .map(|p| parent_dir.join(p).display().to_string()),
-                kernel: image_config
-                    .direct_boot()
-                    .map(|d| parent_dir.join(&d.kernel).display().to_string()),
-                initrd: image_config
-                    .direct_boot()
-                    .map(|d| parent_dir.join(&d.initrd).display().to_string()),
-                qcow2: image_config
-                    .indirect_boot()
-                    .map(|i| parent_dir.join(&i.qcow2).display().to_string()),
-                mok_list: image_config
-                    .indirect_boot()
-                    .map(|i| parent_dir.join(&i.mok_list).display().to_string()),
-                mok_list_trusted: image_config
-                    .indirect_boot()
-                    .map(|i| parent_dir.join(&i.mok_list_trusted).display().to_string()),
-                mok_list_x: image_config
-                    .indirect_boot()
-                    .map(|i| parent_dir.join(&i.mok_list_x).display().to_string()),
-                sbat_level: image_config
-                    .indirect_boot()
-                    .map(|i| parent_dir.join(&i.sbat_level).display().to_string()),
-            }
-        } else {
-            // When boot_config is None (runtime-only mode), provide empty strings for platform fields
-            if require_boot_config {
-                return Err(anyhow!(
-                    "Boot info is required but not provided in the configuration"
-                ));
-            }
-            PathStorage {
-                cpu_count: 0,
-                memory_size: 0,
-                firmware: String::new(),
-                cmdline: image_config.cmdline().to_string(),
-                acpi_tables: String::new(),
-                rsdp: None,
-                table_loader: None,
-                boot_order: None,
-                path_boot_xxxx: None,
-                smbios: None,
-                kernel: image_config
-                    .direct_boot()
-                    .map(|d| parent_dir.join(&d.kernel).display().to_string()),
-                initrd: image_config
-                    .direct_boot()
-                    .map(|d| parent_dir.join(&d.initrd).display().to_string()),
-                qcow2: image_config
-                    .indirect_boot()
-                    .map(|i| parent_dir.join(&i.qcow2).display().to_string()),
-                mok_list: image_config
-                    .indirect_boot()
-                    .map(|i| parent_dir.join(&i.mok_list).display().to_string()),
-                mok_list_trusted: image_config
-                    .indirect_boot()
-                    .map(|i| parent_dir.join(&i.mok_list_trusted).display().to_string()),
-                mok_list_x: image_config
-                    .indirect_boot()
-                    .map(|i| parent_dir.join(&i.mok_list_x).display().to_string()),
-                sbat_level: image_config
-                    .indirect_boot()
-                    .map(|i| parent_dir.join(&i.sbat_level).display().to_string()),
-            }
+        let resolve_path = |path: Option<&str>| {
+            path.map(|path| {
+                if path.is_empty() {
+                    String::new()
+                } else {
+                    parent_dir.join(path).display().to_string()
+                }
+            })
         };
 
-        Ok(Self { paths })
+        // Look up the optional configuration for each boot mode.
+        let boot_config = image_config.boot_config.as_ref();
+        let direct_boot = image_config.direct_boot();
+        let indirect_boot = image_config.indirect_boot();
+
+        // Collect shared and mode-specific settings without choosing a boot mode here.
+        Ok(Self {
+            cpu_count: boot_config.and_then(|boot| boot.cpus),
+            memory: boot_config.and_then(|boot| boot.memory.clone()),
+            firmware: resolve_path(boot_config.and_then(|boot| boot.bios.as_deref())),
+            cmdline: image_config.cmdline()?.map(str::to_string),
+            acpi_tables: resolve_path(boot_config.and_then(|boot| boot.acpi_tables.as_deref())),
+            rsdp: resolve_path(boot_config.and_then(|boot| boot.rsdp.as_deref())),
+            table_loader: resolve_path(boot_config.and_then(|boot| boot.table_loader.as_deref())),
+            boot_order: resolve_path(boot_config.and_then(|boot| boot.boot_order.as_deref())),
+            path_boot_xxxx: resolve_path(
+                boot_config.and_then(|boot| boot.path_boot_xxxx.as_deref()),
+            ),
+            smbios: resolve_path(boot_config.and_then(|boot| boot.smbios.as_deref())),
+            kernel: resolve_path(direct_boot.and_then(|direct| direct.kernel.as_deref())),
+            initrd: resolve_path(direct_boot.and_then(|direct| direct.initrd.as_deref())),
+            qcow2: resolve_path(indirect_boot.and_then(|indirect| indirect.qcow2.as_deref())),
+            mok_list: resolve_path(indirect_boot.and_then(|indirect| indirect.mok_list.as_deref())),
+            mok_list_trusted: resolve_path(
+                indirect_boot.and_then(|indirect| indirect.mok_list_trusted.as_deref()),
+            ),
+            mok_list_x: resolve_path(
+                indirect_boot.and_then(|indirect| indirect.mok_list_x.as_deref()),
+            ),
+            sbat_level: resolve_path(
+                indirect_boot.and_then(|indirect| indirect.sbat_level.as_deref()),
+            ),
+        })
     }
 
+    /// Constructs a `Machine` borrowing the resolved paths and prepared version settings.
+    #[allow(clippy::too_many_arguments)]
     fn build_machine<'a>(
         &'a self,
+        memory_size: Option<u64>,
         direct_boot: bool,
         metadata_path: &'a Path,
         create_acpi_table: bool,
@@ -230,23 +174,23 @@ impl PathResolver {
         ovmf_version: Option<(u16, u8)>,
     ) -> Machine<'a> {
         Machine::builder()
-            .cpu_count(self.paths.cpu_count)
-            .memory_size(self.paths.memory_size)
-            .firmware(&self.paths.firmware)
-            .kernel_cmdline(&self.paths.cmdline)
-            .acpi_tables(&self.paths.acpi_tables)
-            .rsdp(self.paths.rsdp.as_deref().unwrap_or(""))
-            .table_loader(self.paths.table_loader.as_deref().unwrap_or(""))
-            .boot_order(self.paths.boot_order.as_deref().unwrap_or(""))
-            .path_boot_xxxx(self.paths.path_boot_xxxx.as_deref().unwrap_or(""))
-            .maybe_smbios(self.paths.smbios.as_deref())
-            .kernel(self.paths.kernel.as_deref().unwrap_or(""))
-            .initrd(self.paths.initrd.as_deref().unwrap_or(""))
-            .qcow2(self.paths.qcow2.as_deref().unwrap_or(""))
-            .mok_list(self.paths.mok_list.as_deref().unwrap_or(""))
-            .mok_list_trusted(self.paths.mok_list_trusted.as_deref().unwrap_or(""))
-            .mok_list_x(self.paths.mok_list_x.as_deref().unwrap_or(""))
-            .sbat_level(self.paths.sbat_level.as_deref().unwrap_or(""))
+            .maybe_cpu_count(self.cpu_count)
+            .maybe_memory_size(memory_size)
+            .maybe_firmware(self.firmware.as_deref())
+            .maybe_kernel_cmdline(self.cmdline.as_deref())
+            .maybe_acpi_tables(self.acpi_tables.as_deref())
+            .maybe_rsdp(self.rsdp.as_deref())
+            .maybe_table_loader(self.table_loader.as_deref())
+            .maybe_boot_order(self.boot_order.as_deref())
+            .maybe_path_boot_xxxx(self.path_boot_xxxx.as_deref())
+            .maybe_smbios(self.smbios.as_deref())
+            .maybe_kernel(self.kernel.as_deref())
+            .maybe_initrd(self.initrd.as_deref())
+            .maybe_qcow2(self.qcow2.as_deref())
+            .maybe_mok_list(self.mok_list.as_deref())
+            .maybe_mok_list_trusted(self.mok_list_trusted.as_deref())
+            .maybe_mok_list_x(self.mok_list_x.as_deref())
+            .maybe_sbat_level(self.sbat_level.as_deref())
             .direct_boot(direct_boot)
             .metadata_path(metadata_path)
             .create_acpi_table(create_acpi_table)
@@ -302,15 +246,34 @@ fn qemu_pkg_for<'a>(
     }
 }
 
-/// Resolves the concrete QEMU version to feed into the Machine from the CLI flags.
-/// Returns `None` when no version applies (e.g. platform-only without ACPI generation, or indirect boot without a version).
-/// When `--qemu-version ""` is given for direct boot, calls `resolve_tip` (the Docker fetcher in production) to learn the archive tip; an explicit version is returned as-is; an absent flag falls back to the distribution default.
-/// The archive-tip resolver is injected so tests can stub out Docker.
+/// Indicates whether no QEMU version is needed, a version has been parsed, or the archive tip must be resolved later.
+#[derive(Debug)]
+enum QemuVersionSelection<'a> {
+    NotNeeded,
+    Known {
+        version: &'a str,
+        release: (u32, u32),
+    },
+    ArchiveTip(QemuPkg<'a>),
+}
+
+/// Parses a QEMU package version string into its (major, minor) release, returning a CLI-formatted error on failure.
+fn parse_qemu_release(version: &str) -> Result<(u32, u32)> {
+    parse_qemu_version(version).ok_or_else(|| {
+        anyhow!(
+            "QEMU version '{version}' is invalid; expected a major and minor version, like '10.2' or '1:10.2.1+ds-1ubuntu4'"
+        )
+    })
+}
+
+/// Selects and parses a QEMU version or prepares a package for a deferred archive-tip lookup.
+/// A non-empty `--qemu-version` overrides the distribution's pinned default.
+/// An empty `--qemu-version` requests the archive tip, but is ignored for indirect boot and for platform-only runs that do not generate ACPI tables.
+/// Returns `NotNeeded` when neither a known version nor an archive-tip lookup applies.
 fn resolve_qemu_version_from_cli(
     config: &Cli,
     direct_boot: bool,
-    resolve_tip: impl FnOnce(&QemuPkg) -> Result<String>,
-) -> Result<Option<String>> {
+) -> Result<QemuVersionSelection<'_>> {
     let qemu_version_flag = config.qemu_version.as_deref();
     let distribution = config.distribution.as_deref();
     let qemu_source = config.qemu_source.as_deref();
@@ -328,9 +291,8 @@ fn resolve_qemu_version_from_cli(
 
     // An explicit empty string means "resolve the current archive tip" rather than "no version".
     if qemu_version_flag == Some("") {
-        // No QEMU version is needed outside direct boot, or for platform-only runs that don't build QEMU to generate ACPI tables.
         if !direct_boot || (platform_only && !acpi_generation_enabled(config)) {
-            return Ok(None);
+            return Ok(QemuVersionSelection::NotNeeded);
         }
 
         // Resolving the archive tip requires a way to fetch/build QEMU: either a distribution or an explicit source/base-image pair.
@@ -357,31 +319,30 @@ fn resolve_qemu_version_from_cli(
             ));
         }
 
-        // Build the package descriptor for the tip resolution, applying distribution defaults for any field left unset.
-        let pkg = qemu_pkg_for(
+        // Prepare the package for a later lookup, applying distribution defaults to any unset source or base image.
+        return qemu_pkg_for(
             distribution.unwrap_or(""),
             QemuOverrides {
                 version: Some(""),
                 source: qemu_source,
                 base_image: qemu_base_image,
             },
-        )?;
-
-        // Actually fetch/build QEMU (via Docker) to learn the concrete tip version.
-        return Ok(Some(
-            resolve_tip(&pkg).context("Failed to resolve QEMU archive tip version")?,
-        ));
+        )
+        .map(QemuVersionSelection::ArchiveTip);
     }
 
-    Ok(match qemu_version_flag {
-        // An explicit non-empty version always wins.
-        Some(ver) if !ver.is_empty() => Some(ver.to_string()),
-
-        // Otherwise fall back to the distribution's pinned default, if any.
-        _ => distribution
+    let version = qemu_version_flag.or_else(|| {
+        distribution
             .and_then(|d| SUPPORTED_DISTRIBUTIONS.find(d))
-            .map(|def| def.qemu_default_version.to_string()),
-    })
+            .map(|def| def.qemu_default_version)
+    });
+    match version {
+        Some(version) => Ok(QemuVersionSelection::Known {
+            version,
+            release: parse_qemu_release(version)?,
+        }),
+        None => Ok(QemuVersionSelection::NotNeeded),
+    }
 }
 
 /// Whether this run will generate ACPI tables (runtime-only runs ignore `--create-acpi-tables`).
@@ -438,7 +399,8 @@ struct OutputOptions<'a> {
 /// Validated and resolved inputs prepared from CLI flags and image metadata for measurement, transcript generation, and output stages.
 struct PreparedInputs<'a> {
     metadata_path: &'a Path,
-    path_resolver: PathResolver,
+    boot_inputs: ResolvedBootInputs,
+    memory_size: Option<u64>,
     direct_boot: bool,
     platform_only: bool,
     runtime_only: bool,
@@ -449,10 +411,374 @@ struct PreparedInputs<'a> {
     output: OutputOptions<'a>,
 }
 
-/// Validates image metadata and CLI flags, resolves file paths, OVMF version, and QEMU package/version (invoking Docker for archive-tip resolution when requested), and packages the results into `PreparedInputs` for downstream stages.
+/// Specifies what kind of metadata value or filesystem object an `InputRequirement` expects.
+enum RequirementKind {
+    /// Any present JSON value satisfies the requirement.
+    Present,
+    /// The JSON string must be present and nonempty.
+    NonEmpty,
+    /// The path must point to an existing, readable regular file.
+    File,
+    /// The path must name a valid output file destination and must not be an existing directory.
+    OutputFile,
+    /// The path must point to an existing, accessible directory.
+    Directory,
+}
+
+/// Pairs a `metadata.json` field name with its resolved string representation and expected `RequirementKind`.
+struct InputRequirement<'a> {
+    field: &'static str,
+    value: Option<&'a str>,
+    kind: RequirementKind,
+}
+
+/// Checks `inputs` for a given measurement `context` and appends categorized diagnostics to `error_msgs`.
+fn validate_requirements(context: &str, inputs: &[InputRequirement<'_>], error_msgs: &mut String) {
+    let mut missing = Vec::new();
+    let mut empty = Vec::new();
+    let mut missing_files = Vec::new();
+    let mut missing_directories = Vec::new();
+    let mut path_errors = Vec::new();
+
+    for input in inputs {
+        let Some(value) = input.value else {
+            missing.push(input.field);
+            continue;
+        };
+        match input.kind {
+            RequirementKind::Present => {}
+            RequirementKind::NonEmpty => {
+                if value.is_empty() {
+                    empty.push(input.field);
+                }
+            }
+            RequirementKind::File => {
+                if value.is_empty() {
+                    empty.push(input.field);
+                } else {
+                    match std::fs::metadata(value) {
+                        Ok(meta) if meta.is_file() => {
+                            if let Err(err) = std::fs::File::open(value) {
+                                path_errors.push(format!(
+                                    "cannot read file {} ({value}): {err}",
+                                    input.field
+                                ));
+                            }
+                        }
+                        Ok(meta) if meta.is_dir() => {
+                            path_errors.push(format!(
+                                "{} must be a regular file, not a directory ({value})",
+                                input.field
+                            ));
+                        }
+                        Ok(_) => {
+                            path_errors
+                                .push(format!("{} must be a regular file ({value})", input.field));
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            missing_files.push(format!("{} ({value})", input.field));
+                        }
+                        Err(err) => {
+                            path_errors
+                                .push(format!("cannot access {} ({value}): {err}", input.field));
+                        }
+                    }
+                }
+            }
+            RequirementKind::OutputFile => {
+                if value.is_empty() {
+                    empty.push(input.field);
+                } else if value.ends_with(std::path::is_separator) {
+                    path_errors.push(format!(
+                        "{} must name an output file, not a directory ({value})",
+                        input.field
+                    ));
+                } else {
+                    match std::fs::metadata(value) {
+                        Ok(meta) if meta.is_file() => {}
+                        Ok(meta) if meta.is_dir() => {
+                            path_errors.push(format!(
+                                "{} must name an output file, not a directory ({value})",
+                                input.field
+                            ));
+                        }
+                        Ok(_) => {
+                            path_errors.push(format!(
+                                "{} must name a regular output file ({value})",
+                                input.field
+                            ));
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            if Path::new(value).file_name().is_none() {
+                                path_errors.push(format!(
+                                    "{} must name an output file ({value})",
+                                    input.field
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            path_errors
+                                .push(format!("cannot access {} ({value}): {err}", input.field));
+                        }
+                    }
+                }
+            }
+            RequirementKind::Directory => {
+                if value.is_empty() {
+                    empty.push(input.field);
+                } else {
+                    match std::fs::metadata(value) {
+                        Ok(meta) if meta.is_dir() => {
+                            if let Err(err) = std::fs::read_dir(value) {
+                                path_errors.push(format!(
+                                    "cannot read directory {} ({value}): {err}",
+                                    input.field
+                                ));
+                            }
+                        }
+                        Ok(meta) if meta.is_file() => {
+                            path_errors.push(format!(
+                                "{} must be a directory, not a file ({value})",
+                                input.field
+                            ));
+                        }
+                        Ok(_) => {
+                            path_errors
+                                .push(format!("{} must be a directory ({value})", input.field));
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            missing_directories.push(format!("{} ({value})", input.field));
+                        }
+                        Err(err) => {
+                            path_errors
+                                .push(format!("cannot access {} ({value}): {err}", input.field));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !missing.is_empty() {
+        error_msgs.push_str(&format!(
+            "Error calculating {context}: provide in metadata.json: {}\n",
+            missing.join(", ")
+        ));
+    }
+    for field in empty {
+        error_msgs.push_str(&format!(
+            "Error calculating {context}: {field} must not be empty\n"
+        ));
+    }
+    if !missing_files.is_empty() {
+        let label = if missing_files.len() == 1 {
+            "file does not exist"
+        } else {
+            "files do not exist"
+        };
+        error_msgs.push_str(&format!(
+            "Error calculating {context}: {label}: {}\n",
+            missing_files.join(", ")
+        ));
+    }
+    if !missing_directories.is_empty() {
+        let label = if missing_directories.len() == 1 {
+            "directory does not exist"
+        } else {
+            "directories do not exist"
+        };
+        error_msgs.push_str(&format!(
+            "Error calculating {context}: {label}: {}\n",
+            missing_directories.join(", ")
+        ));
+    }
+    for err in path_errors {
+        error_msgs.push_str(&format!("Error calculating {context}: {err}\n"));
+    }
+}
+
+/// Validates metadata inputs required to compute MRTD.
+fn validate_mrtd_inputs(paths: &ResolvedBootInputs, error_msgs: &mut String) {
+    validate_requirements(
+        "MRTD",
+        &[InputRequirement {
+            field: "boot_config.bios",
+            value: paths.firmware.as_deref(),
+            kind: RequirementKind::File,
+        }],
+        error_msgs,
+    );
+}
+
+/// Validates metadata inputs required to compute RTMR0 and parses `boot_config.memory` when present.
+fn validate_rtmr0_inputs(
+    paths: &ResolvedBootInputs,
+    direct_boot: bool,
+    create_acpi_table: bool,
+    error_msgs: &mut String,
+) -> Option<u64> {
+    let cpus = paths.cpu_count.map(|value| value.to_string());
+    let mut inputs = vec![
+        InputRequirement {
+            field: "boot_config.bios",
+            value: paths.firmware.as_deref(),
+            kind: RequirementKind::File,
+        },
+        InputRequirement {
+            field: "boot_config.memory",
+            value: paths.memory.as_deref(),
+            kind: RequirementKind::NonEmpty,
+        },
+        InputRequirement {
+            field: "boot_config.acpi_tables",
+            value: paths.acpi_tables.as_deref(),
+            kind: if direct_boot && create_acpi_table {
+                RequirementKind::OutputFile
+            } else {
+                RequirementKind::File
+            },
+        },
+    ];
+    if direct_boot && create_acpi_table {
+        inputs.push(InputRequirement {
+            field: "boot_config.cpus (when using --create-acpi-tables)",
+            value: cpus.as_deref(),
+            kind: RequirementKind::Present,
+        });
+    }
+    if !direct_boot {
+        inputs.extend([
+            InputRequirement {
+                field: "boot_config.boot_order",
+                value: paths.boot_order.as_deref(),
+                kind: RequirementKind::File,
+            },
+            InputRequirement {
+                field: "boot_config.path_boot_xxxx",
+                value: paths.path_boot_xxxx.as_deref(),
+                kind: RequirementKind::Directory,
+            },
+        ]);
+    }
+    validate_requirements("RTMR0", &inputs, error_msgs);
+
+    let memory_size = match paths.memory.as_deref() {
+        Some(raw) if !raw.is_empty() => match parse_memory_size(raw) {
+            Ok(size) => Some(size),
+            Err(err) => {
+                error_msgs.push_str(&format!(
+                    "Error calculating RTMR0: boot_config.memory ({raw}) is invalid: {err}\n"
+                ));
+                None
+            }
+        },
+        _ => None,
+    };
+
+    if direct_boot
+        && !create_acpi_table
+        && paths.acpi_tables.as_deref().is_some_and(|path| {
+            !path.is_empty()
+                && matches!(
+                    std::fs::metadata(path),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                )
+        })
+    {
+        error_msgs.push_str("Hint: use --create-acpi-tables to generate boot_config.acpi_tables\n");
+    }
+
+    memory_size
+}
+
+/// Validates metadata inputs required to compute RTMR1 for the selected boot mode.
+fn validate_rtmr1_inputs(paths: &ResolvedBootInputs, direct_boot: bool, error_msgs: &mut String) {
+    if direct_boot {
+        validate_requirements(
+            "RTMR1 in direct boot",
+            &[
+                InputRequirement {
+                    field: "direct.kernel",
+                    value: paths.kernel.as_deref(),
+                    kind: RequirementKind::File,
+                },
+                InputRequirement {
+                    field: "direct.initrd",
+                    value: paths.initrd.as_deref(),
+                    kind: RequirementKind::File,
+                },
+            ],
+            error_msgs,
+        );
+    } else {
+        validate_requirements(
+            "RTMR1 in indirect boot",
+            &[InputRequirement {
+                field: "indirect.qcow2",
+                value: paths.qcow2.as_deref(),
+                kind: RequirementKind::File,
+            }],
+            error_msgs,
+        );
+    }
+}
+
+/// Validates metadata inputs required to compute RTMR2 for the selected boot mode.
+fn validate_rtmr2_inputs(paths: &ResolvedBootInputs, direct_boot: bool, error_msgs: &mut String) {
+    if direct_boot {
+        validate_requirements(
+            "RTMR2 in direct boot",
+            &[InputRequirement {
+                field: "direct.initrd",
+                value: paths.initrd.as_deref(),
+                kind: RequirementKind::File,
+            }],
+            error_msgs,
+        );
+    } else {
+        validate_requirements(
+            "RTMR2 in indirect boot",
+            &[
+                InputRequirement {
+                    field: "indirect.cmdline",
+                    value: paths.cmdline.as_deref(),
+                    kind: RequirementKind::NonEmpty,
+                },
+                InputRequirement {
+                    field: "indirect.qcow2",
+                    value: paths.qcow2.as_deref(),
+                    kind: RequirementKind::File,
+                },
+                InputRequirement {
+                    field: "indirect.mok_list",
+                    value: paths.mok_list.as_deref(),
+                    kind: RequirementKind::File,
+                },
+                InputRequirement {
+                    field: "indirect.mok_list_trusted",
+                    value: paths.mok_list_trusted.as_deref(),
+                    kind: RequirementKind::File,
+                },
+                InputRequirement {
+                    field: "indirect.mok_list_x",
+                    value: paths.mok_list_x.as_deref(),
+                    kind: RequirementKind::File,
+                },
+            ],
+            error_msgs,
+        );
+    }
+}
+
+/// Validates CLI options and metadata inputs, resolves file paths, OVMF version, and QEMU package/version, and packages the results into `PreparedInputs` for downstream stages.
+/// CLI option checks fail fast before checking metadata files on disk.
+/// Metadata and file-existence errors are then collected into a single report.
+/// Any Docker archive-tip fetch for `--qemu-version ""` runs last, only after all CLI and metadata checks pass.
+/// The archive-tip resolver is injected so tests can stub out Docker.
 fn prepare_measurement_inputs<'a>(
     config: &'a Cli,
     image_config: &ImageConfig,
+    resolve_tip: impl FnOnce(&QemuPkg) -> Result<String>,
 ) -> Result<PreparedInputs<'a>> {
     // Validate the configuration
     image_config
@@ -488,12 +814,9 @@ fn prepare_measurement_inputs<'a>(
         }
     }
 
-    // Resolve file paths from metadata and extract CLI overrides
-    let path_resolver = PathResolver::new(&config.metadata, image_config, !config.runtime_only)?;
     let create_acpi_table = config.create_acpi_tables;
     let qemu_source = config.qemu_source.as_deref();
     let qemu_base_image = config.qemu_base_image.as_deref();
-    let mut error_msgs = String::new();
 
     // Validate --distribution
     let distribution = config.distribution.as_deref();
@@ -563,7 +886,9 @@ fn prepare_measurement_inputs<'a>(
         } else {
             // Validate that --create-acpi-tables is only used with direct boot.
             if !direct_boot {
-                error_msgs.push_str("--create-acpi-tables is not valid with indirect boot\n");
+                return Err(anyhow!(
+                    "--create-acpi-tables is not valid with indirect boot"
+                ));
             }
 
             // Validate that --create-acpi-tables is only used with a supported distribution or both --qemu-source and --qemu-base-image.
@@ -573,40 +898,8 @@ fn prepare_measurement_inputs<'a>(
         }
     }
 
-    // Check usage of ACPI table path
-    if !config.runtime_only {
-        let acpi_tables_path = Path::new(&path_resolver.paths.acpi_tables);
-        let acpi_tables_path_missing = !acpi_tables_path.exists();
-        if acpi_tables_path_missing {
-            if !direct_boot {
-                error_msgs.push_str(&format!("The ACPI tables file path must be provided in metadata.json and the file must exist. Path: {}\n", acpi_tables_path.display()));
-            } else if direct_boot && !create_acpi_table {
-                error_msgs.push_str(&format!("Either use --create-acpi-tables flag to generate the ACPI tables or ensure the ACPI tables file path is provided in metadata.json and the file exists. Path: {}\n", acpi_tables_path.display()));
-            }
-        }
-    }
-
-    if !error_msgs.is_empty() {
-        return Err(anyhow!(error_msgs.trim_end().to_owned()));
-    }
-
-    // Resolve the concrete QEMU version (running the Docker fetcher for `--qemu-version ""`) so the same version drives ACPI generation and, later, the kernel-patch decision.
-    let resolved_qemu_version =
-        resolve_qemu_version_from_cli(config, direct_boot, resolve_qemu_archive_version)?;
-
-    // Parse the resolved QEMU version into the (major, minor) release that drives the kernel-patch decision at measurement time.
-    let qemu_release: Option<(u32, u32)> = resolved_qemu_version
-        .as_deref()
-        .map(|ver| {
-            parse_qemu_version(ver).ok_or_else(|| {
-                anyhow!("QEMU version '{ver}' is invalid; expected a major and minor version, like '10.2' or '1:10.2.1+ds-1ubuntu4'")
-            })
-        })
-        .transpose()?;
-
-    // When ACPI tables will actually be generated, resolve the full QEMU package (applying distribution defaults) up front so `Machine` receives concrete values instead of raw overrides.
-    let qemu_pkg =
-        qemu_pkg_for_acpi_generation(config, direct_boot, resolved_qemu_version.as_deref())?;
+    // Select the QEMU version before checking metadata files so CLI errors are reported first.
+    let qemu_version_selection = resolve_qemu_version_from_cli(config, direct_boot)?;
 
     // Direct boot measurement requires --distribution or --ovmf-version.
     if direct_boot && !config.platform_only && distribution.is_none() && ovmf_version.is_none() {
@@ -617,9 +910,56 @@ fn prepare_measurement_inputs<'a>(
         ));
     }
 
+    // Resolve metadata paths and collect missing or invalid input errors into a single report.
+    let boot_inputs = ResolvedBootInputs::new(&config.metadata, image_config)?;
+    let mut error_msgs = String::new();
+
+    // Check platform measurement inputs.
+    let memory_size = if !config.runtime_only {
+        validate_mrtd_inputs(&boot_inputs, &mut error_msgs);
+        validate_rtmr0_inputs(
+            &boot_inputs,
+            direct_boot,
+            create_acpi_table,
+            &mut error_msgs,
+        )
+    } else {
+        None
+    };
+
+    // Check runtime measurement inputs.
+    if !config.platform_only {
+        validate_rtmr1_inputs(&boot_inputs, direct_boot, &mut error_msgs);
+        validate_rtmr2_inputs(&boot_inputs, direct_boot, &mut error_msgs);
+    }
+
+    if !error_msgs.is_empty() {
+        return Err(anyhow!(error_msgs.trim_end().to_owned()));
+    }
+
+    // Keep the full version for pinning the ACPI build and its release for the kernel-patching decision.
+    let (resolved_qemu_version, qemu_release) = match qemu_version_selection {
+        QemuVersionSelection::NotNeeded => (None, None),
+        QemuVersionSelection::Known { version, release } => {
+            (Some(version.to_owned()), Some(release))
+        }
+        QemuVersionSelection::ArchiveTip(pkg) => {
+            // Run the Docker archive-tip lookup only after all CLI and metadata checks pass.
+            let version =
+                resolve_tip(&pkg).context("Failed to resolve QEMU archive tip version")?;
+            let release = parse_qemu_release(&version)?;
+            (Some(version), Some(release))
+        }
+    };
+
+    // When ACPI tables will actually be generated, resolve the full QEMU package (applying distribution defaults) up front so `Machine` receives concrete values instead of raw overrides.
+    let qemu_pkg =
+        qemu_pkg_for_acpi_generation(config, direct_boot, resolved_qemu_version.as_deref())?;
+
     Ok(PreparedInputs {
         metadata_path: &config.metadata,
-        path_resolver,
+        boot_inputs,
+        memory_size,
         direct_boot,
         platform_only: config.platform_only,
         runtime_only: config.runtime_only,
@@ -643,7 +983,8 @@ fn prepare_measurement_inputs<'a>(
 fn compute_measurements(inputs: &PreparedInputs<'_>) -> Result<tdx_measure::TdxMeasurements> {
     // Build machine
     let qemu_pkg = inputs.qemu_pkg.as_ref().map(ResolvedQemuPkg::as_qemu_pkg);
-    let machine = inputs.path_resolver.build_machine(
+    let machine = inputs.boot_inputs.build_machine(
+        inputs.memory_size,
         inputs.direct_boot,
         inputs.metadata_path,
         inputs.create_acpi_table,
@@ -700,7 +1041,7 @@ fn main() -> Result<()> {
     let image_config: ImageConfig =
         serde_json::from_str(&metadata).context("Failed to parse image metadata")?;
 
-    let inputs = prepare_measurement_inputs(&cli, &image_config)?;
+    let inputs = prepare_measurement_inputs(&cli, &image_config, resolve_qemu_archive_version)?;
     let measurements = compute_measurements(&inputs)?;
 
     // Generate transcript (if requested).
@@ -715,6 +1056,247 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requirements_report_missing_before_invalid_values() {
+        let directory = env!("CARGO_MANIFEST_DIR");
+        let mut errors = String::new();
+        validate_requirements(
+            "RTMR2 in indirect boot",
+            &[
+                InputRequirement {
+                    field: "indirect.qcow2",
+                    value: Some(directory),
+                    kind: RequirementKind::File,
+                },
+                InputRequirement {
+                    field: "indirect.mok_list",
+                    value: None,
+                    kind: RequirementKind::File,
+                },
+                InputRequirement {
+                    field: "indirect.cmdline",
+                    value: Some(""),
+                    kind: RequirementKind::NonEmpty,
+                },
+            ],
+            &mut errors,
+        );
+        assert_eq!(
+            errors,
+            format!(
+                "Error calculating RTMR2 in indirect boot: provide in metadata.json: indirect.mok_list\n\
+                 Error calculating RTMR2 in indirect boot: indirect.cmdline must not be empty\n\
+                 Error calculating RTMR2 in indirect boot: indirect.qcow2 must be a regular file, not a directory ({directory})\n"
+            )
+        );
+    }
+
+    #[test]
+    fn requirements_accept_valid_values_and_generated_paths() {
+        let directory = env!("CARGO_MANIFEST_DIR");
+        let file = Path::new(directory).join("src/main.rs");
+        let file = file.to_str().unwrap();
+        let generated = Path::new(directory).join("src/missing-acpi-for-validation.bin");
+        assert!(!generated.exists());
+        let mut errors = String::new();
+        validate_requirements(
+            "RTMR0",
+            &[
+                InputRequirement {
+                    field: "boot_config.bios",
+                    value: Some(file),
+                    kind: RequirementKind::File,
+                },
+                InputRequirement {
+                    field: "boot_config.path_boot_xxxx",
+                    value: Some(directory),
+                    kind: RequirementKind::Directory,
+                },
+                InputRequirement {
+                    field: "boot_config.acpi_tables",
+                    value: generated.to_str(),
+                    kind: RequirementKind::OutputFile,
+                },
+                InputRequirement {
+                    field: "indirect.cmdline",
+                    value: Some("console=ttyS0"),
+                    kind: RequirementKind::NonEmpty,
+                },
+            ],
+            &mut errors,
+        );
+        assert_eq!(errors, "");
+    }
+
+    #[test]
+    fn requirements_distinguish_missing_values_from_empty_paths() {
+        let mut errors = String::new();
+        validate_requirements(
+            "RTMR0",
+            &[
+                InputRequirement {
+                    field: "boot_config.bios",
+                    value: Some(""),
+                    kind: RequirementKind::File,
+                },
+                InputRequirement {
+                    field: "boot_config.path_boot_xxxx",
+                    value: Some(""),
+                    kind: RequirementKind::Directory,
+                },
+                InputRequirement {
+                    field: "boot_config.acpi_tables",
+                    value: None,
+                    kind: RequirementKind::OutputFile,
+                },
+            ],
+            &mut errors,
+        );
+        assert_eq!(
+            errors,
+            "Error calculating RTMR0: provide in metadata.json: boot_config.acpi_tables\n\
+             Error calculating RTMR0: boot_config.bios must not be empty\n\
+             Error calculating RTMR0: boot_config.path_boot_xxxx must not be empty\n"
+        );
+    }
+
+    #[test]
+    fn requirements_distinguish_missing_swapped_and_unreadable_paths() {
+        let directory = env!("CARGO_MANIFEST_DIR");
+        let file = Path::new(directory).join("src/main.rs");
+        let missing_file = Path::new(directory).join("src/missing-file-for-validation.bin");
+        let missing_dir = Path::new(directory).join("src/missing-dir-for-validation");
+        let invalid_parent = file.join("child");
+        assert!(!missing_file.exists());
+        assert!(!missing_dir.exists());
+
+        let mut errors = String::new();
+        validate_requirements(
+            "RTMR0",
+            &[
+                InputRequirement {
+                    field: "boot_config.bios",
+                    value: missing_file.to_str(),
+                    kind: RequirementKind::File,
+                },
+                InputRequirement {
+                    field: "boot_config.path_boot_xxxx",
+                    value: missing_dir.to_str(),
+                    kind: RequirementKind::Directory,
+                },
+                InputRequirement {
+                    field: "boot_config.acpi_tables",
+                    value: Some(directory),
+                    kind: RequirementKind::File,
+                },
+                InputRequirement {
+                    field: "boot_config.boot_order",
+                    value: invalid_parent.to_str(),
+                    kind: RequirementKind::File,
+                },
+                InputRequirement {
+                    field: "boot_config.path_boot_xxxx",
+                    value: file.to_str(),
+                    kind: RequirementKind::Directory,
+                },
+            ],
+            &mut errors,
+        );
+
+        assert!(errors.contains(&format!(
+            "Error calculating RTMR0: file does not exist: boot_config.bios ({})",
+            missing_file.display()
+        )));
+        assert!(errors.contains(&format!(
+            "Error calculating RTMR0: directory does not exist: boot_config.path_boot_xxxx ({})",
+            missing_dir.display()
+        )));
+        assert!(errors.contains(&format!(
+            "Error calculating RTMR0: boot_config.acpi_tables must be a regular file, not a directory ({directory})"
+        )));
+        assert!(errors.contains(&format!(
+            "Error calculating RTMR0: cannot access boot_config.boot_order ({}):",
+            invalid_parent.display()
+        )));
+        assert!(errors.contains(&format!(
+            "Error calculating RTMR0: boot_config.path_boot_xxxx must be a directory, not a file ({})",
+            file.display()
+        )));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let temp = tempfile::tempdir().unwrap();
+            let unreadable_file = temp.path().join("unreadable.bin");
+            let unreadable_dir = temp.path().join("unreadable-dir");
+            std::fs::write(&unreadable_file, b"data").unwrap();
+            std::fs::create_dir(&unreadable_dir).unwrap();
+            std::fs::set_permissions(&unreadable_file, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            std::fs::set_permissions(&unreadable_dir, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+
+            // Root bypasses DAC permission bits; only assert when open/read_dir actually fail.
+            if std::fs::File::open(&unreadable_file).is_err()
+                && std::fs::read_dir(&unreadable_dir).is_err()
+            {
+                let mut perm_errors = String::new();
+                validate_requirements(
+                    "RTMR0",
+                    &[
+                        InputRequirement {
+                            field: "boot_config.bios",
+                            value: unreadable_file.to_str(),
+                            kind: RequirementKind::File,
+                        },
+                        InputRequirement {
+                            field: "boot_config.path_boot_xxxx",
+                            value: unreadable_dir.to_str(),
+                            kind: RequirementKind::Directory,
+                        },
+                    ],
+                    &mut perm_errors,
+                );
+                assert!(
+                    perm_errors.contains("cannot read file boot_config.bios"),
+                    "{perm_errors}"
+                );
+                assert!(
+                    perm_errors.contains("cannot read directory boot_config.path_boot_xxxx"),
+                    "{perm_errors}"
+                );
+            }
+
+            std::fs::set_permissions(&unreadable_file, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+            std::fs::set_permissions(&unreadable_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+    }
+
+    fn parse_cli(flags: &[&str]) -> Cli {
+        Cli::parse_from(
+            ["tdx-measure", "metadata.json"]
+                .into_iter()
+                .chain(flags.iter().copied()),
+        )
+    }
+
+    fn validate_metadata(metadata: serde_json::Value, flags: &[&str]) -> Result<()> {
+        validate_metadata_with_tip_resolver(metadata, flags, no_docker)
+    }
+
+    fn validate_metadata_with_tip_resolver(
+        metadata: serde_json::Value,
+        flags: &[&str],
+        resolve_tip: impl FnOnce(&QemuPkg) -> Result<String>,
+    ) -> Result<()> {
+        let config = parse_cli(flags);
+        let image_config = serde_json::from_value(metadata).unwrap();
+        prepare_measurement_inputs(&config, &image_config, resolve_tip).map(|_| ())
+    }
 
     /// Shorthand for constructing `QemuOverrides` from three plain `Option<&str>` values in tests.
     fn qemu_overrides<'a>(
@@ -828,7 +1410,7 @@ mod tests {
 
     #[test]
     fn resolve_qemu_version_requires_distribution_or_version_for_direct_boot() {
-        let err = resolve_qemu_version_from_cli(&base_cli(), true, no_docker).unwrap_err();
+        let err = resolve_qemu_version_from_cli(&base_cli(), true).unwrap_err();
         assert!(err
             .to_string()
             .contains("required for direct boot measurement"));
@@ -841,34 +1423,48 @@ mod tests {
             platform_only: true,
             ..base_cli()
         };
-        let v = resolve_qemu_version_from_cli(&config, true, no_docker).unwrap();
-        assert_eq!(v, None);
+        let version = resolve_qemu_version_from_cli(&config, true).unwrap();
+        assert!(matches!(version, QemuVersionSelection::NotNeeded));
     }
 
     #[test]
     fn resolve_qemu_version_direct_boot_requirement_bypassed_by_indirect_boot() {
         // direct_boot=false negates the guard's `direct_boot` term, so no error is raised even with no flag or distribution.
-        let v = resolve_qemu_version_from_cli(&base_cli(), false, no_docker).unwrap();
-        assert_eq!(v, None);
+        let config = base_cli();
+        let version = resolve_qemu_version_from_cli(&config, false).unwrap();
+        assert!(matches!(version, QemuVersionSelection::NotNeeded));
     }
 
     #[test]
     fn resolve_qemu_version_explicit_version_always_wins() {
+        // Pair an explicit QEMU 10 version with ubuntu:25.04 (pinned to QEMU 9) so both `version` and `release` prove the override won.
         let config = Cli {
             qemu_version: Some("1:10.3.0-1ubuntu1".into()),
-            distribution: Some("ubuntu:26.04".into()),
+            distribution: Some("ubuntu:25.04".into()),
             ..base_cli()
         };
-        let v = resolve_qemu_version_from_cli(&config, true, no_docker).unwrap();
-        assert_eq!(v, Some("1:10.3.0-1ubuntu1".to_string()));
+        let version = resolve_qemu_version_from_cli(&config, true).unwrap();
+        assert!(matches!(
+            version,
+            QemuVersionSelection::Known {
+                version: "1:10.3.0-1ubuntu1",
+                release: (10, 3),
+            }
+        ));
 
         // Still wins even without a distribution or direct boot.
         let config = Cli {
             qemu_version: Some("1.2.3".into()),
             ..base_cli()
         };
-        let v = resolve_qemu_version_from_cli(&config, false, no_docker).unwrap();
-        assert_eq!(v, Some("1.2.3".to_string()));
+        let version = resolve_qemu_version_from_cli(&config, false).unwrap();
+        assert!(matches!(
+            version,
+            QemuVersionSelection::Known {
+                version: "1.2.3",
+                release: (1, 2),
+            }
+        ));
     }
 
     #[test]
@@ -877,12 +1473,16 @@ mod tests {
             .find("ubuntu:26.04")
             .unwrap()
             .qemu_default_version;
+        let expected_release = parse_qemu_version(expected).unwrap();
         let config = Cli {
             distribution: Some("ubuntu:26.04".into()),
             ..base_cli()
         };
-        let v = resolve_qemu_version_from_cli(&config, false, no_docker).unwrap();
-        assert_eq!(v, Some(expected.to_string()));
+        let version = resolve_qemu_version_from_cli(&config, false).unwrap();
+        assert!(matches!(
+            version,
+            QemuVersionSelection::Known { version, release } if version == expected && release == expected_release
+        ));
     }
 
     #[test]
@@ -891,8 +1491,8 @@ mod tests {
             distribution: Some("debian:12".into()),
             ..base_cli()
         };
-        let v = resolve_qemu_version_from_cli(&config, false, no_docker).unwrap();
-        assert_eq!(v, None);
+        let version = resolve_qemu_version_from_cli(&config, false).unwrap();
+        assert!(matches!(version, QemuVersionSelection::NotNeeded));
     }
 
     #[test]
@@ -902,28 +1502,27 @@ mod tests {
             platform_only: true,
             ..base_cli()
         };
-        let v = resolve_qemu_version_from_cli(&config, true, no_docker).unwrap();
-        assert_eq!(v, None);
+        let version = resolve_qemu_version_from_cli(&config, true).unwrap();
+        assert!(matches!(version, QemuVersionSelection::NotNeeded));
 
         let config = Cli {
             qemu_version: Some(String::new()),
             ..base_cli()
         };
-        let v = resolve_qemu_version_from_cli(&config, false, no_docker).unwrap();
-        assert_eq!(v, None);
+        let version = resolve_qemu_version_from_cli(&config, false).unwrap();
+        assert!(matches!(version, QemuVersionSelection::NotNeeded));
     }
 
     #[test]
     fn platform_only_acpi_requires_archive_tip_configuration() {
-        // Platform-only runs that generate ACPI tables must resolve the archive tip rather than return None, which would silently fall back to the distribution's pinned version.
-        // Reaching the tip-resolution validation (instead of returning Ok(None)) proves the resolution path is taken, without needing Docker.
+        // Platform-only runs that generate ACPI tables must validate an explicit archive-tip request rather than return `NotNeeded` and allow a fallback to the distribution pin.
         let config = Cli {
             qemu_version: Some(String::new()),
             platform_only: true,
             create_acpi_tables: true,
             ..base_cli()
         };
-        let err = resolve_qemu_version_from_cli(&config, true, no_docker).unwrap_err();
+        let err = resolve_qemu_version_from_cli(&config, true).unwrap_err();
         assert!(err.to_string().contains("archive tip"));
     }
 
@@ -933,7 +1532,7 @@ mod tests {
             qemu_version: Some(String::new()),
             ..base_cli()
         };
-        let err = resolve_qemu_version_from_cli(&config, true, no_docker).unwrap_err();
+        let err = resolve_qemu_version_from_cli(&config, true).unwrap_err();
         assert!(err.to_string().contains("archive tip"));
     }
 
@@ -944,7 +1543,7 @@ mod tests {
             qemu_base_image: Some("ubuntu:26.04@sha256:abc".into()),
             ..base_cli()
         };
-        let err = resolve_qemu_version_from_cli(&config, true, no_docker).unwrap_err();
+        let err = resolve_qemu_version_from_cli(&config, true).unwrap_err();
         assert!(err.to_string().contains("--qemu-source"));
 
         let config = Cli {
@@ -952,13 +1551,37 @@ mod tests {
             qemu_source: Some("main".into()),
             ..base_cli()
         };
-        let err = resolve_qemu_version_from_cli(&config, true, no_docker).unwrap_err();
+        let err = resolve_qemu_version_from_cli(&config, true).unwrap_err();
         assert!(err.to_string().contains("--qemu-base-image"));
     }
 
     #[test]
+    fn known_qemu_version_reaches_prepared_inputs_without_archive_lookup() {
+        const VERSION: &str = "1:9.2.1+ds-1ubuntu4";
+        let config = parse_cli(&[
+            "--create-acpi-tables",
+            "--distribution",
+            "ubuntu:26.04",
+            "--qemu-version",
+            VERSION,
+        ]);
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
+        let image_config = serde_json::from_value(serde_json::json!({
+            "boot_config": {"bios": file, "memory": "2G", "cpus": 1, "acpi_tables": file},
+            "direct": {"kernel": file, "initrd": file}
+        }))
+        .unwrap();
+
+        let prepared = prepare_measurement_inputs(&config, &image_config, no_docker).unwrap();
+
+        assert_eq!(prepared.qemu_release, Some((9, 2)));
+        let pkg = prepared.qemu_pkg.expect("expected resolved ACPI QEMU pkg");
+        assert_eq!(pkg.version, VERSION);
+    }
+
+    #[test]
     fn platform_only_acpi_build_receives_resolved_archive_tip() {
-        // A stubbed archive tip that differs from the distribution pin, so a silent fallback to the pin is detectable.
+        // The stubbed archive tip differs from the distribution pin so the test can detect an unintended fallback.
         const STUB_TIP: &str = "1:99.0.0+ds-0ubuntu1";
         let pinned = SUPPORTED_DISTRIBUTIONS
             .find("ubuntu:26.04")
@@ -977,19 +1600,534 @@ mod tests {
             "",
         ]);
 
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
+        let image_config = serde_json::from_value(serde_json::json!({
+            "boot_config": {"bios": file, "memory": "2G", "cpus": 1, "acpi_tables": file},
+            "direct": {}
+        }))
+        .unwrap();
+
         let mut resolver_calls = 0;
-        let resolved = resolve_qemu_version_from_cli(&config, true, |pkg| {
+        let prepared = prepare_measurement_inputs(&config, &image_config, |pkg| {
             resolver_calls += 1;
             assert_eq!(pkg.version, "", "tip resolution must not be pinned");
             Ok(STUB_TIP.to_string())
         })
         .unwrap();
         assert_eq!(resolver_calls, 1);
-        assert_eq!(resolved.as_deref(), Some(STUB_TIP));
+        assert_eq!(prepared.qemu_release, Some((99, 0)));
 
-        let pkg = qemu_pkg_for_acpi_generation(&config, true, resolved.as_deref())
-            .unwrap()
+        let pkg = prepared
+            .qemu_pkg
             .expect("ACPI build package missing for platform-only --create-acpi-tables");
         assert_eq!(pkg.version, STUB_TIP);
+    }
+
+    #[test]
+    fn platform_missing_and_invalid_inputs_are_reported_separately() {
+        let directory = env!("CARGO_MANIFEST_DIR");
+        let file = Path::new(directory).join("src/main.rs");
+        let error = validate_metadata(
+            serde_json::json!({
+                "boot_config": {
+                    "acpi_tables": directory,
+                    "boot_order": directory,
+                    "path_boot_xxxx": file
+                },
+                "indirect": {}
+            }),
+            &["--platform-only"],
+        )
+        .err()
+        .unwrap()
+        .to_string();
+
+        assert!(
+            error.contains("Error calculating MRTD: provide in metadata.json: boot_config.bios")
+        );
+        assert!(error.contains(
+            "Error calculating RTMR0: provide in metadata.json: boot_config.bios, boot_config.memory"
+        ));
+        assert!(error.contains(&format!(
+            "Error calculating RTMR0: boot_config.acpi_tables must be a regular file, not a directory ({directory})"
+        )));
+        assert!(error.contains(&format!(
+            "Error calculating RTMR0: boot_config.boot_order must be a regular file, not a directory ({directory})"
+        )));
+        assert!(error.contains(&format!(
+            "Error calculating RTMR0: boot_config.path_boot_xxxx must be a directory, not a file ({})",
+            file.display()
+        )));
+    }
+
+    #[test]
+    fn platform_invalid_firmware_is_checked_for_both_measurements() {
+        let directory = env!("CARGO_MANIFEST_DIR");
+        let file = Path::new(directory).join("src/main.rs");
+        let error = validate_metadata(
+            serde_json::json!({
+                "boot_config": {"bios": directory, "memory": "2G", "acpi_tables": file},
+                "direct": {}
+            }),
+            &["--platform-only"],
+        )
+        .err()
+        .unwrap()
+        .to_string();
+
+        assert_eq!(
+            error,
+            format!(
+                "Error calculating MRTD: boot_config.bios must be a regular file, not a directory ({directory})\n\
+                 Error calculating RTMR0: boot_config.bios must be a regular file, not a directory ({directory})"
+            )
+        );
+    }
+
+    #[test]
+    fn runtime_only_ignores_unused_invalid_memory_while_platform_collects_it() {
+        let directory = env!("CARGO_MANIFEST_DIR");
+        let file = Path::new(directory).join("src/main.rs");
+
+        // `--runtime-only` does not compute RTMR0 and should not fail on `boot_config.memory`.
+        assert!(validate_metadata(
+            serde_json::json!({
+                "boot_config": {"memory": "not-a-memory-size"},
+                "direct": {"kernel": file, "initrd": file}
+            }),
+            &["--runtime-only", "--distribution", "ubuntu:26.04"],
+        )
+        .is_ok());
+
+        // Platform measurement collects an invalid `boot_config.memory` alongside other missing inputs.
+        let error = validate_metadata(
+            serde_json::json!({
+                "boot_config": {"memory": "not-a-memory-size", "acpi_tables": file},
+                "direct": {}
+            }),
+            &["--platform-only"],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("Error calculating MRTD: provide in metadata.json: boot_config.bios")
+        );
+        assert!(error.contains(
+            "Error calculating RTMR0: boot_config.memory (not-a-memory-size) is invalid: Unknown memory size suffix"
+        ));
+    }
+
+    #[test]
+    fn missing_cpus_mentions_acpi_generation() {
+        let directory = env!("CARGO_MANIFEST_DIR");
+        let file = Path::new(directory).join("src/main.rs");
+        let error = validate_metadata(
+            serde_json::json!({
+                "boot_config": {"bios": file, "memory": "2G", "acpi_tables": file},
+                "direct": {}
+            }),
+            &[
+                "--platform-only",
+                "--create-acpi-tables",
+                "--distribution",
+                "ubuntu:26.04",
+            ],
+        )
+        .err()
+        .unwrap()
+        .to_string();
+
+        assert_eq!(
+            error,
+            "Error calculating RTMR0: provide in metadata.json: boot_config.cpus (when using --create-acpi-tables)"
+        );
+    }
+
+    #[test]
+    fn direct_boot_missing_acpi_file_suggests_generation_or_existing_path() {
+        let directory = env!("CARGO_MANIFEST_DIR");
+        let file = Path::new(directory).join("src/main.rs");
+        let acpi_file = Path::new(directory).join("src/missing-acpi-for-validation.bin");
+        assert!(!acpi_file.exists());
+        let error = validate_metadata(
+            serde_json::json!({
+                "boot_config": {"bios": file, "memory": "2G", "acpi_tables": acpi_file},
+                "direct": {}
+            }),
+            &["--platform-only"],
+        )
+        .err()
+        .unwrap()
+        .to_string();
+
+        assert_eq!(
+            error,
+            format!(
+                "Error calculating RTMR0: file does not exist: boot_config.acpi_tables ({})\n\
+                 Hint: use --create-acpi-tables to generate boot_config.acpi_tables",
+                acpi_file.display()
+            )
+        );
+    }
+
+    #[test]
+    fn direct_runtime_missing_and_invalid_files_are_reported_separately() {
+        let directory = env!("CARGO_MANIFEST_DIR");
+        let error = validate_metadata(
+            serde_json::json!({"direct": {"initrd": directory}}),
+            &["--runtime-only", "--distribution", "ubuntu:26.04"],
+        )
+        .err()
+        .unwrap()
+        .to_string();
+
+        assert_eq!(
+            error,
+            format!(
+                "Error calculating RTMR1 in direct boot: provide in metadata.json: direct.kernel\n\
+                 Error calculating RTMR1 in direct boot: direct.initrd must be a regular file, not a directory ({directory})\n\
+                 Error calculating RTMR2 in direct boot: direct.initrd must be a regular file, not a directory ({directory})"
+            )
+        );
+
+        let file = Path::new(directory).join("src/main.rs");
+        let error = validate_metadata(
+            serde_json::json!({"direct": {"kernel": file}}),
+            &["--runtime-only", "--distribution", "ubuntu:26.04"],
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert_eq!(
+            error,
+            "Error calculating RTMR1 in direct boot: provide in metadata.json: direct.initrd\n\
+             Error calculating RTMR2 in direct boot: provide in metadata.json: direct.initrd"
+        );
+    }
+
+    #[test]
+    fn direct_runtime_reports_version_requirements_before_missing_inputs() {
+        let error = validate_metadata(serde_json::json!({"direct": {}}), &["--runtime-only"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.starts_with("--distribution or --qemu-version is required"));
+
+        let error = validate_metadata(
+            serde_json::json!({"direct": {}}),
+            &["--runtime-only", "--qemu-version", "1:10.2.1+ds-1ubuntu4"],
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("--distribution or --ovmf-version is required"));
+    }
+
+    #[test]
+    fn qemu_version_errors_are_reported_before_missing_files() {
+        let missing =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/missing-validation-input.bin");
+        assert!(!missing.exists());
+        for (version, expected) in [
+            (
+                "",
+                "--distribution is required when --qemu-version is empty",
+            ),
+            ("invalid", "QEMU version 'invalid' is invalid"),
+        ] {
+            let error = validate_metadata(
+                serde_json::json!({
+                    "boot_config": {"bios": missing},
+                    "direct": {"kernel": missing, "initrd": missing}
+                }),
+                &[
+                    "--qemu-version",
+                    version,
+                    "--ovmf-version",
+                    "edk2-stable202505",
+                ],
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(error.starts_with(expected), "{error}");
+            assert!(!error.contains("does not exist"), "{error}");
+        }
+    }
+
+    #[test]
+    fn indirect_runtime_missing_empty_and_invalid_inputs_are_distinct() {
+        let directory = env!("CARGO_MANIFEST_DIR");
+        let mut metadata = serde_json::json!({
+            "indirect": {"mok_list": directory}
+        });
+        let flags = ["--runtime-only"];
+        let error = validate_metadata(metadata.clone(), &flags)
+            .err()
+            .unwrap()
+            .to_string();
+
+        assert!(error.contains(
+            "Error calculating RTMR1 in indirect boot: provide in metadata.json: indirect.qcow2"
+        ));
+        assert!(error.contains(
+            "Error calculating RTMR2 in indirect boot: provide in metadata.json: indirect.cmdline, indirect.qcow2, indirect.mok_list_trusted, indirect.mok_list_x"
+        ));
+        assert!(error.contains(&format!(
+            "Error calculating RTMR2 in indirect boot: indirect.mok_list must be a regular file, not a directory ({directory})"
+        )));
+        assert!(!error.contains("indirect.cmdline must not be empty"));
+
+        metadata["indirect"]["cmdline"] = serde_json::json!("");
+        metadata["indirect"]["qcow2"] = serde_json::json!(directory);
+        let error = validate_metadata(metadata, &flags)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains(
+            "Error calculating RTMR2 in indirect boot: indirect.cmdline must not be empty"
+        ));
+        assert!(!error.contains("provide in metadata.json: indirect.cmdline"));
+        assert!(error.contains(&format!(
+            "Error calculating RTMR1 in indirect boot: indirect.qcow2 must be a regular file, not a directory ({directory})"
+        )));
+        assert!(error.contains(&format!(
+            "Error calculating RTMR2 in indirect boot: indirect.qcow2 must be a regular file, not a directory ({directory})"
+        )));
+        assert!(error.contains(&format!(
+            "Error calculating RTMR2 in indirect boot: indirect.mok_list must be a regular file, not a directory ({directory})"
+        )));
+    }
+
+    #[test]
+    fn generated_acpi_tables_require_a_valid_output_path() {
+        let directory = env!("CARGO_MANIFEST_DIR");
+        let file = Path::new(directory).join("src/main.rs");
+        let acpi_file = Path::new(directory).join("src/missing-acpi-for-validation.bin");
+        assert!(!acpi_file.exists());
+        let mut metadata = serde_json::json!({
+            "boot_config": {
+                "bios": file,
+                "memory": "2G",
+                "cpus": 1,
+                "acpi_tables": acpi_file
+            },
+            "direct": {}
+        });
+
+        assert!(validate_metadata(
+            metadata.clone(),
+            &[
+                "--platform-only",
+                "--create-acpi-tables",
+                "--distribution",
+                "ubuntu:26.04"
+            ]
+        )
+        .is_ok());
+
+        let archive_tip_flags = [
+            "--platform-only",
+            "--create-acpi-tables",
+            "--distribution",
+            "ubuntu:26.04",
+            "--qemu-version",
+            "",
+        ];
+        let trailing_slash = Path::new(directory).join("src/missing-acpi-output-dir/");
+        assert!(!trailing_slash.exists());
+        let trailing_slash = trailing_slash.to_str().unwrap();
+        for (path, expected) in [
+            (
+                "",
+                "Error calculating RTMR0: boot_config.acpi_tables must not be empty".to_owned(),
+            ),
+            (
+                directory,
+                format!(
+                    "Error calculating RTMR0: boot_config.acpi_tables must name an output file, not a directory ({directory})"
+                ),
+            ),
+            (
+                trailing_slash,
+                format!(
+                    "Error calculating RTMR0: boot_config.acpi_tables must name an output file, not a directory ({trailing_slash})"
+                ),
+            ),
+        ] {
+            metadata["boot_config"]["acpi_tables"] = serde_json::json!(path);
+            assert_eq!(
+                validate_metadata(metadata.clone(), &archive_tip_flags)
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+        }
+
+        metadata["boot_config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("acpi_tables");
+        let error = validate_metadata(
+            metadata,
+            &[
+                "--platform-only",
+                "--create-acpi-tables",
+                "--distribution",
+                "ubuntu:26.04",
+            ],
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert_eq!(
+            error,
+            "Error calculating RTMR0: provide in metadata.json: boot_config.acpi_tables"
+        );
+    }
+
+    #[test]
+    fn archive_tip_is_not_fetched_when_ovmf_version_is_missing() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
+        let base_image =
+            "ubuntu:26.04@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let error = validate_metadata_with_tip_resolver(
+            serde_json::json!({
+                "boot_config": {"bios": file, "memory": "2G", "cpus": 1, "acpi_tables": file},
+                "direct": {"kernel": file, "initrd": file}
+            }),
+            &[
+                "--create-acpi-tables",
+                "--qemu-source",
+                "main",
+                "--qemu-base-image",
+                base_image,
+                "--qemu-version",
+                "",
+            ],
+            no_docker,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+
+        assert!(
+            error.contains("--distribution or --ovmf-version is required"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn archive_tip_is_not_fetched_when_metadata_inputs_are_missing() {
+        let missing =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/missing-validation-input.bin");
+        assert!(!missing.exists());
+
+        let error = validate_metadata_with_tip_resolver(
+            serde_json::json!({
+                "boot_config": {"bios": missing, "memory": "2G", "acpi_tables": missing},
+                "direct": {"kernel": missing, "initrd": missing}
+            }),
+            &["--distribution", "ubuntu:26.04", "--qemu-version", ""],
+            no_docker,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+
+        assert!(
+            error.contains("Error calculating MRTD: file does not exist"),
+            "{error}"
+        );
+        assert!(
+            error.contains("Error calculating RTMR1 in direct boot: files do not exist"),
+            "{error}"
+        );
+
+        let error = validate_metadata_with_tip_resolver(
+            serde_json::json!({
+                "boot_config": {"bios": missing, "memory": "2G", "acpi_tables": missing},
+                "direct": {}
+            }),
+            &[
+                "--platform-only",
+                "--create-acpi-tables",
+                "--distribution",
+                "ubuntu:26.04",
+                "--qemu-version",
+                "",
+            ],
+            no_docker,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+
+        assert!(
+            error.contains("boot_config.cpus (when using --create-acpi-tables)"),
+            "{error}"
+        );
+        assert!(
+            error.contains("Error calculating MRTD: file does not exist"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn archive_tip_is_fetched_after_cli_and_metadata_checks_pass() {
+        const STUB_TIP: &str = "1:99.0.0+ds-0ubuntu1";
+        let directory = env!("CARGO_MANIFEST_DIR");
+        let file = Path::new(directory).join("src/main.rs");
+        let acpi_file = Path::new(directory).join("src/missing-acpi-for-validation.bin");
+        assert!(!acpi_file.exists());
+
+        let config = parse_cli(&[
+            "--create-acpi-tables",
+            "--distribution",
+            "ubuntu:26.04",
+            "--qemu-version",
+            "",
+        ]);
+        let image_config = serde_json::from_value(serde_json::json!({
+            "boot_config": {
+                "bios": file,
+                "memory": "2G",
+                "cpus": 1,
+                "acpi_tables": acpi_file
+            },
+            "direct": {"kernel": file, "initrd": file}
+        }))
+        .unwrap();
+
+        let mut resolver_calls = 0;
+        let prepared = prepare_measurement_inputs(&config, &image_config, |pkg| {
+            resolver_calls += 1;
+            assert_eq!(pkg.version, "");
+            Ok(STUB_TIP.to_string())
+        })
+        .unwrap();
+
+        assert_eq!(resolver_calls, 1);
+        assert_eq!(prepared.qemu_release, Some((99, 0)));
+        let pkg = prepared.qemu_pkg.expect("expected resolved ACPI QEMU pkg");
+        assert_eq!(pkg.version, STUB_TIP);
+    }
+
+    #[test]
+    fn create_acpi_tables_with_indirect_boot_fails_fast_before_metadata_checks() {
+        for flags in [
+            &["--create-acpi-tables"][..],
+            &["--create-acpi-tables", "--distribution", "ubuntu:26.04"][..],
+        ] {
+            let error = validate_metadata(serde_json::json!({"indirect": {}}), flags)
+                .err()
+                .unwrap()
+                .to_string();
+
+            assert_eq!(
+                error,
+                "--create-acpi-tables is not valid with indirect boot"
+            );
+        }
     }
 }

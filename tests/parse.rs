@@ -84,8 +84,8 @@ fn measure_platform_matches_expected_json_for_every_fixture() {
 
         // Resolve fixture-relative paths the same way the CLI does, so fixtures shipping their own OVMF.fd are measured against the firmware they declare.
         let parent = metadata_path.parent().unwrap();
-        let acpi = parent.join(&bc.acpi_tables);
-        let bios = parent.join(&bc.bios);
+        let acpi = parent.join(bc.acpi_tables.as_deref().expect("acpi_tables required"));
+        let bios = parent.join(bc.bios.as_deref().expect("bios required"));
 
         if !bios.is_file() {
             panic!(
@@ -109,42 +109,36 @@ fn measure_platform_matches_expected_json_for_every_fixture() {
             })
             .flatten();
 
-        let machine = Machine::builder()
-            .cpu_count(bc.cpus)
-            .memory_size(cfg.memory_size().expect("memory_size"))
-            .firmware(bios_str.as_str())
-            .kernel_cmdline("")
-            .acpi_tables(acpi_str.as_str())
-            .rsdp("")
-            .table_loader("")
-            .boot_order("")
-            .path_boot_xxxx("")
-            .maybe_smbios(smbios_str.as_deref())
-            .kernel("/dev/null")
-            .initrd("/dev/null")
-            .qcow2("")
-            .mok_list("")
-            .mok_list_trusted("")
-            .mok_list_x("")
-            .sbat_level("")
-            .direct_boot(true)
-            .metadata_path(&metadata_path)
-            .create_acpi_table(false)
-            .ovmf_version(ovmf_version)
-            .build();
+        for acpi_override in [None, Some("")] {
+            let machine = Machine::builder()
+                .maybe_cpu_count(bc.cpus)
+                .memory_size(cfg.memory_size().expect("memory_size"))
+                .firmware(bios_str.as_str())
+                .acpi_tables(acpi_str.as_str())
+                .maybe_rsdp(acpi_override)
+                .maybe_table_loader(acpi_override)
+                .maybe_smbios(smbios_str.as_deref())
+                .direct_boot(true)
+                .metadata_path(&metadata_path)
+                .create_acpi_table(false)
+                .ovmf_version(ovmf_version)
+                .build();
 
-        let m = machine
-            .measure_platform()
-            .unwrap_or_else(|e| panic!("measure_platform failed for {name}: {e:#}"));
-        assert_eq!(
-            hex::encode(&m.mrtd),
-            expected.mrtd,
-            "mrtd mismatch for {name}"
-        );
-        assert_eq!(
-            hex::encode(&m.rtmr0),
-            expected.rtmr0,
-            "rtmr0 mismatch for {name}"
-        );
+            let measurements = machine.measure_platform().unwrap_or_else(|err| {
+                panic!(
+                    "measure_platform failed for {name} with ACPI override {acpi_override:?}: {err:#}"
+                )
+            });
+            assert_eq!(
+                hex::encode(&measurements.mrtd),
+                expected.mrtd,
+                "mrtd mismatch for {name} with ACPI override {acpi_override:?}"
+            );
+            assert_eq!(
+                hex::encode(&measurements.rtmr0),
+                expected.rtmr0,
+                "rtmr0 mismatch for {name} with ACPI override {acpi_override:?}"
+            );
+        }
     }
 }
