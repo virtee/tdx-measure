@@ -7,7 +7,7 @@ mod fixture;
 
 use fixture::{PATCHED, UNPATCHED};
 use std::path::Path;
-use tdx_measure::Machine;
+use tdx_measure::{BootMode, Machine};
 
 /// Measure only RTMR1 for a direct boot of the fixture kernel.
 fn rtmr1(qemu_release: (u32, u32), ovmf_version: (u16, u8)) -> String {
@@ -15,7 +15,7 @@ fn rtmr1(qemu_release: (u32, u32), ovmf_version: (u16, u8)) -> String {
     let initrd = fixture::initrd();
     let machine = Machine::builder()
         .memory_size(fixture::MEMORY_SIZE)
-        .direct_boot(true)
+        .boot_mode(BootMode::Direct)
         .metadata_path(Path::new(""))
         .create_acpi_table(false)
         .kernel(kernel.to_str().unwrap())

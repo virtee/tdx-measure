@@ -9,6 +9,7 @@ use fs_err as fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
+use tdx_measure::BootMode;
 
 /// Generate a human-readable transcript of metadata files
 pub fn generate_transcript(output_file: &Path, inputs: &PreparedInputs<'_>) -> Result<()> {
@@ -35,7 +36,7 @@ pub fn generate_transcript(output_file: &Path, inputs: &PreparedInputs<'_>) -> R
         write_boot_variables(
             &mut output,
             &inputs.boot_inputs,
-            inputs.direct_boot,
+            inputs.boot_mode,
             inputs.ovmf_version,
         )?;
     }
@@ -43,20 +44,19 @@ pub fn generate_transcript(output_file: &Path, inputs: &PreparedInputs<'_>) -> R
     if inputs.selection.rtmr2 {
         // Display command line
         writeln!(output, "=== Kernel Command Line ===").unwrap();
-        let cmdline = if inputs.direct_boot {
-            inputs.boot_inputs.cmdline.as_deref().unwrap_or("")
-        } else {
-            inputs
+        let cmdline = match inputs.boot_mode {
+            BootMode::Direct => inputs.boot_inputs.cmdline.as_deref().unwrap_or(""),
+            BootMode::Indirect => inputs
                 .boot_inputs
                 .cmdline
                 .as_deref()
-                .context("indirect.cmdline is required for transcript generation")?
+                .context("indirect.cmdline is required for transcript generation")?,
         };
         writeln!(output, "{}", cmdline).unwrap();
         writeln!(output).unwrap();
 
         // Display MOK variables and SBAT level for indirect boot
-        if !inputs.direct_boot {
+        if inputs.boot_mode.is_indirect() {
             write_mok_variables(&mut output, &inputs.boot_inputs)?;
             write_sbat_level(&mut output, &inputs.boot_inputs)?;
         }
@@ -732,7 +732,7 @@ fn format_load_option_attributes(attributes: u32) -> String {
 fn write_boot_variables(
     output: &mut Vec<u8>,
     paths: &ResolvedBootInputs,
-    direct_boot: bool,
+    boot_mode: BootMode,
     ovmf_version: Option<(u16, u8)>,
 ) -> Result<()> {
     writeln!(output, "=== Boot Variables ===").unwrap();
@@ -749,33 +749,31 @@ fn write_boot_variables(
     writeln!(output).unwrap();
 
     // Parse and display BootOrder
-    let boot_entries = write_boot_order_analysis(
-        output,
-        paths.boot_order.as_deref(),
-        direct_boot,
-        ovmf_version,
-    )?;
+    let boot_entries =
+        write_boot_order_analysis(output, paths.boot_order.as_deref(), boot_mode, ovmf_version)?;
 
     // Parse and display Boot#### variables
-
-    if direct_boot {
-        // Use the same OVMF-version-dependent payloads that are measured into RTMR0.
-        let payloads = tdx_measure::direct_boot_boot_variable_payloads(ovmf_version)?;
-        for (boot_entry, data) in boot_entries.iter().zip(payloads.iter()) {
-            write_boot_option_analysis(output, &format!("Boot{:04X}", boot_entry), data)?;
+    match boot_mode {
+        BootMode::Direct => {
+            // Use the same OVMF-version-dependent payloads that are measured into RTMR0.
+            let payloads = tdx_measure::direct_boot_boot_variable_payloads(ovmf_version)?;
+            for (boot_entry, data) in boot_entries.iter().zip(payloads.iter()) {
+                write_boot_option_analysis(output, &format!("Boot{:04X}", boot_entry), data)?;
+            }
         }
-    } else {
-        let boot_xxxx_dir = paths
-            .path_boot_xxxx
-            .as_deref()
-            .filter(|path| !path.is_empty())
-            .context("A nonempty Boot#### directory path is required to load boot variables")?;
-        for boot_entry in boot_entries {
-            let name = format!("Boot{:04X}", boot_entry);
-            let path = format!("{}/{}.bin", boot_xxxx_dir, name);
-            let data = fs::read(&path)
-                .with_context(|| format!("Failed to read {} from {}", name, path))?;
-            write_boot_option_analysis(output, &name, &data)?;
+        BootMode::Indirect => {
+            let boot_xxxx_dir = paths
+                .path_boot_xxxx
+                .as_deref()
+                .filter(|path| !path.is_empty())
+                .context("A nonempty Boot#### directory path is required to load boot variables")?;
+            for boot_entry in boot_entries {
+                let name = format!("Boot{:04X}", boot_entry);
+                let path = format!("{}/{}.bin", boot_xxxx_dir, name);
+                let data = fs::read(&path)
+                    .with_context(|| format!("Failed to read {} from {}", name, path))?;
+                write_boot_option_analysis(output, &name, &data)?;
+            }
         }
     }
     writeln!(output).unwrap();
@@ -786,19 +784,20 @@ fn write_boot_variables(
 fn write_boot_order_analysis(
     output: &mut Vec<u8>,
     boot_order_path: Option<&str>,
-    direct_boot: bool,
+    boot_mode: BootMode,
     ovmf_version: Option<(u16, u8)>,
 ) -> Result<Vec<u16>> {
     writeln!(output, "--- BootOrder Analysis ---").unwrap();
 
-    let data = if direct_boot {
-        tdx_measure::direct_boot_boot_order_bytes(ovmf_version)
-    } else {
-        let boot_order_path = boot_order_path
-            .filter(|path| !path.is_empty())
-            .context("BootOrder path is required for indirect boot")?;
-        fs::read(boot_order_path)
-            .with_context(|| format!("Failed to read BootOrder from {}", boot_order_path))?
+    let data = match boot_mode {
+        BootMode::Direct => tdx_measure::direct_boot_boot_order_bytes(ovmf_version),
+        BootMode::Indirect => {
+            let boot_order_path = boot_order_path
+                .filter(|path| !path.is_empty())
+                .context("BootOrder path is required for indirect boot")?;
+            fs::read(boot_order_path)
+                .with_context(|| format!("Failed to read BootOrder from {}", boot_order_path))?
+        }
     };
 
     // Parse BootOrder first
@@ -1056,7 +1055,7 @@ mod tests {
 
     fn direct_boot_transcript(ovmf_version: Option<(u16, u8)>) -> String {
         let mut output = Vec::new();
-        write_boot_variables(&mut output, &empty_paths(), true, ovmf_version).unwrap();
+        write_boot_variables(&mut output, &empty_paths(), BootMode::Direct, ovmf_version).unwrap();
         String::from_utf8(output).unwrap()
     }
 

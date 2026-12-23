@@ -25,11 +25,11 @@ pub fn direct_boot_metadata() -> PathBuf {
         .join("metadata.json")
 }
 
-/// Run the CLI with `--platform-only --direct-boot true` plus additional args.
+/// Run the CLI with `--platform-only --boot-mode direct` plus additional args.
 pub fn run(args: &[&str]) -> Output {
     run_with_metadata(
         &direct_boot_metadata(),
-        &["--platform-only", "--direct-boot", "true"],
+        &["--platform-only", "--boot-mode", "direct"],
         args,
     )
 }
@@ -44,15 +44,15 @@ pub(super) fn run_with_metadata(metadata: &Path, mode: &[&str], args: &[&str]) -
         .expect("spawn tdx-measure")
 }
 
-/// Run the CLI with `--direct-boot true` (no `--platform-only`) plus additional args.
+/// Run the CLI with `--boot-mode direct` (no `--platform-only`) plus additional args.
 /// Used to test validation paths that only fire during full measurement.
 pub fn run_full(args: &[&str]) -> Output {
-    run_with_runtime_metadata(true, &["--direct-boot", "true"], args)
+    run_with_runtime_metadata(true, &["--boot-mode", "direct"], args)
 }
 
-/// Run the CLI with `--runtime-only --direct-boot true` plus additional args.
+/// Run the CLI with `--runtime-only --boot-mode direct` plus additional args.
 pub fn run_runtime_only(args: &[&str]) -> Output {
-    run_with_runtime_metadata(false, &["--runtime-only", "--direct-boot", "true"], args)
+    run_with_runtime_metadata(false, &["--runtime-only", "--boot-mode", "direct"], args)
 }
 
 fn run_with_runtime_metadata(include_boot_config: bool, mode: &[&str], args: &[&str]) -> Output {
