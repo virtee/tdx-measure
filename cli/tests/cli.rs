@@ -21,3 +21,6 @@ mod qemu_version_flag;
 mod runtime_only_memory;
 #[path = "cli/smbios.rs"]
 mod smbios;
+
+#[path = "cli/json_output.rs"]
+mod json_output;

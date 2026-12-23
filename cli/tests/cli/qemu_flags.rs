@@ -6,7 +6,7 @@
 //! These flags declare `requires = "create_acpi_tables"` in the Clap definition, so passing them without `--create-acpi-tables` should be rejected by Clap before any application logic runs.
 //! No Docker or KVM required.
 
-use super::helpers::run;
+use super::helpers::{run, run_with_metadata};
 
 /// `--qemu-source` without `--create-acpi-tables` is rejected by Clap.
 #[test]
@@ -32,22 +32,32 @@ fn qemu_base_image_without_create_acpi_tables_is_rejected() {
     );
 }
 
-/// Both QEMU override flags together with `--create-acpi-tables` pass validation.
-/// (The command will still fail because Docker isn't available, but the error should NOT be an argument validation error.)
+/// Valid overrides reach RTMR0 input validation without starting a Docker build.
 #[test]
-fn qemu_overrides_with_create_acpi_tables_pass_clap_validation() {
-    let out = run(&[
-        "--qemu-source",
-        "main",
-        "--qemu-base-image",
-        "ubuntu:26.04@sha256:abc123",
-        "--create-acpi-tables",
-    ]);
+fn qemu_overrides_with_create_acpi_tables_reach_metadata_validation() {
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = directory.path().join("metadata.json");
+    std::fs::write(&metadata, "{}").unwrap();
+    let out = run_with_metadata(
+        &metadata,
+        &["--measurements", "rtmr0"],
+        &[
+            "--qemu-source",
+            "main",
+            "--qemu-base-image",
+            "ubuntu:26.04@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--qemu-version",
+            "10.2",
+            "--ovmf-version",
+            "edk2-stable202502",
+            "--create-acpi-tables",
+        ],
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    // Should not be a validation error
+    assert!(!out.status.success());
     assert!(
-        !stderr.contains("requires --distribution"),
-        "should satisfy OR condition without --distribution: {stderr}",
+        stderr.contains("Error calculating RTMR0: provide in metadata.json: boot_config.bios"),
+        "{stderr}"
     );
 }
 

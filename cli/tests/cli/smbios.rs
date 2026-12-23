@@ -3,14 +3,13 @@
 
 //! CLI-level test that `boot_config.smbios` in metadata.json is resolved relative to the metadata file's directory (`ResolvedBootInputs::new` in cli/src/main.rs), not the process CWD.
 
-use std::path::Path;
 use std::process::Command;
 
-use super::helpers::cli;
+use super::helpers::{cli, workspace_root};
 
 #[test]
 fn relative_smbios_path_is_resolved_against_metadata_dir() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let fixture = workspace_root()
         .join("tests")
         .join("fixtures")
         .join("upstream-edk2-202505");
@@ -33,7 +32,8 @@ fn relative_smbios_path_is_resolved_against_metadata_dir() {
         .current_dir(std::env::temp_dir())
         .arg(&metadata)
         .args([
-            "--platform-only",
+            "--measurements",
+            "rtmr0",
             "--direct-boot",
             "true",
             "--ovmf-version",
@@ -52,7 +52,8 @@ fn relative_smbios_path_is_resolved_against_metadata_dir() {
     let actual: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("parse tdx-measure JSON output");
     assert_eq!(
-        actual["rtmr0"], expected["rtmr0"],
+        actual,
+        serde_json::json!({"rtmr0": expected["rtmr0"]}),
         "rtmr0 mismatch; smbios path was likely not resolved relative to metadata.json"
     );
 }

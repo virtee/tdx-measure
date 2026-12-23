@@ -1,0 +1,167 @@
+// Copyright (c) 2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+
+//! Verify that `--json` produces a single JSON object on stdout while diagnostics remain visible on stderr.
+//! Tests of `write_measurements_output` alone cannot detect output from tracing, transcript generation, or Docker subprocesses.
+
+use super::helpers::{cli, workspace_root};
+use serde_json::json;
+use std::fs;
+use std::process::{Command, Output};
+
+/// Parse all of stdout so that diagnostics before or after the JSON object fail the test.
+/// The selected register must be the only field and contain a hex-encoded 48-byte digest.
+fn assert_single_register(output: &Output, register: &str) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON stdout");
+    assert_eq!(value.as_object().unwrap().len(), 1);
+
+    // Check the digest format rather than its value because these tests exercise output routing, not measurement correctness.
+    assert_eq!(
+        hex::decode(value[register].as_str().unwrap())
+            .unwrap()
+            .len(),
+        48
+    );
+}
+
+/// Generating an RTMR2 transcript must send both the confirmation and enabled debug logs to stderr.
+#[test]
+fn transcript_notice_and_debug_logs_stay_on_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let metadata = dir.path().join("metadata.json");
+    let transcript = dir.path().join("transcript.txt");
+
+    // RTMR2 needs no kernel or firmware image, and the command line gives us a recognizable value to find in the transcript.
+    fs::write(dir.path().join("initrd"), b"test initrd").unwrap();
+    fs::write(
+        &metadata,
+        r#"{"direct":{"initrd":"initrd","cmdline":"quiet"}}"#,
+    )
+    .unwrap();
+
+    // Enable debug logging only in the child process so parallel tests keep their own log settings.
+    let output = Command::new(cli())
+        .env("RUST_LOG", "tdx_measure::machine=debug")
+        .arg(metadata)
+        .args([
+            "--measurements",
+            "rtmr2",
+            "--ovmf-version",
+            "edk2-stable202502",
+            "--json",
+            "--transcript",
+        ])
+        .arg(&transcript)
+        .output()
+        .unwrap();
+
+    assert_single_register(&output, "rtmr2");
+
+    // Clean stdout alone would also pass if the CLI silently dropped both diagnostics.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Transcript written to"), "{stderr}");
+    assert!(stderr.contains("DEBUG"), "{stderr}");
+    assert!(fs::read_to_string(transcript).unwrap().contains("quiet"));
+}
+
+/// Resolving the QEMU archive tip for RTMR1 must keep Docker build and cleanup messages out of the JSON output.
+#[cfg(unix)]
+#[test]
+fn archive_lookup_keeps_docker_diagnostics_on_stderr() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let docker = dir.path().join("docker");
+
+    // The stub writes everything to stdout, but only `docker run` returns the version the CLI must capture.
+    fs::write(
+        &docker,
+        r#"#!/bin/sh
+case "$1" in
+    build) echo 'Building resolver' ;;
+    run) echo '10.2' ;;
+    rmi) echo 'Untagged resolver' ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Use a real kernel so RTMR1 can complete after the simulated archive lookup and produce JSON.
+    let metadata = dir.path().join("metadata.json");
+    fs::write(dir.path().join("initrd"), b"test initrd").unwrap();
+    let config = json!({
+        "direct": {
+            "kernel": workspace_root().join("tests/fixtures/direct-boot-kernel/vmlinuz"),
+            "initrd": "initrd"
+        }
+    });
+    fs::write(&metadata, config.to_string()).unwrap();
+
+    // Restrict the CLI's search path to the stub so this test cannot invoke the host's Docker installation.
+    let output = Command::new(cli())
+        .env("PATH", dir.path())
+        .arg(metadata)
+        .args([
+            "--measurements",
+            "rtmr1",
+            "--distribution",
+            "ubuntu:26.04",
+            // An explicit empty version triggers archive lookup instead of using the distribution's pinned version.
+            "--qemu-version",
+            "",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+
+    assert_single_register(&output, "rtmr1");
+
+    // Check both subprocesses because the build and cleanup commands configure their output streams separately.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Building resolver"), "{stderr}");
+    assert!(stderr.contains("Untagged resolver"), "{stderr}");
+}
+
+/// A missing boot variable must trigger a warning on stderr without interrupting RTMR0 measurement.
+#[test]
+fn skipped_boot_variable_warning_stays_on_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let metadata = dir.path().join("metadata.json");
+    let fixtures = workspace_root().join("tests/fixtures");
+    // Point BootOrder at Boot0001 in the temporary directory but omit its file to trigger a recoverable warning.
+    fs::write(dir.path().join("BootOrder.bin"), 1u16.to_le_bytes()).unwrap();
+    let config = json!({
+        "boot_config": {
+            "bios": fixtures.join("OVMF.fd"),
+            "memory": "2048M",
+            "acpi_tables": fixtures.join("canonical-defaults/acpi_tables.bin"),
+            "boot_order": "BootOrder.bin",
+            "path_boot_xxxx": "."
+        },
+        "indirect": {}
+    });
+    fs::write(&metadata, config.to_string()).unwrap();
+    let output = Command::new(cli())
+        .env("RUST_LOG", "warn")
+        .arg(metadata)
+        .args(["--measurements", "rtmr0", "--json"])
+        .output()
+        .unwrap();
+
+    assert_single_register(&output, "rtmr0");
+
+    // Match the missing entry as well as the warning so an unrelated diagnostic cannot satisfy the test.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Skipping boot variable measurement"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Boot0001.bin"), "{stderr}");
+}

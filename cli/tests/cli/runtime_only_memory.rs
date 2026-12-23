@@ -6,7 +6,7 @@
 use super::helpers::run_with_metadata;
 use std::process::Output;
 
-#[path = "../support/pe_kernel.rs"]
+#[path = "../../../tests/support/pe_kernel.rs"]
 mod pe_kernel;
 use pe_kernel::synthetic_pe_kernel;
 

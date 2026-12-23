@@ -6,9 +6,10 @@
 //! Spawns the `tdx-measure` binary and asserts on validation behavior.
 //! No Docker or KVM required.
 
-use super::helpers::run;
-use super::helpers::run_full;
-use super::helpers::run_runtime_only;
+use super::helpers::{run, run_full, run_runtime_only, run_with_metadata, workspace_root};
+
+#[path = "../../../tests/support/direct_boot_kernel.rs"]
+mod fixture;
 
 /// An unrecognized OVMF version is rejected with a clear error.
 #[test]
@@ -22,36 +23,19 @@ fn invalid_ovmf_version_is_rejected() {
     );
 }
 
-/// A valid OVMF version for the given distribution is accepted.
+/// An explicit Ubuntu OVMF package version is accepted with a distribution.
 #[test]
 fn valid_ovmf_version_with_distribution_is_accepted() {
     let out = run(&[
         "--distribution",
         "ubuntu:26.04",
         "--ovmf-version",
-        "edk2-stable202502",
+        "2025.02-8ubuntu3",
     ]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success(),
         "valid OVMF version should be accepted; stderr: {stderr}",
-    );
-}
-
-/// A valid upstream OVMF release can override a different distribution default.
-#[test]
-fn upstream_ovmf_version_override_is_accepted() {
-    // Ubuntu 26.04 defaults to ubuntu package 2025.02-3ubuntu2.2, so upstream 2025.02 exercises an explicit override.
-    let out = run(&[
-        "--distribution",
-        "ubuntu:26.04",
-        "--ovmf-version",
-        "edk2-stable202502",
-    ]);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success(),
-        "upstream OVMF override should be accepted; stderr: {stderr}",
     );
 }
 
@@ -92,22 +76,30 @@ fn invalid_ovmf_version_override_is_not_masked_by_distribution_default() {
 /// Running --runtime-only without --ovmf-version or --distribution fails because the OVMF version is required to determine initrd cmdline ordering.
 #[test]
 fn missing_ovmf_version_in_runtime_mode_is_rejected() {
-    let out = run_runtime_only(&[]);
+    let out = run_runtime_only(&["--qemu-version", "10.2"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success(),
         "expected failure without --ovmf-version; stderr: {stderr}",
     );
+    assert!(
+        stderr.contains("--distribution or --ovmf-version is required"),
+        "stderr missing OVMF requirement message: {stderr}",
+    );
 }
 
-/// Full direct boot measurement (RTMR1 + RTMR2) without --ovmf-version or --distribution fails.
+/// Full direct boot measurement requires an OVMF version even after QEMU validation passes.
 #[test]
 fn full_measurement_without_ovmf_version_is_rejected() {
-    let out = run_full(&[]);
+    let out = run_full(&["--qemu-version", "10.2"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success(),
         "expected failure without --ovmf-version for full measurement; stderr: {stderr}",
+    );
+    assert!(
+        stderr.contains("--distribution or --ovmf-version is required"),
+        "stderr missing OVMF requirement message: {stderr}",
     );
 }
 
@@ -122,7 +114,60 @@ fn platform_only_without_ovmf_version_is_rejected() {
         "expected failure without --ovmf-version for platform-only direct boot; stderr: {stderr}",
     );
     assert!(
-        stderr.contains("OVMF version is required"),
+        stderr.contains("--distribution or --ovmf-version is required"),
         "stderr missing OVMF requirement message: {stderr}",
     );
+}
+
+/// QEMU 10.1 exposes both kernel copies. The OVMF override determines which one is measured.
+#[test]
+fn rtmr1_only_uses_the_kernel_selected_by_the_ovmf_override() {
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = directory.path().join("metadata.json");
+    let initrd = fixture::initrd();
+    let config = serde_json::json!({
+        "boot_config": {"memory": format!("{}B", fixture::MEMORY_SIZE)},
+        "direct": {"kernel": fixture::kernel(workspace_root()), "initrd": initrd.path()}
+    });
+    std::fs::write(&metadata, config.to_string()).unwrap();
+
+    for (ovmf, expected) in [
+        ("edk2-stable202411", fixture::PATCHED),
+        ("2025.02-8ubuntu3", fixture::UNPATCHED),
+    ] {
+        let output = run_with_metadata(
+            &metadata,
+            &["--measurements", "rtmr1", "--json"],
+            &[
+                "--distribution",
+                "ubuntu:26.04",
+                "--qemu-version",
+                "1:10.1.0+ds-5ubuntu2.6",
+                "--ovmf-version",
+                ovmf,
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{ovmf}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let actual: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(actual, serde_json::json!({"rtmr1": expected}), "{ovmf}");
+    }
+}
+
+#[test]
+fn rtmr2_only_requires_ovmf_without_requiring_qemu() {
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = directory.path().join("metadata.json");
+    std::fs::write(&metadata, r#"{"direct":{}}"#).unwrap();
+    let out = run_with_metadata(&metadata, &["--measurements", "rtmr2"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains("--distribution or --ovmf-version is required"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("--qemu-version"), "{stderr}");
 }
