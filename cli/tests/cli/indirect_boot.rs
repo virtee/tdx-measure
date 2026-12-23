@@ -131,8 +131,8 @@ fn optional_qcow2_accepted_for_mrtd_rtmr0_and_rejected_for_rtmr1_rtmr2() {
     }
 }
 
-/// On firmware without Secure Boot support, measuring RTMR0 without an image asks for `shim_fallback`.
-/// An empty `qcow2` counts as missing.
+/// On firmware without Secure Boot support, measuring RTMR0 without an image asks for `shim_fallback` (or `boot_current`).
+/// Empty `qcow2` and `boot_current` strings count as unset.
 #[test]
 fn rtmr0_without_image_asks_for_shim_fallback() {
     let dir = tempfile::tempdir().unwrap();
@@ -142,14 +142,18 @@ fn rtmr0_without_image_asks_for_shim_fallback() {
     let boot_order = dir.path().join("BootOrder.bin");
     std::fs::write(&boot_order, []).unwrap();
 
-    for (name, qcow2) in [("omitted", None), ("empty", Some(""))] {
+    for (name, qcow2, boot_current) in [
+        ("omitted", None, None),
+        ("empty qcow2", Some(""), None),
+        ("empty boot_current", None, Some("")),
+    ] {
         let metadata_file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(
-            metadata_file.path(),
-            indirect_boot_metadata(&bios, &acpi_tables, &boot_order, dir.path(), qcow2, None)
-                .to_string(),
-        )
-        .unwrap();
+        let mut metadata =
+            indirect_boot_metadata(&bios, &acpi_tables, &boot_order, dir.path(), qcow2, None);
+        if let Some(bc) = boot_current {
+            metadata["indirect"]["boot_current"] = bc.into();
+        }
+        std::fs::write(metadata_file.path(), metadata.to_string()).unwrap();
 
         let out = Command::new(cli())
             .arg(metadata_file.path())
@@ -164,11 +168,13 @@ fn rtmr0_without_image_asks_for_shim_fallback() {
             .output()
             .expect("spawn tdx-measure");
 
-        assert!(!out.status.success(), "qcow2 {name}");
+        assert!(!out.status.success(), "{name}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("provide indirect.qcow2 or set indirect.shim_fallback"),
-            "qcow2 {name}: unexpected stderr: {stderr}"
+            stderr.contains(
+                "provide indirect.qcow2, or set indirect.boot_current or indirect.shim_fallback"
+            ),
+            "{name}: unexpected stderr: {stderr}"
         );
     }
 }
@@ -268,8 +274,9 @@ fn rtmr1_rtmr2_without_firmware_ask_for_shim_fallback() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr
-            .contains("provide in metadata.json: boot_config.bios (or set indirect.shim_fallback)"),
+        stderr.contains(
+            "provide in metadata.json: boot_config.bios (or set indirect.boot_current or indirect.shim_fallback)"
+        ),
         "unexpected stderr: {stderr}"
     );
 }

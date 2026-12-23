@@ -5,12 +5,27 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 use crate::docker::QemuPkg;
-use crate::tdvf::{ovmf_measures_separator_in_rtmr0, page_add_order, Tdvf};
+use crate::image::BootDisk;
+use crate::tdvf::{
+    boot_current_starts_fallback, ovmf_measures_separator_in_rtmr0, page_add_order, Tdvf,
+};
 use crate::{image, kernel, TdxMeasurements};
-use anyhow::{Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use fs_err as fs;
 use log::{debug, info, warn};
 use std::path::Path;
+
+/// Why shim fallback detection without Secure Boot support needs the disk image.
+const NV_VARS_NEED_DISK: &str = "The firmware lacks Secure Boot support, so whether shim boots through its \
+    fallback depends on NvVars on the ESP of the disk image; provide indirect.qcow2, or set indirect.boot_current \
+    or indirect.shim_fallback";
+/// Why shim fallback cannot be told from the disk of the running TD without Secure Boot support.
+const LOCAL_NV_VARS_UNKNOWN: &str = "Set indirect.boot_current or indirect.shim_fallback to measure from inside \
+    the TD: the firmware lacks Secure Boot support, so whether shim boots through its fallback depends on NvVars on \
+    the ESP, which OVMF has already saved during this boot";
+const NV_VARS_FIRST_BOOT_ONLY: &str =
+    "the firmware lacks Secure Boot support, so only the first boot of a disk \
+    goes through shim's fallback. Set indirect.shim_fallback to choose the boot to measure";
 
 /// Measurements to compute.
 /// Skipped measurement registers are returned as empty vectors.
@@ -74,6 +89,11 @@ pub struct Machine<'a> {
     pub cpu_count: Option<u8>,
     pub memory_size: Option<u64>,
     pub qcow2: Option<&'a str>,
+    /// The raw boot disk of the running TD (e.g. `/dev/vda`), to measure indirect boot from inside it instead of
+    /// from `qcow2`.
+    pub disk: Option<&'a str>,
+    /// Where the root filesystem of `disk` is mounted; `/` when omitted.
+    pub rootfs: Option<&'a str>,
     pub firmware: Option<&'a str>,
     pub kernel: Option<&'a str>,
     pub initrd: Option<&'a str>,
@@ -90,6 +110,8 @@ pub struct Machine<'a> {
     pub sbat_level: Option<&'a str>,
     /// Overrides whether shim boots through its fallback on indirect boot, see [`Machine::detect_shim_fallback`].
     pub shim_fallback: Option<bool>,
+    /// The BootCurrent variable captured in the TD, which tells whether shim booted through its fallback.
+    pub boot_current: Option<&'a str>,
     pub boot_mode: BootMode,
     pub metadata_path: &'a Path,
     pub create_acpi_table: bool,
@@ -107,7 +129,7 @@ enum Rtmr1Inputs<'a> {
         patch_header: bool,
     },
     Indirect {
-        qcow2: &'a str,
+        disk: BootDisk<'a>,
     },
 }
 
@@ -135,8 +157,8 @@ impl Rtmr1Inputs<'_> {
                 patch_header,
                 separator_in_rtmr0,
             ),
-            Self::Indirect { qcow2 } => image::measure_rtmr1_from_qcow2(
-                qcow2,
+            Self::Indirect { disk } => image::measure_rtmr1_from_disk(
+                &disk,
                 separator_in_rtmr0,
                 shim_fallback,
                 fallback_chain,
@@ -160,7 +182,7 @@ enum Rtmr2Inputs<'a> {
         ovmf_version: (u16, u8),
     },
     Indirect {
-        qcow2: &'a str,
+        disk: BootDisk<'a>,
         cmdline: &'a str,
         mok_list: &'a str,
         mok_list_trusted: &'a str,
@@ -179,13 +201,13 @@ impl Rtmr2Inputs<'_> {
                 ovmf_version,
             } => kernel::measure_rtmr2_direct(initrd, cmdline, ovmf_version),
             Self::Indirect {
-                qcow2,
+                disk,
                 cmdline,
                 mok_list,
                 mok_list_trusted,
                 mok_list_x,
-            } => image::measure_rtmr2_from_qcow2(
-                qcow2,
+            } => image::measure_rtmr2_from_disk(
+                &disk,
                 cmdline,
                 mok_list,
                 mok_list_trusted,
@@ -345,12 +367,9 @@ impl Machine<'_> {
                     )?,
                 })
             }
-            BootMode::Indirect => {
-                let qcow2_path = self
-                    .qcow2
-                    .ok_or_else(|| anyhow::anyhow!("Qcow2 path required for indirect boot"))?;
-                Ok(Rtmr1Inputs::Indirect { qcow2: qcow2_path })
-            }
+            BootMode::Indirect => Ok(Rtmr1Inputs::Indirect {
+                disk: self.boot_disk()?,
+            }),
         }
     }
 
@@ -367,9 +386,7 @@ impl Machine<'_> {
                 })
             }
             BootMode::Indirect => {
-                let qcow2_path = self
-                    .qcow2
-                    .ok_or_else(|| anyhow::anyhow!("Qcow2 path required for indirect boot"))?;
+                let disk = self.boot_disk()?;
                 let kernel_cmdline = self
                     .kernel_cmdline
                     .context("Kernel command line required for indirect boot")?;
@@ -384,7 +401,7 @@ impl Machine<'_> {
                     .ok_or_else(|| anyhow::anyhow!("MOK list X path required for indirect boot"))?;
 
                 Ok(Rtmr2Inputs::Indirect {
-                    qcow2: qcow2_path,
+                    disk,
                     cmdline: kernel_cmdline,
                     mok_list: mok_list_path,
                     mok_list_trusted: mok_list_trusted_path,
@@ -400,12 +417,12 @@ impl Machine<'_> {
     }
 
     /// Detects shim fallback and validates the guest OS and fallback boot chain for every
-    /// image-backed indirect-boot measurement (RTMR0, RTMR1, RTMR2).
-    /// Preserves RTMR0's image-less mode when `qcow2` is omitted or empty.
+    /// disk-backed indirect-boot measurement (RTMR0, RTMR1, RTMR2).
+    /// Preserves RTMR0's image-less mode when neither `qcow2` nor `disk` is set.
     fn prepare_indirect_boot(&self, tdvf: Option<&Tdvf>) -> Result<PreparedIndirectBoot> {
         self.prepare_indirect_boot_with(
             tdvf,
-            image::ensure_supported_guest_os,
+            |disk| disk.ensure_supported_guest_os(),
             image::read_fallback_chain,
         )
     }
@@ -413,8 +430,8 @@ impl Machine<'_> {
     fn prepare_indirect_boot_with<T>(
         &self,
         tdvf: Option<&Tdvf>,
-        check_guest_os: impl FnOnce(&str) -> Result<()>,
-        read_fallback_chain: impl FnOnce(&str) -> Result<T>,
+        check_guest_os: impl FnOnce(&BootDisk<'_>) -> Result<()>,
+        read_fallback_chain: impl FnOnce(&BootDisk<'_>) -> Result<T>,
     ) -> Result<PreparedIndirectBoot<T>> {
         if !self.boot_mode.is_indirect() {
             return Ok(PreparedIndirectBoot {
@@ -423,18 +440,43 @@ impl Machine<'_> {
             });
         }
         let shim_fallback = self.detect_shim_fallback(tdvf)?;
-        let qcow2 = self.qcow2.filter(|path| !path.is_empty());
-        if let Some(qcow2_path) = qcow2 {
-            check_guest_os(qcow2_path)?;
-        }
-        let fallback_chain = match qcow2 {
-            Some(qcow2_path) if shim_fallback => Some(read_fallback_chain(qcow2_path)?),
-            _ => None,
+        let has_boot_disk = [self.qcow2, self.disk]
+            .into_iter()
+            .flatten()
+            .any(|path| !path.is_empty());
+        let fallback_chain = if has_boot_disk {
+            let disk = self.boot_disk()?;
+            check_guest_os(&disk)?;
+            if shim_fallback {
+                Some(read_fallback_chain(&disk)?)
+            } else {
+                None
+            }
+        } else {
+            None
         };
         Ok(PreparedIndirectBoot {
             shim_fallback,
             fallback_chain,
         })
+    }
+
+    /// Returns where the boot chain is read from on indirect boot.
+    fn boot_disk(&self) -> Result<BootDisk<'_>> {
+        match (
+            self.qcow2.filter(|p| !p.is_empty()),
+            self.disk.filter(|p| !p.is_empty()),
+        ) {
+            (Some(qcow2), None) => Ok(BootDisk::Qcow2(qcow2)),
+            (None, Some(device)) => Ok(BootDisk::Local {
+                device,
+                root: self.rootfs.filter(|p| !p.is_empty()).unwrap_or("/"),
+            }),
+            (Some(_), Some(_)) => bail!("Set either qcow2 or disk for indirect boot, not both"),
+            (None, None) => {
+                bail!("Qcow2 path (or the disk, inside the TD) required for indirect boot")
+            }
+        }
     }
 
     /// Resolves whether shim boots through its fallback for this machine.
@@ -451,6 +493,10 @@ impl Machine<'_> {
     /// - on every boot with firmware built with Secure Boot support, even when Secure Boot is disabled, and
     /// - otherwise, on the first boot while the ESP has no `NvVars`.
     ///
+    /// A captured BootCurrent tells it for the boot it is captured from: shim fell back iff the boot option it names
+    /// names no file, so OVMF started the removable-media loader, or names that loader itself. Inside a running TD, it
+    /// is the only way to tell without Secure Boot support, since OVMF has already saved `NvVars` during the boot.
+    ///
     /// `tdvf` is the parsed firmware when the caller already has it.
     pub(crate) fn detect_shim_fallback(&self, tdvf: Option<&Tdvf>) -> Result<bool> {
         if self.boot_mode.is_direct() {
@@ -460,13 +506,19 @@ impl Machine<'_> {
             info!("Shim fallback boot (configured): {shim_fallback}");
             return Ok(shim_fallback);
         }
+        if let Some(boot_current) = self.boot_current.filter(|p| !p.is_empty()) {
+            let shim_fallback =
+                boot_current_starts_fallback(self.path_boot_xxxx.unwrap_or(""), boot_current)?;
+            info!("Shim fallback boot (from BootCurrent): {shim_fallback}");
+            return Ok(shim_fallback);
+        }
         let parsed_tdvf;
         let tdvf = match tdvf {
             Some(tdvf) => tdvf,
             None => {
                 let firmware = self.firmware.filter(|path| !path.is_empty()).context(
                     "The firmware is required to tell whether shim boots through its fallback; \
-                     provide boot_config.bios or set indirect.shim_fallback",
+                     provide boot_config.bios, or set indirect.boot_current or indirect.shim_fallback",
                 )?;
                 let fw_data = fs::read(firmware)?;
                 parsed_tdvf = Tdvf::parse(fw_data).context("Failed to parse TDVF metadata")?;
@@ -478,15 +530,14 @@ impl Machine<'_> {
         // so preloaded BootOrder/Boot#### options in the CFV invalidate automatic fallback detection.
         tdvf.ensure_cfv_has_no_boot_options()?;
         let shim_fallback = shim_falls_back(secure_boot_supported, || {
-            let qcow2_path = self.qcow2.filter(|path| !path.is_empty()).context(
-                "The firmware lacks Secure Boot support, so whether shim boots through its fallback depends on \
-                 NvVars on the ESP of the disk image; provide indirect.qcow2 or set indirect.shim_fallback",
-            )?;
-            let has_saved_option = image::esp_has_saved_boot_option(qcow2_path)?;
+            let disk = self.boot_disk().context(NV_VARS_NEED_DISK)?;
+            ensure!(
+                !matches!(disk, BootDisk::Local { .. }),
+                LOCAL_NV_VARS_UNKNOWN
+            );
+            let has_saved_option = disk.has_saved_boot_option()?;
             warn!(
-                "Measuring the {} boot of {qcow2_path}, as its ESP {} a saved boot option in NvVars: the firmware \
-                 lacks Secure Boot support, so only the first boot of a disk goes through shim's fallback. \
-                 Set indirect.shim_fallback to choose the boot to measure",
+                "Measuring the {} boot of the disk image, as its ESP {} a saved boot option in NvVars: {NV_VARS_FIRST_BOOT_ONLY}",
                 if has_saved_option { "second or later" } else { "first" },
                 if has_saved_option { "has" } else { "lacks" },
             );
@@ -542,8 +593,9 @@ mod tests {
         // Detection needs the firmware, which RTMR1 and RTMR2 do not need otherwise.
         let err = indirect(None).detect_shim_fallback(None).unwrap_err();
         assert!(
-            err.to_string()
-                .contains("provide boot_config.bios or set indirect.shim_fallback"),
+            err.to_string().contains(
+                "provide boot_config.bios, or set indirect.boot_current or indirect.shim_fallback"
+            ),
             "unexpected error: {err}"
         );
     }
@@ -559,12 +611,12 @@ mod tests {
 
         // Image-backed fallback measurements run both guest OS and fallback-chain validation.
         let prepared = machine
-            .prepare_indirect_boot_with(None, |_| Ok(()), |p| Ok(format!("checked:{p}")))
+            .prepare_indirect_boot_with(None, |_| Ok(()), |disk| Ok(format!("checked:{disk:?}")))
             .unwrap();
         assert!(prepared.shim_fallback);
         assert_eq!(
             prepared.fallback_chain.as_deref(),
-            Some("checked:guest.qcow2")
+            Some("checked:Qcow2(\"guest.qcow2\")")
         );
 
         // An unsupported CSV or missing fallback loader fails shared preparation for RTMR0/RTMR2 too.
@@ -643,8 +695,125 @@ mod tests {
             .detect_shim_fallback(Some(&plain_tdvf))
             .unwrap_err();
         assert!(
-            err.to_string()
-                .contains("provide indirect.qcow2 or set indirect.shim_fallback"),
+            err.to_string().contains(
+                "provide indirect.qcow2, or set indirect.boot_current or indirect.shim_fallback"
+            ),
+            "unexpected error: {err}"
+        );
+
+        // Inside a running TD (local disk), NvVars cannot distinguish first vs later boot on non-SB firmware,
+        // while SB-capable firmware still knows every boot falls back.
+        let local = Machine {
+            disk: Some("/dev/vda"),
+            ..indirect
+        };
+        assert!(local.detect_shim_fallback(Some(&sb_tdvf)).unwrap());
+        let err = local.detect_shim_fallback(Some(&plain_tdvf)).unwrap_err();
+        assert!(
+            err.to_string().contains(LOCAL_NV_VARS_UNKNOWN),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn boot_disk_is_the_qcow2_or_the_disk_of_the_running_td() {
+        let indirect = |qcow2, disk, rootfs| Machine {
+            boot_mode: BootMode::Indirect,
+            qcow2,
+            disk,
+            rootfs,
+            ..direct_boot_machine()
+        };
+        assert!(matches!(
+            indirect(Some("a.qcow2"), None, None).boot_disk().unwrap(),
+            BootDisk::Qcow2("a.qcow2")
+        ));
+        assert!(matches!(
+            indirect(Some("a.qcow2"), Some(""), None)
+                .boot_disk()
+                .unwrap(),
+            BootDisk::Qcow2("a.qcow2")
+        ));
+        assert!(matches!(
+            indirect(Some(""), Some("/dev/vda"), None)
+                .boot_disk()
+                .unwrap(),
+            BootDisk::Local {
+                device: "/dev/vda",
+                root: "/"
+            }
+        ));
+        assert!(matches!(
+            indirect(None, Some("/dev/vda"), Some(""))
+                .boot_disk()
+                .unwrap(),
+            BootDisk::Local {
+                device: "/dev/vda",
+                root: "/"
+            }
+        ));
+        assert!(matches!(
+            indirect(None, Some("/dev/vda"), Some("/mnt"))
+                .boot_disk()
+                .unwrap(),
+            BootDisk::Local {
+                device: "/dev/vda",
+                root: "/mnt"
+            }
+        ));
+        assert!(indirect(Some("a.qcow2"), Some("/dev/vda"), None)
+            .boot_disk()
+            .is_err());
+        assert!(indirect(None, None, None).boot_disk().is_err());
+        assert!(indirect(None, Some(""), None).boot_disk().is_err());
+    }
+
+    #[test]
+    fn detect_shim_fallback_uses_boot_current_before_firmware() {
+        let dir = tempfile::tempdir().unwrap();
+        // Boot0002: MISC_DEVICE_OPTION (no file -> fallback); Boot0003: UBUNTU_OPTION (installed shim -> no fallback).
+        let misc = hex::decode(
+            "010000001600550045004600490020004d006900730063002000440065007600690063006500000002010c00d041030a000000000101060000017fff04004eac0881119f594d850ee21a522c59b2",
+        )
+        .unwrap();
+        let ubuntu = hex::decode(
+            "0100000062005500620075006e0074007500000004012a000f00000000280000000000000050030000000000a790ea0a7c0a2e449b54fc530089e27a0202040434005c004500460049005c007500620075006e00740075005c007300680069006d007800360034002e0065006600690000007fff0400",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("Boot0002.bin"), &misc).unwrap();
+        std::fs::write(dir.path().join("Boot0003.bin"), &ubuntu).unwrap();
+        let path_boot_xxxx = dir.path().to_str().unwrap();
+        let boot_current = dir.path().join("BootCurrent.bin");
+        let boot_current_str = boot_current.to_str().unwrap();
+
+        let make = |shim_fallback, boot_current| Machine {
+            boot_mode: BootMode::Indirect,
+            firmware: None,
+            path_boot_xxxx: Some(path_boot_xxxx),
+            shim_fallback,
+            boot_current,
+            ..direct_boot_machine()
+        };
+
+        std::fs::write(&boot_current, 2u16.to_le_bytes()).unwrap();
+        assert!(make(None, Some(boot_current_str))
+            .detect_shim_fallback(None)
+            .unwrap());
+
+        std::fs::write(&boot_current, 3u16.to_le_bytes()).unwrap();
+        assert!(!make(None, Some(boot_current_str))
+            .detect_shim_fallback(None)
+            .unwrap());
+
+        // Explicit shim_fallback takes precedence over boot_current.
+        assert!(make(Some(true), Some(boot_current_str))
+            .detect_shim_fallback(None)
+            .unwrap());
+
+        // Empty boot_current is treated as unset and falls through to the missing-firmware error.
+        let err = make(None, Some("")).detect_shim_fallback(None).unwrap_err();
+        assert!(
+            err.to_string().contains("indirect.boot_current"),
             "unexpected error: {err}"
         );
     }
@@ -672,11 +841,11 @@ mod tests {
         machine.boot_mode = BootMode::Indirect;
         assert_eq!(
             machine.measure_rtmr1().unwrap_err().to_string(),
-            "Qcow2 path required for indirect boot"
+            "Qcow2 path (or the disk, inside the TD) required for indirect boot"
         );
         assert_eq!(
             machine.measure_rtmr2().unwrap_err().to_string(),
-            "Qcow2 path required for indirect boot"
+            "Qcow2 path (or the disk, inside the TD) required for indirect boot"
         );
     }
 

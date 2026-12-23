@@ -321,7 +321,14 @@ pub struct DirectBoot {
 /// Indirect boot specific information
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndirectBoot {
+    /// Guest disk image, to measure on the host
     pub qcow2: Option<String>,
+    /// Raw boot disk of the running TD (e.g. `/dev/vda`), to measure inside it instead of `qcow2`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<String>,
+    /// Where the root filesystem of `disk` is mounted; `/` when omitted
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs: Option<String>,
     pub cmdline: Option<String>,
     pub mok_list: Option<String>,
     pub mok_list_trusted: Option<String>,
@@ -330,6 +337,9 @@ pub struct IndirectBoot {
     /// Whether shim boots through its fallback (`fbx64.efi`); detected from the firmware and the ESP when omitted
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shim_fallback: Option<bool>,
+    /// BootCurrent variable captured in the TD, which tells whether shim booted through its fallback
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_current: Option<String>,
 }
 
 /// Complete image configuration
@@ -348,7 +358,15 @@ impl ImageConfig {
     pub fn validate(&self) -> Result<(), String> {
         match (&self.direct, &self.indirect) {
             (Some(_), None) => Ok(()),
-            (None, Some(_)) => Ok(()),
+            // Neither is fine for `--platform-only`; the measurements that need the image report its absence.
+            (None, Some(indirect)) => {
+                let set = |p: &Option<String>| p.as_deref().is_some_and(|p| !p.is_empty());
+                if set(&indirect.qcow2) && set(&indirect.disk) {
+                    Err("Cannot specify both qcow2 and disk for indirect boot".to_string())
+                } else {
+                    Ok(())
+                }
+            }
             (Some(_), Some(_)) => Err("Cannot specify both direct and indirect boot".to_string()),
             (None, None) => Ok(()),
         }
@@ -450,6 +468,31 @@ mod tests {
             }
             None => false,
         }
+    }
+
+    #[test]
+    fn indirect_boot_accepts_at_most_one_of_qcow2_and_disk() {
+        let config = |qcow2: Option<&str>, disk: Option<&str>| {
+            let indirect = serde_json::json!({
+                "qcow2": qcow2,
+                "disk": disk,
+                "cmdline": "",
+                "mok_list": "",
+                "mok_list_trusted": "",
+                "mok_list_x": "",
+                "sbat_level": "",
+            });
+            serde_json::from_value::<ImageConfig>(serde_json::json!({ "indirect": indirect }))
+                .unwrap()
+        };
+        assert!(config(Some("a.qcow2"), None).validate().is_ok());
+        assert!(config(None, Some("/dev/vda")).validate().is_ok());
+        assert!(config(Some("a.qcow2"), Some("/dev/vda"))
+            .validate()
+            .is_err());
+        assert!(config(None, None).validate().is_ok());
+        assert!(config(Some(""), Some("/dev/vda")).validate().is_ok());
+        assert!(config(Some("a.qcow2"), Some("")).validate().is_ok());
     }
 
     #[test]

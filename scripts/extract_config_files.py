@@ -128,6 +128,45 @@ def extract_acpi_data(source_path, output_file, description):
         print(f"Error extracting {description}: {e}")
         return False
 
+
+def boot_disk(esp_mount="/boot/efi"):
+    """Return the candidate whole disk (e.g. /dev/vda) backing the ESP mount, or None."""
+    if not os.path.ismount(esp_mount):
+        return None
+    dev = os.stat(esp_mount).st_dev
+    sys_path = os.path.realpath(f"/sys/dev/block/{os.major(dev)}:{os.minor(dev)}")
+    if not os.path.exists(sys_path):
+        return None
+    if os.path.exists(os.path.join(sys_path, "partition")):
+        sys_path = os.path.dirname(sys_path)
+    return f"/dev/{os.path.basename(sys_path)}"
+
+
+def extract_boot_current(extracted_variables):
+    """Extract BootCurrent.bin and its referenced Boot####.bin after validating both."""
+    if not extract_boot_variable("BootCurrent", "BootCurrent.bin"):
+        return
+    with open("BootCurrent.bin", "rb") as f:
+        data = f.read()
+    if len(data) != 2:
+        print(
+            f"Warning: BootCurrent.bin has unexpected size {len(data)} bytes (expected 2); "
+            "do not set indirect.boot_current (set indirect.shim_fallback explicitly instead)."
+        )
+        return
+    boot_current_var = f"Boot{struct.unpack('<H', data)[0]:04X}"
+    if boot_current_var not in extracted_variables:
+        if not extract_boot_variable(boot_current_var, boot_current_var + ".bin"):
+            print(
+                f"Warning: BootCurrent references {boot_current_var}, but {boot_current_var}.bin could not be extracted; "
+                f"indirect.boot_current requires {boot_current_var}.bin in boot_config.path_boot_xxxx "
+                "(set indirect.shim_fallback explicitly instead)."
+            )
+            return
+        extracted_variables.append(boot_current_var)
+    extracted_variables.append("BootCurrent")
+
+
 def main():
     if os.geteuid() != 0:
         print("This script must be run as root to access EFI variables and ACPI data")
@@ -154,6 +193,10 @@ def main():
         boot_entry_var = f"Boot{boot_entry_num:04X}"
         if extract_boot_variable(boot_entry_var, boot_entry_var + ".bin"):
             extracted_variables.append(boot_entry_var)
+
+    # BootCurrent names the boot option OVMF started, which tells whether shim booted through its fallback.
+    # tdx-measure reads that Boot#### from the same directory, so extract it too if BootOrder lacks it.
+    extract_boot_current(extracted_variables)
 
     print("\nExtracting MOK variables...")
 
@@ -209,6 +252,12 @@ def main():
     if os.path.exists("smbios_tables.bin"):
         size = os.path.getsize("smbios_tables.bin")
         print(f"  smbios_tables.bin: {size} bytes")
+
+    disk = boot_disk()
+    if disk:
+        print(
+            f"\nCandidate boot disk backing /boot/efi (verify it matches the firmware boot disk for indirect.disk): {disk}"
+        )
 
 if __name__ == "__main__":
     main()

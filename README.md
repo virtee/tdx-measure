@@ -72,9 +72,9 @@ Metadata fields that none of the selected measurements use may be omitted.
 | Measurement | Required metadata | Version requirements |
 | --- | --- | --- |
 | MRTD | <ul><li>Direct and indirect boot: <code>boot_config.bios</code></li></ul> | <ul><li>Direct and indirect boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li></ul> |
-| RTMR0 | <ul><li>Direct and indirect boot: <code>boot_config.bios</code>, <code>boot_config.memory</code>, <code>boot_config.acpi_tables</code>, plus <code>boot_config.smbios</code> for OVMF 2025.05 or later</li><li>Indirect boot also needs: <code>boot_config.boot_order</code>, <code>boot_config.path_boot_xxxx</code>, plus <code>indirect.qcow2</code> or <code>indirect.shim_fallback</code> for firmware without Secure Boot support (see <a href="#shim-fallback-boot">Shim fallback boot</a>)</li></ul> | <ul><li>Direct and indirect boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li></ul> |
-| RTMR1 | <ul><li>Direct boot: <code>direct.kernel</code>; optional <code>direct.initrd</code> (when supplied and OVMF measures a patched kernel, also set <code>boot_config.memory</code> to the guest's configured RAM size)</li><li>Indirect boot: <code>indirect.qcow2</code>, plus <code>boot_config.bios</code> unless <code>indirect.shim_fallback</code> is set</li></ul> | <ul><li>Direct and indirect boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li><li>Direct boot also needs: QEMU version (via <code>--distribution</code> or <code>--qemu-version</code>)</li></ul> |
-| RTMR2 | <ul><li>Direct boot: <code>direct</code> section (may be empty); optional <code>direct.initrd</code> and <code>direct.cmdline</code> (defaults to an empty command line)</li><li>Indirect boot: <code>indirect.qcow2</code>, nonempty <code>indirect.cmdline</code> (including a <code>BOOT_IMAGE</code> entry that identifies the kernel version), <code>indirect.mok_list</code>, <code>indirect.mok_list_trusted</code>, <code>indirect.mok_list_x</code>, plus <code>boot_config.bios</code> unless <code>indirect.shim_fallback</code> is set</li></ul> | <ul><li>Direct boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li><li>Indirect boot: no version flag required</li></ul> |
+| RTMR0 | <ul><li>Direct and indirect boot: <code>boot_config.bios</code>, <code>boot_config.memory</code>, <code>boot_config.acpi_tables</code>, plus <code>boot_config.smbios</code> for OVMF 2025.05 or later</li><li>Indirect boot also needs: <code>boot_config.boot_order</code>, <code>boot_config.path_boot_xxxx</code>, plus <code>indirect.qcow2</code>, <code>indirect.boot_current</code> or <code>indirect.shim_fallback</code> for firmware without Secure Boot support (see <a href="#shim-fallback-boot">Shim fallback boot</a>)</li></ul> | <ul><li>Direct and indirect boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li></ul> |
+| RTMR1 | <ul><li>Direct boot: <code>direct.kernel</code>; optional <code>direct.initrd</code> (when supplied and OVMF measures a patched kernel, also set <code>boot_config.memory</code> to the guest's configured RAM size)</li><li>Indirect boot: <code>indirect.qcow2</code> or <code>indirect.disk</code> (mutually exclusive; use <code>indirect.disk</code> inside the TD), plus <code>boot_config.bios</code> unless <code>indirect.shim_fallback</code> or <code>indirect.boot_current</code> (with <code>boot_config.path_boot_xxxx</code>) is set</li></ul> | <ul><li>Direct and indirect boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li><li>Direct boot also needs: QEMU version (via <code>--distribution</code> or <code>--qemu-version</code>)</li></ul> |
+| RTMR2 | <ul><li>Direct boot: <code>direct</code> section (may be empty); optional <code>direct.initrd</code> and <code>direct.cmdline</code> (defaults to an empty command line)</li><li>Indirect boot: <code>indirect.qcow2</code> or <code>indirect.disk</code> (mutually exclusive; use <code>indirect.disk</code> inside the TD), nonempty <code>indirect.cmdline</code> (including a <code>BOOT_IMAGE</code> entry that identifies the kernel version), <code>indirect.mok_list</code>, <code>indirect.mok_list_trusted</code>, <code>indirect.mok_list_x</code>, plus <code>boot_config.bios</code> unless <code>indirect.shim_fallback</code> or <code>indirect.boot_current</code> (with <code>boot_config.path_boot_xxxx</code>) is set</li></ul> | <ul><li>Direct boot: OVMF version (via <code>--distribution</code> or <code>--ovmf-version</code>)</li><li>Indirect boot: no version flag required</li></ul> |
 
 Once you know which inputs your measurements require, use the following rules to set file paths and determine what the tool can derive or look up for you:
 
@@ -297,9 +297,9 @@ The following examples illustrate the common invocation patterns:
 > **Supported distributions:** Ubuntu 24.04
 
 The guest OS must be Ubuntu 24.04, since later Ubuntu releases measure boot events that `tdx-measure` does not model yet.
-Whenever `qcow2` is given, `tdx-measure` checks the `/etc/os-release` of the disk image and rejects any other guest OS.
+Whenever `qcow2`, or `disk` inside the TD, is given, `tdx-measure` checks the `/etc/os-release` of its root filesystem and rejects any other guest OS.
 The host distribution (`--distribution`) does not matter for this check.
-Earlier versions did not check the guest OS, so indirect-boot measurements with a `qcow2` that holds another guest OS now fail.
+Earlier versions did not check the guest OS, so indirect-boot measurements with a `qcow2` or `disk` that holds another guest OS now fail.
 
 #### Metadata
 
@@ -354,8 +354,13 @@ Create `metadata.json` file with the below metadata:
     The image contains the guest filesystem with the bootloader chain (e.g., SHIM and Grub) and a kernel.
     The image can be created by following [these instructions](https://github.com/canonical/tdx/tree/main?tab=readme-ov-file#5-create-td-image).
     `MRTD` does not require `qcow2`, but `RTMR[1]` and `RTMR[2]` do.
-    For `RTMR[0]`, `qcow2` is required only when `shim_fallback` is omitted and the firmware was built without Secure Boot support.
+    For `RTMR[0]`, `qcow2` is required only when `shim_fallback` and `boot_current` are omitted and the firmware was built without Secure Boot support.
     In that case, `tdx-measure` checks the image's `NvVars` to detect a [shim fallback boot](#shim-fallback-boot).
+  - `disk`: Instead of `qcow2`, the boot disk of the running TD (e.g. `/dev/vda`), to [measure inside the TD](#measuring-inside-the-td).
+    Set at most one of `qcow2` and `disk`; only `--platform-only` can omit both, see [Shim fallback boot](#shim-fallback-boot) for when `shim_fallback` is required.
+  - `rootfs` (optional, with `disk`): The directory where the TD mounts the root filesystem holding `/boot` and `/boot/efi`. Defaults to `/`.
+  - `boot_current` (optional): Path to file containing the UEFI BootCurrent variable of the boot to measure, which tells whether [shim fell back](#shim-fallback-boot).
+    The file and the Boot#### file it names can be extracted by running the [`extract_config_files.py`](scripts/extract_config_files.py) script inside that TD.
   - `cmdline`: Kernel command line parameters.
     These parameters can be obtained by executing `cat /proc/cmdline` inside a TD, which is configured identically to the target configuration.
   - `mok_list`: Path to file containing a Machine Owner Key (MOK) list for Secure Boot.
@@ -402,13 +407,16 @@ For fallback measurements that use the disk image, `tdx-measure` requires `EFI/u
 
 ##### Automatic detection and overrides
 
-When `shim_fallback` is omitted, `tdx-measure` checks the firmware specified by `boot_config.bios`.
+To measure a boot that already happened, set `boot_current` to its captured BootCurrent variable: shim fell back if and only if the boot option that OVMF started names no file, or names the removable-media loader `\EFI\BOOT\BOOTX64.EFI` itself, because the options that `fbx64.efi` creates name the installed shim.
+The Boot#### capture that BootCurrent names must be in `boot_config.path_boot_xxxx`.
+
+When `shim_fallback` and `boot_current` are omitted, `tdx-measure` checks the firmware specified by `boot_config.bios`.
 If the firmware was built with Secure Boot support, the tool predicts fallback without inspecting the disk for `NvVars`.
 Otherwise, the tool needs `indirect.qcow2` and predicts fallback if `/boot/efi/NvVars` is absent or contains no saved non-fallback boot option.
 The tool warns when detection depends on `NvVars`, because the predicted measurements then depend on the disk image's current boot state.
 
 Set `shim_fallback` explicitly to bypass detection, for example, to `false` for subsequent boots of a disk with a saved boot option.
-Without it, `RTMR[1]` and `RTMR[2]` need `boot_config.bios`, which they do not use otherwise, and `RTMR[0]` needs `indirect.qcow2` when the firmware lacks Secure Boot support (see [Required Inputs](#required-inputs)).
+Without `shim_fallback` or `boot_current`, `RTMR[1]` and `RTMR[2]` need `boot_config.bios`, which they do not use otherwise, and `RTMR[0]` needs `indirect.qcow2` when the firmware lacks Secure Boot support (see [Required Inputs](#required-inputs)).
 
 If the verifier needs to accept both the first boot and later boots with a saved boot option, calculate expected values with `shim_fallback` set to `true` and to `false`.
 If the verifier expects only one of those boot paths, accept only the corresponding values.
@@ -418,7 +426,53 @@ For firmware built with Secure Boot support, only the fallback reference values 
 
 - Earlier versions always calculated measurements for a boot without fallback, so expected values may change for fallback boots.
   Set `shim_fallback: false` to reproduce the earlier values.
-- Indirect-boot `RTMR[1]` and `RTMR[2]` now need `boot_config.bios` unless `shim_fallback` is set.
+- Indirect-boot `RTMR[1]` and `RTMR[2]` now need `boot_config.bios` unless `shim_fallback` or `boot_current` is set.
+
+#### Measuring inside the TD
+
+A TD can compute its own expected RTMRs from its boot disk, e.g. to check them against its event log or TDREPORT without access to the host.
+Copy the `OVMF.fd` that the host starts the TD with, the `tdx-measure` binary, and `scripts/extract_config_files.py` into a working directory inside the TD, then run the extractor as root in an empty `config/` subdirectory:
+
+```bash
+mkdir config && cd config
+sudo python3 ../extract_config_files.py
+```
+
+The script extracts the files into the current directory, including `BootCurrent.bin` and `smbios_tables.bin`, and prints the candidate boot disk backing `/boot/efi` (verify that it matches the disk OVMF booted from before setting `disk`).
+Its `acpi_tables.bin` requires the `qemu_fw_cfg` kernel module (e.g. in Ubuntu's `linux-modules-extra` package).
+Then write the [metadata](#metadata-1) with `disk` set to the printed boot disk, `boot_current` to `BootCurrent.bin`, `path_boot_xxxx` to the directory of the extracted files, `smbios` to `smbios_tables.bin` (required for OVMF 2025.05 or later), `cmdline` from `/proc/cmdline`, and `memory` matching QEMU's `-m`:
+
+```
+{
+  "boot_config": {
+    "cpus": 2,
+    "memory": "4G",
+    "bios": "OVMF.fd",
+    "acpi_tables": "config/acpi_tables.bin",
+    "rsdp": "config/rsdp.bin",
+    "table_loader": "config/table_loader.bin",
+    "smbios": "config/smbios_tables.bin",
+    "boot_order": "config/BootOrder.bin",
+    "path_boot_xxxx": "config"
+  },
+  "indirect": {
+    "disk": "/dev/vda",
+    "boot_current": "config/BootCurrent.bin",
+    "cmdline": "[contents of /proc/cmdline]",
+    "mok_list": "config/MokListRT.bin",
+    "mok_list_trusted": "config/MokListTrustedRT.bin",
+    "mok_list_x": "config/MokListXRT.bin",
+    "sbat_level": "config/SbatLevelRT.bin"
+  }
+}
+```
+
+```bash
+cd .. && sudo tdx-measure metadata.json --ovmf-version <OVMF version> --json
+```
+
+Inside the TD, `/boot/efi/NvVars` tells nothing about the running boot, since OVMF writes it during the boot, so tdx-measure requires `boot_current` or `shim_fallback` with `disk`.
+The measurement matches the running boot only while the files it measured are unchanged: the GPT of `disk` (e.g. cloud-init's `growpart` rewrites it on the first boot), shim, Grub, the kernel and the initrd.
 
 ### Secure Boot
 
