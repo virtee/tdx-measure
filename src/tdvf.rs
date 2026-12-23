@@ -8,7 +8,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha384};
 
 use crate::num::read_le;
-use crate::util::{debug_print_log, measure_log, measure_sha384, read_file_data, utf16_encode};
+use crate::secure_boot;
+use crate::util::{
+    debug_print_log, encode_guid, measure_log, measure_sha384, read_file_data, utf16_encode,
+};
 use crate::{BootMode, Machine, OVMF_BOOT_EVENTS_VERSION, OVMF_SMBIOS_VERSION};
 
 const PAGE_SIZE: u64 = 0x1000;
@@ -22,6 +25,7 @@ const FW_CFG_BOOTORDER: &[u8] = b"/rom@genroms/linuxboot_dma.bin\0";
 const ATTRIBUTE_MR_EXTEND: u32 = 0x00000001;
 const ATTRIBUTE_PAGE_AUG: u32 = 0x00000002;
 
+const TDVF_SECTION_BFV: u32 = 0x00;
 const TDVF_SECTION_TD_CFV: u32 = 0x01;
 const TDVF_SECTION_TD_HOB: u32 = 0x02;
 const TDVF_SECTION_TEMP_MEM: u32 = 0x03;
@@ -49,32 +53,6 @@ pub(crate) enum PageAddOrder {
 pub(crate) struct Tdvf {
     fw: Vec<u8>,
     sections: Vec<TdvfSection>,
-}
-
-/// Encodes a GUID string into its binary representation.
-fn encode_guid(guid_str: &str) -> Result<Vec<u8>> {
-    let mut data = Vec::with_capacity(16);
-    let atoms: Vec<&str> = guid_str.split('-').collect();
-
-    if atoms.len() != 5 {
-        return Err(anyhow!("Invalid GUID format"));
-    }
-
-    for (idx, atom) in atoms.iter().enumerate() {
-        let raw = hex::decode(atom).context("Failed to decode hex in GUID")?;
-
-        if idx <= 2 {
-            // Little-endian: reverse the bytes
-            for i in (0..raw.len()).rev() {
-                data.push(raw[i]);
-            }
-        } else {
-            // Big-endian: keep as-is
-            data.extend_from_slice(&raw);
-        }
-    }
-
-    Ok(data)
 }
 
 /// Measures an EFI variable event.
@@ -408,8 +386,13 @@ impl Tdvf {
             .context("Memory size is required to build the TD hand-off block")?;
         let td_hob_hash = self.measure_td_hob(memory_size)?;
 
-        // Calculate measurement of the Configuration Firmware Volume (CFV)
-        let cfv_hash = self.measure_cfv().context("Failed to find CFV section")?;
+        // Read Configuration Firmware Volume (CFV) section.
+        let cfv = self
+            .section_data(TDVF_SECTION_TD_CFV)
+            .context("Failed to find CFV section")?;
+
+        // The raw CFV is measured separately from the later events for the variables that DXE derives from it.
+        let cfv_hash = measure_sha384(cfv);
 
         // Build ACPI tables
         let tables = machine.build_tables()?;
@@ -428,12 +411,20 @@ impl Tdvf {
             }
         }
 
+        let secure_variables = secure_boot::measured_variables(
+            self.section_data(TDVF_SECTION_BFV)
+                .context("Failed to find BFV section")?,
+            cfv,
+        )?;
+        for variable in &secure_variables {
+            rtmr0_log.push(measure_tdx_efi_variable(
+                variable.vendor,
+                variable.name,
+                variable.data,
+            )?);
+        }
+
         rtmr0_log.append(&mut vec![
-            measure_tdx_efi_variable("8BE4DF61-93CA-11D2-AA0D-00E098032B8C", "SecureBoot", None)?,
-            measure_tdx_efi_variable("8BE4DF61-93CA-11D2-AA0D-00E098032B8C", "PK", None)?,
-            measure_tdx_efi_variable("8BE4DF61-93CA-11D2-AA0D-00E098032B8C", "KEK", None)?,
-            measure_tdx_efi_variable("D719B2CB-3D3A-4596-A3BC-DAD00E67656F", "db", None)?,
-            measure_tdx_efi_variable("D719B2CB-3D3A-4596-A3BC-DAD00E67656F", "dbx", None)?,
             measure_sha384(&[0x00, 0x00, 0x00, 0x00]), // Separator
             acpi_loader_hash,
             acpi_rsdp_hash,
@@ -542,21 +533,20 @@ impl Tdvf {
         Ok(measure_sha384(&td_hob))
     }
 
-    fn measure_cfv(&self) -> Result<Vec<u8>> {
-        for section in &self.sections {
-            if section.sec_type == TDVF_SECTION_TD_CFV {
-                let start = section.data_offset as usize;
-                let end = start + section.raw_data_size as usize;
-
-                if end > self.fw.len() {
-                    return Err(anyhow!("CFV section extends beyond firmware data."));
-                }
-
-                return Ok(measure_sha384(&self.fw[start..end]));
-            }
-        }
-
-        Err(anyhow!("CFV section does not exist."))
+    /// Returns the firmware bytes of the first TDVF section of the given type.
+    fn section_data(&self, sec_type: u32) -> Result<&[u8]> {
+        let section = self
+            .sections
+            .iter()
+            .find(|s| s.sec_type == sec_type)
+            .with_context(|| format!("TDVF section of type {sec_type} does not exist"))?;
+        let start = section.data_offset as usize;
+        let end = start
+            .checked_add(section.raw_data_size as usize)
+            .with_context(|| format!("TDVF section of type {sec_type} end offset overflows"))?;
+        self.fw.get(start..end).with_context(|| {
+            format!("TDVF section of type {sec_type} extends beyond firmware data")
+        })
     }
 }
 
@@ -769,16 +759,34 @@ mod tests {
         std::fs::write(&loader, b"loader").unwrap();
         std::fs::write(&boot_order, []).unwrap();
 
+        let bfv = crate::ffs::tests::volume(&[(
+            "D6A2CB7F-6A18-4E2F-B43B-9920A733700A",
+            crate::ffs::tests::section(0x10, b"PE"),
+        )]);
+        let cfv = crate::varstore::tests::cfv(&[]);
+        let mut fw = bfv.clone();
+        let cfv_offset = fw.len() as u32;
+        fw.extend_from_slice(&cfv);
         let tdvf = Tdvf {
-            fw: vec![0u8; 4],
-            sections: vec![TdvfSection {
-                data_offset: 0,
-                raw_data_size: 4,
-                memory_address: 0,
-                memory_data_size: 4,
-                sec_type: TDVF_SECTION_TD_CFV,
-                attributes: 0,
-            }],
+            fw,
+            sections: vec![
+                TdvfSection {
+                    data_offset: 0,
+                    raw_data_size: bfv.len() as u32,
+                    memory_address: 0,
+                    memory_data_size: bfv.len() as u64,
+                    sec_type: TDVF_SECTION_BFV,
+                    attributes: 0,
+                },
+                TdvfSection {
+                    data_offset: cfv_offset,
+                    raw_data_size: cfv.len() as u32,
+                    memory_address: 0,
+                    memory_data_size: cfv.len() as u64,
+                    sec_type: TDVF_SECTION_TD_CFV,
+                    attributes: 0,
+                },
+            ],
         };
 
         let acpi_s = acpi.to_str().unwrap();
@@ -838,16 +846,34 @@ mod tests {
         std::fs::write(&rsdp, b"rsdp").unwrap();
         std::fs::write(&loader, b"loader").unwrap();
 
+        let bfv = crate::ffs::tests::volume(&[(
+            "D6A2CB7F-6A18-4E2F-B43B-9920A733700A",
+            crate::ffs::tests::section(0x10, b"PE"),
+        )]);
+        let cfv = crate::varstore::tests::cfv(&[]);
+        let mut fw = bfv.clone();
+        let cfv_offset = fw.len() as u32;
+        fw.extend_from_slice(&cfv);
         let tdvf = Tdvf {
-            fw: vec![0u8; 4],
-            sections: vec![TdvfSection {
-                data_offset: 0,
-                raw_data_size: 4,
-                memory_address: 0,
-                memory_data_size: 4,
-                sec_type: TDVF_SECTION_TD_CFV,
-                attributes: 0,
-            }],
+            fw,
+            sections: vec![
+                TdvfSection {
+                    data_offset: 0,
+                    raw_data_size: bfv.len() as u32,
+                    memory_address: 0,
+                    memory_data_size: bfv.len() as u64,
+                    sec_type: TDVF_SECTION_BFV,
+                    attributes: 0,
+                },
+                TdvfSection {
+                    data_offset: cfv_offset,
+                    raw_data_size: cfv.len() as u32,
+                    memory_address: 0,
+                    memory_data_size: cfv.len() as u64,
+                    sec_type: TDVF_SECTION_TD_CFV,
+                    attributes: 0,
+                },
+            ],
         };
 
         let acpi_s = acpi.to_str().unwrap();

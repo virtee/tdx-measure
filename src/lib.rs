@@ -20,13 +20,16 @@ use util::{measure_log, measure_sha384};
 
 mod acpi;
 mod docker;
+mod ffs;
 mod image;
 mod kernel;
 mod machine;
 mod num;
+mod secure_boot;
 mod smbios;
 mod tdvf;
 mod util;
+mod varstore;
 
 #[cfg(test)]
 #[path = "../tests/support/pe_kernel.rs"]

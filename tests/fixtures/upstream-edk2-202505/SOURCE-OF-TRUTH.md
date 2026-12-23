@@ -1,7 +1,7 @@
 # `upstream-edk2-202505` fixture source of truth
 
 This fixture records the ACPI and SMBIOS tables captured from a live Intel TDX guest and the configuration and expected measurements used to test them.
-The captured `acpi_tables.bin` and `smbios_tables.bin`, test configuration `metadata.json`, and measurement expectations `expected.json` are committed to the repository.
+The test configuration `metadata.json` and measurement expectations `expected.json` are committed to the repository, and the captured `acpi_tables.bin` and `smbios_tables.bin` are shared with other fixtures in [`../q35-32vcpu-16g-tables`](../q35-32vcpu-16g-tables/SOURCE-OF-TRUTH.md).
 The required firmware binary, `OVMF-edk2-stable202505.fd`, is not committed and must be built locally before using the fixture.
 
 Both files were captured by running [`extract_config_files.py`](../../../scripts/extract_config_files.py) inside the guest:

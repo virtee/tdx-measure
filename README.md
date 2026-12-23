@@ -130,11 +130,31 @@ Create `metadata.json` file with the below metadata:
   - `memory`: The amount of memory allocated to the TD (e.g., "2G" for 2 gigabytes).
   - `bios`: Path to file (e.g., `OVMF.fd`) containing a virtual BIOS, which is used to boot the TD image.
     - **Ubuntu 25.04**: To use the OVMF binary shipped with Ubuntu 25.04, follow [these instructions](https://github.com/canonical/tdx/tree/main?tab=readme-ov-file#4-setup-host-os) and retrieve the file from `/usr/share/ovmf/OVMF.fd`.
-    - **Ubuntu 26.04**: As the measurement tool currently only supports non-secure-boot OVMF binaries and Ubuntu 26.04 only brings a secure-boot OVMF for Intel TDX, we cannot use it directly.
-      The following steps can be used to build a non-secure-boot OVMF binary for Intel TDX, which is as close as possible to the one provided by Ubuntu 26.04:
+    - **Ubuntu 26.04**: The packaged OVMF image for Intel TDX (`/usr/share/ovmf/OVMF.inteltdx.ms.fd`) enforces Secure Boot.
+      `tdx-measure` does not yet support firmware that enforces Secure Boot (see [Secure Boot section](#secure-boot)).
+      Use one of the following options to create an OVMF image that does not enforce Secure Boot:
 
       <details>
-      <summary><b><a id="building-ovmf-from-source-ubuntu-2604"></a>Building OVMF from source (Ubuntu 26.04)</b></summary>
+      <summary><b><a id="remove-pk-from-ubuntu-2604_ovmf"></a>(1) Disable Secure Boot enforcement by removing <code>PK</code></b></summary>
+
+      1. Install [`virt-fw-vars`](https://gitlab.com/kraxel/virt-firmware) from Ubuntu's Universe repository:
+          ```bash
+          sudo apt install python3-virt-firmware
+          ```
+
+      2. Remove `PK` from the variable store in a copy of the packaged firmware, leaving the original image unchanged:
+          ```bash
+          virt-fw-vars -i /usr/share/ovmf/OVMF.inteltdx.ms.fd -o OVMF.fd --delete PK
+          ```
+
+          This command leaves the stored `SecureBootEnable` setting unchanged.
+          Without an enrolled `PK`, OVMF starts in Setup Mode and sets `SecureBoot` to `0x00`, so it does not enforce Secure Boot signature checks.
+          OVMF still measures the remaining `KEK`, `db` and `dbx` values into `RTMR[0]`.
+
+      </details>
+
+      <details>
+      <summary><b><a id="building-ovmf-from-source-ubuntu-2604"></a>(2) Build OVMF without Secure Boot support from source</b></summary>
 
       1. Install build dependencies (skip if already installed):
           ```bash
@@ -310,6 +330,7 @@ Create `metadata.json` file with the below metadata:
   - `memory`: The amount of memory allocated to the TD (e.g., "2G" for 2 gigabytes).
   - `bios`: Path to file (e.g., `OVMF.fd`) containing a virtual BIOS, which is used to boot the TD image.
     The file can be obtained by setting up the host OS following [these instructions](https://github.com/canonical/tdx/tree/main?tab=readme-ov-file#4-setup-host-os) and retrieving it from `/usr/share/ovmf/OVMF.fd`.
+    For firmware built with Secure Boot support, see [Secure Boot](#secure-boot).
   - `acpi_tables`: Path to file containing ACPI tables, which describe the hardware configuration and device tree that the TD uses to discover and configure hardware.
     The file can be extracted by running the [`extract_config_files.py`](scripts/extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
   - `rsdp`: Path to file containing a Root System Description Pointer (RSDP), which is an ACPI data structure that provides the address of the RSDT/XSDT table.
@@ -340,6 +361,26 @@ Create `metadata.json` file with the below metadata:
   - `sbat_level`: Path to file containing a SBAT (Secure Boot Advanced Targeting) revocation list.
     Used to revoke specific bootloader versions without revoking their signing keys.
     The file can be extracted by running the [`extract_config_files.py`](scripts/extract_config_files.py) script inside a TD, which is configured identically to the target configuration.
+
+### Secure Boot
+
+OVMF can be built with Secure Boot support (`SECURE_BOOT_ENABLE`).
+Such firmware enforces Secure Boot only if a Platform Key (`PK`) is enrolled and the stored `SecureBootEnable` setting is either absent (enabled by default) or starts with `0x01`.
+OVMF derives the one-byte `SecureBoot` status at boot: `0x01` means enforcement is active, and `0x00` means it is not.
+
+Removing `PK` from the firmware image before boot leaves `SecureBootEnable` unchanged.
+Without an enrolled `PK`, OVMF enters Setup Mode and derives `SecureBoot = 0x00`.
+Setting `SecureBootEnable` to `0x00` instead disables enforcement without removing `PK`.
+
+`tdx-measure` supports firmware built with Secure Boot support only as long as it does not enforce Secure Boot.
+In this case, OVMF measures the derived `SecureBoot` status and the variable-store values for `PK`, `KEK`, `db`, `dbx` and, if nonempty, `dbt` into `RTMR[0]`.
+Removing `PK` does not remove `KEK`, `db` or `dbx`, so OVMF still measures their remaining values.
+For firmware that enforces Secure Boot, the tool reports an error, because image verification then adds `EV_EFI_VARIABLE_AUTHORITY` events to `RTMR[0]`, which the tool does not model yet.
+
+To tell whether the firmware was built with Secure Boot support, the tool looks for `SecureBootConfigDxe` in the firmware volumes, so it must be able to decode them.
+It decodes uncompressed and LZMA-compressed (`gLzmaCustomDecompressGuid`, the OVMF default) sections, and reports an error for firmware compressed otherwise, e.g., with Tiano, Brotli or `gLzmaF86CustomDecompressGuid`.
+For firmware built without Secure Boot support, the variables are measured as absent.
+The tool reports an error if the variable store of such firmware contains a non-empty value for any of them, because OVMF `edk2-stable202511` and later load that store even without Secure Boot support.
 
 ### Transcript
 
@@ -468,7 +509,8 @@ Three other runtime measurement registers (`RTMR`) correspond to different boot 
   - The TD HOB, which describes the memory accessible to the TD.
   - The configuration firmware volume (CFV), which holds the firmware's initial UEFI variable store.
   - [Upstream OVMF 2025.05 and later] The `BootMenu` fw_cfg item (see [Known Limitations](#known-limitations)).
-  - The Secure Boot variables `SecureBoot`, `PK`, `KEK`, `db`, and `dbx`.
+  - The Secure Boot variables `SecureBoot`, `PK`, `KEK`, `db`, `dbx` and, if present, `dbt`, as initialized from the variable store in the CFV.
+    They are all empty for OVMF built without Secure Boot support (see [Secure Boot](#secure-boot)).
   - The separator after the Secure Boot variables.
   - The ACPI table-loader commands, RSDP, and ACPI tables, which describe the virtual hardware.
   - [Upstream OVMF 2025.05 and later] The SMBIOS table.

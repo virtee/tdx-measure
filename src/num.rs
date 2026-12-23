@@ -27,6 +27,15 @@ impl Num for u32 {
     }
 }
 
+// PI volume lengths and large FFS file sizes are 64-bit little-endian fields.
+impl Num for u64 {
+    /// Reads an eight-byte little-endian integer if enough bytes remain.
+    fn read_le(data: &[u8]) -> Option<Self> {
+        let bytes = data.get(0..8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(bytes))
+    }
+}
+
 pub(crate) fn read_le<T: Num>(data: &[u8], index: usize, name: &str) -> Result<T> {
     let data = &data
         .get(index..)

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 use crate::num::read_le;
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use log::debug;
 use object::pe;
 use sha2::{Digest, Sha384};
@@ -27,6 +27,61 @@ pub(crate) fn debug_print_log(name: &str, log: &[Vec<u8>]) {
     for (i, entry) in log.iter().enumerate() {
         debug!("[{i}] digest: {}", hex::encode(entry));
     }
+}
+
+/// Encodes a canonical GUID string in the mixed-endian EFI layout.
+pub(crate) fn encode_guid(guid_str: &str) -> Result<[u8; 16]> {
+    let mut fields = guid_str.split('-');
+    let mut bytes = [0; 16];
+    let mut offset = 0;
+
+    // EFI_GUID stores the first three fields as little-endian integers and the final eight bytes as written.
+    for (width, little_endian) in [(4, true), (2, true), (2, true), (2, false), (6, false)] {
+        let field = fields
+            .next()
+            .filter(|field| field.len() == 2 * width)
+            .context("Invalid GUID format")?;
+        let output = &mut bytes[offset..offset + width];
+        hex::decode_to_slice(field, output).context("Failed to decode hex in GUID")?;
+        if little_endian {
+            output.reverse();
+        }
+        offset += width;
+    }
+
+    // A trailing separator introduces an extra field even if the first five fields were valid.
+    if fields.next().is_some() {
+        return Err(anyhow!("Invalid GUID format"));
+    }
+    Ok(bytes)
+}
+
+/// Formats a GUID stored in the mixed-endian EFI layout; the inverse of [`encode_guid`].
+pub(crate) fn decode_guid(b: &[u8; 16]) -> String {
+    // Read the integer fields as little-endian and split the byte array into the last two text groups.
+    let &[d1_0, d1_1, d1_2, d1_3, d2_0, d2_1, d3_0, d3_1, data4 @ ..] = b;
+    let data1 = u32::from_le_bytes([d1_0, d1_1, d1_2, d1_3]);
+    let data2 = u16::from_le_bytes([d2_0, d2_1]);
+    let data3 = u16::from_le_bytes([d3_0, d3_1]);
+    let (clock_sequence, node) = data4.split_at(2);
+    format!(
+        "{data1:08X}-{data2:04X}-{data3:04X}-{}-{}",
+        hex::encode_upper(clock_sequence),
+        hex::encode_upper(node)
+    )
+}
+
+/// Validates the EFI byte order and canonical field widths against fixed bytes rather than only a round trip.
+#[test]
+fn guid_encoding_checks_field_widths_and_efi_byte_order() {
+    let guid = "00112233-4455-6677-8899-AABBCCDDEEFF";
+    let bytes = encode_guid(guid).unwrap();
+    assert_eq!(bytes, hex_literal::hex!("33221100554477668899AABBCCDDEEFF"));
+    assert_eq!(decode_guid(&bytes), guid);
+
+    // Moving a dash preserves the total hex digit count but violates the canonical field widths.
+    assert!(encode_guid("001122-334455-6677-8899-AABBCCDDEEFF").is_err());
+    assert!(encode_guid("00112233-4455-6677-8899-AABBCCDDEEFF-").is_err());
 }
 
 /// Reads file data and returns the data or fails with an error

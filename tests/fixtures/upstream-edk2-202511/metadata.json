@@ -1,0 +1,16 @@
+{
+    "boot_config": {
+        "cpus": 32,
+        "memory": "16G",
+        "bios": "OVMF-edk2-stable202511.fd",
+        "acpi_tables": "../q35-32vcpu-16g-tables/acpi_tables.bin",
+        "smbios": "../q35-32vcpu-16g-tables/smbios_tables.bin",
+        "qemu": {
+            "machine": "q35,kernel_irqchip=split",
+            "cpu": "host",
+            "accel": "kvm",
+            "devices": ["virtio-rng-pci"],
+            "serial": "stdio"
+        }
+    }
+}

@@ -24,7 +24,7 @@ mod pe_kernel;
 use sha2::{Digest, Sha384};
 use tdx_measure::{
     ovmf_exposes_smbios_measurement, parse_ovmf_version, BootMode, ImageConfig, Machine,
-    MeasurementSelection,
+    MeasurementSelection, TdxMeasurements,
 };
 
 fn fixtures_dir() -> PathBuf {
@@ -42,7 +42,11 @@ fn ovmf_path() -> PathBuf {
 /// Every other fixture uses the shared `OVMF.fd`, built from the Ubuntu `2025.02-3ubuntu2.2` package pinned in tests/fetch_fixtures.sh.
 fn ovmf_version_for_fixture(name: &str) -> String {
     match name.strip_prefix("upstream-edk2-") {
-        Some(suffix) => format!("edk2-stable{suffix}"),
+        // `upstream-edk2-<YYYYMM>-secure-boot` measures the Secure Boot build of the same tag.
+        Some(suffix) => format!(
+            "edk2-stable{}",
+            suffix.strip_suffix("-secure-boot").unwrap_or(suffix)
+        ),
         None => "2025.02-3ubuntu2.2".to_string(),
     }
 }
@@ -356,6 +360,26 @@ impl PlatformFixture {
     }
 }
 
+/// Measures MRTD and RTMR0 of `fixture` the way the CLI does.
+/// `firmware` overrides `boot_config.bios` with another file in the fixture directory.
+fn measure_fixture(fixture: &Path, firmware: Option<&str>) -> anyhow::Result<TdxMeasurements> {
+    let mut fixture = PlatformFixture::load(fixture);
+    if let Some(firmware) = firmware {
+        let bios = fixture.metadata_path.parent().unwrap().join(firmware);
+        if !bios.is_file() {
+            panic!(
+                "firmware file missing for {}: {} — run `tests/fetch_fixtures.sh`",
+                fixture.name,
+                bios.display()
+            );
+        }
+        fixture.bios = bios.display().to_string();
+    }
+    fixture
+        .machine(None)
+        .measure_selected(MeasurementSelection::PLATFORM)
+}
+
 #[test]
 fn measure_platform_matches_expected_json_for_every_fixture() {
     for path in discover_fixtures() {
@@ -649,4 +673,17 @@ fn measure_matches_all_selected_registers() {
         assert_eq!(actual.len(), 48, "{register} digest length");
         assert_eq!(actual, expected, "{register} digest mismatch");
     }
+}
+
+/// `upstream-edk2-202511-secure-boot` measures a setup-mode copy of `OVMF-edk2-stable202511.ms.fd`.
+/// The key-enrolled firmware has a PK, so Secure Boot is enforced and RTMR0 would gain EV_EFI_VARIABLE_AUTHORITY events that tdx-measure does not model.
+#[test]
+fn secure_boot_enabled_firmware_is_rejected() {
+    let fixture = fixtures_dir().join("upstream-edk2-202511-secure-boot");
+    let err = measure_fixture(&fixture, Some("OVMF-edk2-stable202511.ms.fd"))
+        .expect_err("firmware with an enrolled PK must be rejected");
+    assert!(
+        format!("{err:#}").contains("Secure Boot is enabled by the firmware"),
+        "unexpected error: {err:#}"
+    );
 }

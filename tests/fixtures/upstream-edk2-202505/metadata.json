@@ -3,8 +3,8 @@
         "cpus": 32,
         "memory": "16G",
         "bios": "OVMF-edk2-stable202505.fd",
-        "acpi_tables": "acpi_tables.bin",
-        "smbios": "smbios_tables.bin",
+        "acpi_tables": "../q35-32vcpu-16g-tables/acpi_tables.bin",
+        "smbios": "../q35-32vcpu-16g-tables/smbios_tables.bin",
         "qemu": {
             "machine": "q35,kernel_irqchip=split",
             "cpu": "host",

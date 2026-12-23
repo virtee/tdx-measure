@@ -18,13 +18,16 @@ tests/fixtures/
 │   └── expected.json            # { mrtd, rtmr0 } expected from --platform-only
 ├── q35-with-hpet/
 │   └── … (same layout)
+├── q35-32vcpu-16g-tables/
+│   ├── SOURCE-OF-TRUTH.md        # capture provenance and the fixtures that share these tables
+│   ├── acpi_tables.bin           # ACPI tables captured in live TDs of the upstream-edk2 fixtures
+│   └── smbios_tables.bin         # SMBIOS tables captured in the same TDs, measured into RTMR0 from edk2-stable202505 on
 ├── upstream-edk2-202502/
 │   ├── OVMF-edk2-stable202502.fd # versioned firmware; built locally, not committed
-│   └── … (same layout)
+│   └── metadata.json, expected.json, SOURCE-OF-TRUTH.md (tables in ../q35-32vcpu-16g-tables)
 ├── upstream-edk2-202505/
 │   ├── OVMF-edk2-stable202505.fd # versioned firmware; built locally, not committed
-│   ├── smbios_tables.bin         # SMBIOS table blob measured into RTMR0; committed
-│   └── … (same layout)
+│   └── metadata.json, expected.json, SOURCE-OF-TRUTH.md (tables in ../q35-32vcpu-16g-tables)
 ├── direct-runtime/
 │   ├── SOURCE-OF-TRUTH.md        # runtime capture provenance and guest configuration
 │   ├── metadata-<case>.json      # direct-boot inputs for each initrd case
@@ -36,6 +39,13 @@ tests/fixtures/
 │   ├── expected.json             # captured MRTD/RTMR0/RTMR1/RTMR2 and event digests
 │   ├── vmlinuz-7.0.0-38-generic  # guest kernel downloaded by tests/fetch_fixtures.sh; not committed
 │   └── initrd.img-7.0.0-38-generic # guest initrd downloaded by tests/fetch_fixtures.sh; not committed
+├── upstream-edk2-202511/
+│   ├── OVMF-edk2-stable202511.fd # Firmware from edk2-stable202511 without Secure Boot support; built locally, not committed.
+│   └── … (same layout as upstream-edk2-202505)
+├── upstream-edk2-202511-secure-boot/
+│   ├── OVMF-edk2-stable202511.fd    # Firmware from edk2-stable202511 with Secure Boot support in setup mode; built locally, not committed.
+│   ├── OVMF-edk2-stable202511.ms.fd # Firmware from edk2-stable202511 with Secure Boot support and enrolled keys (including PK); built locally, not committed.
+│   └── … (same layout as upstream-edk2-202505)
 └── README.md                    # (this file)
 ```
 
@@ -55,18 +65,22 @@ The `tdvf-before-202411` fixture points `bios` at `../OVMF-2024.02-3+tdx1.0.fd`.
 `tests/fetch_fixtures.sh` downloads that file from Canonical's `ppa:kobuk-team/tdx-release` `2024.02-3+tdx1.0` package and verifies its pinned digest; it is not committed either.
 It also downloads the guest kernel of the `tdvf-before-202411` capture from the pinned Ubuntu `linux-image-7.0.0-38-generic` package and its initrd from the pinned Ubuntu cloud image release.
 The `upstream-edk2-202502` and `upstream-edk2-202505` fixtures each use their own versioned firmware file, `OVMF-edk2-stable202502.fd` and `OVMF-edk2-stable202505.fd` respectively.
+`upstream-edk2-202511` and `upstream-edk2-202511-secure-boot` both use `OVMF-edk2-stable202511.fd`, built without and with `SECURE_BOOT_ENABLE`.
+For the Secure Boot build, the Dockerfile enrolls keys with `virt-fw-vars` the way Ubuntu builds `OVMF.inteltdx.ms.fd`, keeps that result as `OVMF-edk2-stable202511.ms.fd`, and moves `OVMF-edk2-stable202511.fd` to setup mode (`--delete PK --set-false SecureBootEnable`).
 `tests/fetch_fixtures.sh` builds these files with `tests/Dockerfile.edk2-ovmf-build` from the pinned EDK2 commit.
 The build also pins its Ubuntu package snapshot and Debian patch archive, and verifies the resulting firmware SHA-256 digest.
 All firmware files are local test prerequisites.
 They are created or validated by `tests/fetch_fixtures.sh`.
 The test suite does not build them automatically.
 Run that script once after checking out the repository, or again whenever its pinned inputs change.
-Upstream OVMF only measures the SMBIOS table into RTMR0 from `edk2-stable202505` onward, so only the `upstream-edk2-202505` fixture sets `boot_config.smbios`; its `smbios_tables.bin` is committed since it isn't built by `tests/fetch_fixtures.sh`.
+The `upstream-edk2-202502`, `upstream-edk2-202505` and both `upstream-edk2-202511*` fixtures read their captured tables from `q35-32vcpu-16g-tables/`, which their live TDs reproduced byte for byte, instead of committing copies.
+Upstream OVMF only measures the SMBIOS table into RTMR0 from `edk2-stable202505` onward, so `upstream-edk2-202502` does not set `boot_config.smbios`.
 
 The direct-boot kernel `tests/fixtures/direct-boot-kernel/vmlinuz` (Ubuntu's signed `vmlinuz-6.17.0-40-generic`) is downloaded by `tests/fetch_kernel.sh` from the pinned Ubuntu package and is not committed either; `tests/direct_boot_rtmr1.rs` checks its RTMR1 against independently verified digests.
 
-`acpi_tables.bin` and `expected.json` are the captured ground truth.
-They should change only when the underlying QEMU pin in `src/acpi.rs` changes, or when the fixture's `metadata.json` shape changes (in which case re-run `tests/regen_fixtures.sh` to refresh both).
+When the QEMU pin or fixture metadata changes, use `tests/regen_fixtures.sh` to refresh tool-generated fixture data.
+The script preserves captured ACPI tables and compares the two `upstream-edk2-202511*` fixtures' predicted MRTD and RTMR0 against their live-TD `expected.json` files without rewriting them.
+Update those live-TD digests only from a new capture.
 
 ## Current shapes
 
@@ -84,9 +98,11 @@ The fixtures fall into two flavours depending on where the ground-truth bytes in
 | `canonical-defaults` | tool-generated | The Canonical direct-boot args used when no `boot_config.qemu` block is present (`hpet=off,smm=off,pic=off`, `-cpu host -accel kvm`). Pins the Canonical-defaults reference RTMR0. |
 | `q35-with-hpet` | tool-generated | A generic q35 with HPET on, a handful of `virtio-*-pci` devices, and `accel: "tcg"` so the regen test runs without KVM. Exercises the larger-table-set path of `derive_table_loader` (HPET adds an extra `AddChecksum` + an extra RSDT pointer). |
 | `runtime-capture` | runtime-captured | Bytes extracted from a live Intel TDX guest (Tinfoil cvmimage, 8 vCPU / 16 GiB, q35 with HPET and a typical set of `virtio-scsi` / `e1000` / `vhost-vsock` devices). The regen test against this fixture is the only one that catches drift between our patched-QEMU dumper and what an actual TD exposes at runtime. |
-| `upstream-edk2-202502` | runtime-captured | Bytes extracted from a live Intel TDX guest (32 vCPU / 16 GiB, q35 with `kernel_irqchip=split`) booted with `-bios OVMF-edk2-stable202502.fd`; see `SOURCE-OF-TRUTH.md` for the exact QEMU command. `acpi_tables.bin` was extracted in-guest via `extract_config_files.py`. Exercises MRTD/CFV measurement against a real OVMF binary built from upstream EDK2. |
-| `upstream-edk2-202505` | runtime-captured | Bytes extracted from a live Intel TDX guest (32 vCPU / 16 GiB, q35 with `kernel_irqchip=split`) booted with `-bios OVMF-edk2-stable202505.fd`; see `SOURCE-OF-TRUTH.md` for the exact QEMU command. `acpi_tables.bin` and `smbios_tables.bin` were both extracted in-guest via `extract_config_files.py`. `edk2-stable202505` is the first upstream release that measures the SMBIOS table into RTMR0, registers two direct-boot entries (`Boot0000` BootManagerMenuApp + `Boot0001` EFI Firmware Setup) instead of one, and measures the fw_cfg `BootMenu`/`bootorder` items into RTMR0, so this fixture is the only one exercising all three of those measurement paths for direct boot. |
+| `upstream-edk2-202502` | runtime-captured | Bytes extracted from a live Intel TDX guest (32 vCPU / 16 GiB, q35 with `kernel_irqchip=split`) booted with `-bios OVMF-edk2-stable202502.fd`; see `SOURCE-OF-TRUTH.md` for the exact QEMU command. `acpi_tables.bin` was extracted in-guest via `extract_config_files.py` and is shared in `q35-32vcpu-16g-tables/`. Exercises MRTD/CFV measurement against a real OVMF binary built from upstream EDK2. |
+| `upstream-edk2-202505` | runtime-captured | Bytes extracted from a live Intel TDX guest (32 vCPU / 16 GiB, q35 with `kernel_irqchip=split`) booted with `-bios OVMF-edk2-stable202505.fd`; see `SOURCE-OF-TRUTH.md` for the exact QEMU command. `acpi_tables.bin` and `smbios_tables.bin` were both extracted in-guest via `extract_config_files.py` and are shared in `q35-32vcpu-16g-tables/`. `edk2-stable202505` is the first upstream release that measures the SMBIOS table into RTMR0, registers two direct-boot entries (`Boot0000` BootManagerMenuApp + `Boot0001` EFI Firmware Setup) instead of one, and measures the fw_cfg `BootMenu`/`bootorder` items into RTMR0, so this fixture is the only one exercising all three of those measurement paths for direct boot. |
 | `direct-runtime` | runtime-captured | RTMR2 and ordered CCEL event digests captured from a live Ubuntu 24.04 Intel TDX guest (1 vCPU / 16 GiB, QEMU 8.1.90 with Intel TDX patches, pre-`edk2-stable202508` OVMF) for `no-initrd`, `empty-initrd`, and `invalid-initrd`; see `SOURCE-OF-TRUTH.md` for the capture configuration. Omits `metadata.json` and `acpi_tables.bin` so `tests/regen_fixtures.sh` skips it; temporary empty/invalid initrd files are generated at test runtime. |
+| `upstream-edk2-202511` | runtime-captured | The ACPI and SMBIOS tables in `q35-32vcpu-16g-tables/`, captured again with the same `ubuntu:26.04` TD shape (32 vCPU / 16 GiB, q35 with `kernel_irqchip=split`) with `-bios OVMF-edk2-stable202511.fd` built without Secure Boot support; see `SOURCE-OF-TRUTH.md` for live Ubuntu 26.04 TDREPORT verification. Pairs with `upstream-edk2-202511-secure-boot` to verify MRTD and RTMR0 changes from Secure Boot firmware. |
+| `upstream-edk2-202511-secure-boot` | runtime-captured | The same `metadata.json` and shared tables as `upstream-edk2-202511`, measured with the Secure Boot build of `edk2-stable202511` in setup mode (`KEK`, `db`, `dbx` populated); see `SOURCE-OF-TRUTH.md` for live Ubuntu 26.04 TDREPORT verification. `tests/parse.rs` checks that the key-enrolled `OVMF-edk2-stable202511.ms.fd` is rejected. |
 | `tdvf-before-202411` | runtime-captured | MRTD, RTMR0, RTMR1, RTMR2 and the ordered CCEL event digests of the RTMRs captured from a live Intel TDX guest (4 vCPU / 2 GiB, Ubuntu 24.04 host with the 6.8.0-1028-intel kernel and QEMU 8.2.2 from `ppa:kobuk-team/tdx-release`) booted with `OVMF-2024.02-3+tdx1.0.fd`; see `SOURCE-OF-TRUTH.md`. This firmware measures the boot-services separator into RTMR0 instead of RTMR1. The test reproduces the four registers from the captured ACPI tables and the downloaded kernel and initrd with `Machine::measure_mrtd()`, `Machine::measure_rtmr0()`, `Machine::measure_rtmr1()` and `Machine::measure_rtmr2()`, computing MRTD with the two-pass page order that tdx-measure selects for OVMF before 2024.11, because the KVM of this host stack adds all pages of a TDVF section before extending them. Omits `metadata.json` so platform discovery and `tests/regen_fixtures.sh` skip it; `tests/fetch_fixtures.sh` downloads its kernel and initrd. |
 
 Adding a new tool-generated fixture: `mkdir tests/fixtures/<name>/` + a new `metadata.json`, then `tests/regen_fixtures.sh` populates the rest.
