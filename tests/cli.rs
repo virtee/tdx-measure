@@ -17,5 +17,7 @@ mod qemu_flags;
 
 #[path = "cli/qemu_version_flag.rs"]
 mod qemu_version_flag;
+#[path = "cli/runtime_only_memory.rs"]
+mod runtime_only_memory;
 #[path = "cli/smbios.rs"]
 mod smbios;

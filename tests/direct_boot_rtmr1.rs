@@ -41,6 +41,7 @@ fn rtmr1(qemu_release: (u32, u32), ovmf_version: (u16, u8)) -> String {
         .write_all(&vec![0u8; INITRD_SIZE])
         .expect("write initrd");
     let machine = Machine::builder()
+        .memory_size(0xb000_0000)
         .kernel_cmdline("")
         .direct_boot(true)
         .metadata_path(Path::new(""))

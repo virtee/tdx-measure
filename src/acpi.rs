@@ -426,6 +426,13 @@ fn resolve_metadata_path(metadata_path: &Path, path: &str) -> PathBuf {
     metadata_path.parent().unwrap_or(Path::new(".")).join(path)
 }
 
+/// Parses `boot_config.memory` and formats it as an explicit byte-suffixed `-m` argument for QEMU.
+fn format_qemu_memory_arg(raw: &str) -> Result<String> {
+    let bytes = crate::parse_memory_size(raw)
+        .with_context(|| format!("Invalid boot_config.memory ({raw})"))?;
+    Ok(format!("{bytes}B"))
+}
+
 /// Generates ACPI tables for direct boot by building and running a
 /// patched-QEMU Docker container. The patched QEMU writes the
 /// `etc/acpi/tables` blob it would have exposed via fw_cfg to
@@ -440,11 +447,12 @@ pub fn generate_acpi_tables(metadata_path: &Path, pkg: &QemuPkg) -> Result<()> {
         .as_ref()
         .context("boot_config is required to generate ACPI tables")?;
     let cpus = image_config.cpu_count()?;
-    let memory = boot_config
+    let memory_raw = boot_config
         .memory
         .as_deref()
         .filter(|memory| !memory.is_empty())
         .context("boot_config.memory is required to generate ACPI tables")?;
+    let qemu_memory = format_qemu_memory_arg(memory_raw)?;
     let bios_path = boot_config
         .bios
         .as_deref()
@@ -473,7 +481,7 @@ pub fn generate_acpi_tables(metadata_path: &Path, pkg: &QemuPkg) -> Result<()> {
     info!(
         "ACPI gen config: cpus={}, memory={}, bios={}, target={}",
         cpus,
-        memory,
+        qemu_memory,
         bios.display(),
         acpi_tables_target.display()
     );
@@ -488,7 +496,7 @@ pub fn generate_acpi_tables(metadata_path: &Path, pkg: &QemuPkg) -> Result<()> {
     let output_dir = tempfile::tempdir().context("Failed to create ACPI output dir")?;
     fs_err::set_permissions(output_dir.path(), std::fs::Permissions::from_mode(0o777))?;
 
-    let qemu_args = build_qemu_args(boot_config.qemu.as_ref(), cpus, memory)?;
+    let qemu_args = build_qemu_args(boot_config.qemu.as_ref(), cpus, &qemu_memory)?;
     if let Some(q) = &boot_config.qemu {
         // The effective value is what QEMU actually receives.
         // It determines the ACPI tables used for measurement.
@@ -1045,5 +1053,14 @@ mod tests {
             .map(|s| s.into_string().unwrap())
             .collect::<Vec<_>>();
         assert!(!args.iter().any(|a| a == "-serial"));
+    }
+
+    #[test]
+    fn format_qemu_memory_arg_parses_and_normalizes_memory_sizes() {
+        assert_eq!(format_qemu_memory_arg("2G").unwrap(), "2147483648B");
+        assert_eq!(format_qemu_memory_arg("0xb0000000").unwrap(), "2952790016B");
+        assert_eq!(format_qemu_memory_arg("1024B").unwrap(), "1024B");
+        assert!(format_qemu_memory_arg("2048").is_err());
+        assert!(format_qemu_memory_arg("").is_err());
     }
 }

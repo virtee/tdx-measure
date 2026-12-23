@@ -151,12 +151,11 @@ impl Machine<'_> {
             let qemu_release = self.qemu_release.ok_or_else(|| {
                 anyhow::anyhow!("QEMU version required for direct boot RTMR1 measurement")
             })?;
-            // WARN : Careful, when measuring the runtime only, we only compute the measurement for memory size > 0xb0000000
             (
                 kernel::measure_rtmr1_direct(
                     kernel_path,
                     initrd_path,
-                    Some(0xb0000000),
+                    self.memory_size,
                     0x28000,
                     qemu_release,
                     ovmf_version,
@@ -203,8 +202,14 @@ impl Machine<'_> {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/pe_kernel.rs"]
+mod pe_kernel;
+
+#[cfg(test)]
 mod tests {
+    use super::pe_kernel::synthetic_pe_kernel;
     use super::*;
+    use crate::QEMU_LOWMEM_THRESHOLD;
 
     /// A direct-boot `Machine` with no `firmware`/`acpi_tables` fixtures, since `measure_runtime` never reads them.
     fn direct_boot_machine(qemu_release: Option<(u32, u32)>) -> Machine<'static> {
@@ -236,5 +241,45 @@ mod tests {
                 .contains("QEMU version required for direct boot RTMR1 measurement"),
             "unexpected error: {err}",
         );
+    }
+
+    #[test]
+    fn measure_runtime_requires_memory_only_for_kernel_patching() {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel_path = dir.path().join("vmlinuz");
+        let initrd_path = dir.path().join("initrd.img");
+        std::fs::write(&kernel_path, synthetic_pe_kernel()).unwrap();
+        std::fs::write(&initrd_path, vec![0xab; 0x1000]).unwrap();
+        let kernel_str = kernel_path.to_str().unwrap();
+        let initrd_str = initrd_path.to_str().unwrap();
+
+        let measure = |memory_size: Option<u64>, qemu_release: (u32, u32)| {
+            Machine::builder()
+                .maybe_memory_size(memory_size)
+                .direct_boot(true)
+                .metadata_path(dir.path())
+                .create_acpi_table(false)
+                .kernel(kernel_str)
+                .initrd(initrd_str)
+                .ovmf_version((2025, 5))
+                .qemu_release(qemu_release)
+                .build()
+                .measure_runtime()
+        };
+
+        // On QEMU < 10, memory is required and changes RTMR1 when it changes the patched initrd address.
+        let error = measure(None, (9, 2)).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Memory size is required to patch the kernel header"));
+        let at_threshold_q9 = measure(Some(QEMU_LOWMEM_THRESHOLD), (9, 2)).unwrap();
+        let low_mem_q9 = measure(Some(QEMU_LOWMEM_THRESHOLD - 1), (9, 2)).unwrap();
+        assert_ne!(low_mem_q9.rtmr1, at_threshold_q9.rtmr1);
+        assert_eq!(at_threshold_q9.rtmr2, low_mem_q9.rtmr2);
+
+        // On QEMU >= 10.2, the kernel header is not patched, so memory size does not affect RTMR1.
+        let omitted_q10 = measure(None, (10, 2)).unwrap();
+        let low_mem_q10 = measure(Some(QEMU_LOWMEM_THRESHOLD - 1), (10, 2)).unwrap();
+        assert_eq!(omitted_q10.rtmr1, low_mem_q10.rtmr1);
     }
 }

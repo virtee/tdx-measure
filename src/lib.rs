@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_human_bytes as hex_bytes;
 
 pub use docker::{resolve_qemu_archive_version, QemuPkg};
+pub use kernel::measured_kernel_is_patched;
 pub use machine::Machine;
 pub use tdvf::{
     direct_boot_boot_order_bytes, direct_boot_boot_variable_payloads,
@@ -38,6 +39,9 @@ pub const OVMF_SMBIOS_VERSION: (u16, u8) = (2025, 5);
 
 /// The upstream release that changed initrd command-line ordering.
 pub const OVMF_INITRD_PREFIX_VERSION: (u16, u8) = (2025, 8);
+
+/// QEMU's low-memory split threshold (2.75 GiB) used when patching the kernel header for RTMR1.
+pub(crate) const QEMU_LOWMEM_THRESHOLD: u64 = 0xb000_0000;
 
 /// The QEMU release (major, minor) that exposes an unpatched copy of the kernel during direct boot.
 ///
@@ -372,24 +376,26 @@ impl ImageConfig {
     }
 }
 
-/// Parse a memory size value that can be decimal or hexadecimal (with 0x prefix)
+/// Parse a memory size from a `0x`-prefixed hexadecimal byte count or a decimal number with a unit suffix (`B`, `K`, `M`, `G`, `T`).
 pub fn parse_memory_size(s: &str) -> Result<u64> {
     let s = s.trim();
 
     if s.is_empty() {
         return Err(anyhow!("Empty memory size"));
     }
-    if s.starts_with("0x") || s.starts_with("0X") {
-        let hex_str = &s[2..];
+    if let Some(hex_str) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         return u64::from_str_radix(hex_str, 16)
             .map_err(|e| anyhow!("Invalid hexadecimal value: {}", e));
     }
 
     if s.chars().all(|c| c.is_ascii_digit()) {
-        return Ok(s.parse::<u64>()?);
+        return Err(anyhow!(
+            "Memory size '{s}' requires a unit suffix (B, K, M, G, T) or 0x hex prefix"
+        ));
     }
     let len = s.len();
     let (num_part, suffix) = match s.chars().last().unwrap() {
+        'b' | 'B' => (&s[0..len - 1], 1u64),
         'k' | 'K' => (&s[0..len - 1], 1024u64),
         'm' | 'M' => (&s[0..len - 1], 1024u64 * 1024),
         'g' | 'G' => (&s[0..len - 1], 1024u64 * 1024 * 1024),
@@ -398,7 +404,8 @@ pub fn parse_memory_size(s: &str) -> Result<u64> {
     };
 
     let num = num_part.parse::<u64>()?;
-    Ok(num * suffix)
+    num.checked_mul(suffix)
+        .ok_or_else(|| anyhow!("Memory size overflow"))
 }
 
 #[cfg(test)]
@@ -604,5 +611,58 @@ mod tests {
             both.cmdline().unwrap_err().to_string(),
             "Cannot specify both direct and indirect boot"
         );
+    }
+
+    #[test]
+    fn parse_memory_size_accepts_suffixed_decimal_and_hex() {
+        assert_eq!(parse_memory_size("0B").unwrap(), 0);
+        assert_eq!(parse_memory_size("4B").unwrap(), 4);
+        assert_eq!(parse_memory_size("4b").unwrap(), 4);
+        assert_eq!(parse_memory_size("2K").unwrap(), 2 * 1024);
+        assert_eq!(parse_memory_size("2k").unwrap(), 2 * 1024);
+        assert_eq!(parse_memory_size("512M").unwrap(), 512 * 1024 * 1024);
+        assert_eq!(parse_memory_size("512m").unwrap(), 512 * 1024 * 1024);
+        assert_eq!(parse_memory_size(" 2M ").unwrap(), 2 * 1024 * 1024);
+        assert_eq!(parse_memory_size("2G").unwrap(), 2 * 1024 * 1024 * 1024);
+        assert_eq!(parse_memory_size("2g").unwrap(), 2 * 1024 * 1024 * 1024);
+        assert_eq!(parse_memory_size("1T").unwrap(), 1024 * 1024 * 1024 * 1024);
+        assert_eq!(parse_memory_size("1t").unwrap(), 1024 * 1024 * 1024 * 1024);
+        assert_eq!(parse_memory_size("0xb0000000").unwrap(), 0xb000_0000);
+        assert_eq!(parse_memory_size("0X4").unwrap(), 4);
+        assert_eq!(parse_memory_size("0XFF").unwrap(), 255);
+    }
+
+    #[test]
+    fn parse_memory_size_rejects_unitless_decimal_and_invalid_inputs() {
+        for raw in ["4", "2048"] {
+            let err = parse_memory_size(raw).unwrap_err().to_string();
+            assert!(
+                err.contains("requires a unit suffix"),
+                "unexpected error for {raw}: {err}"
+            );
+        }
+        assert!(parse_memory_size("")
+            .unwrap_err()
+            .to_string()
+            .contains("Empty"));
+        assert!(parse_memory_size("0x").is_err());
+        // Suffix with no leading number.
+        assert!(parse_memory_size("B").is_err());
+        // Unsupported unit suffix.
+        assert!(parse_memory_size("1P")
+            .unwrap_err()
+            .to_string()
+            .contains("Unknown memory size suffix"));
+        // Fractional decimal values are not supported.
+        assert!(parse_memory_size("1.5G").is_err());
+        assert!(parse_memory_size("not-a-memory-size")
+            .unwrap_err()
+            .to_string()
+            .contains("Unknown memory size suffix"));
+        assert!(parse_memory_size("16777216T")
+            .unwrap_err()
+            .to_string()
+            .contains("Memory size overflow"));
+        assert!(parse_memory_size("18446744073709551616T").is_err());
     }
 }

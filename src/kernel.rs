@@ -5,7 +5,8 @@
  */
 use crate::{
     measure_log, measure_sha384, util::authenticode_sha384_hash, util::debug_print_log,
-    OVMF_NAMED_BLOBS_VERSION, QEMU_NO_CGS_KERNEL_PATCH_VERSION, QEMU_UNPATCHED_KERNEL_COPY_VERSION,
+    OVMF_NAMED_BLOBS_VERSION, QEMU_LOWMEM_THRESHOLD, QEMU_NO_CGS_KERNEL_PATCH_VERSION,
+    QEMU_UNPATCHED_KERNEL_COPY_VERSION,
 };
 use anyhow::{bail, Context, Result};
 use fs_err as fs;
@@ -70,8 +71,8 @@ fn patch_kernel(
             0x37ffffff
         };
 
-        let lowmem = if mem_size < 0xb0000000 {
-            0xb0000000
+        let lowmem = if mem_size < QEMU_LOWMEM_THRESHOLD {
+            QEMU_LOWMEM_THRESHOLD
         } else {
             0x80000000
         };
@@ -81,9 +82,16 @@ fn patch_kernel(
             mem_size as u32
         };
 
-        if initrd_max >= below_4g_mem_size - acpi_data_size {
-            initrd_max = below_4g_mem_size - acpi_data_size - 1;
-        }
+        // QEMU places the initrd below `below_4g_mem_size - acpi_data_size`.
+        // Use checked subtraction to avoid u32 underflow when memory <= acpi_data_size.
+        // For example, "4B" or "0x4" parses as 4 bytes.
+        let Some(max_initrd_addr) = below_4g_mem_size
+            .checked_sub(acpi_data_size)
+            .and_then(|available| available.checked_sub(1))
+        else {
+            bail!("insufficient memory ({mem_size} bytes) to load initrd");
+        };
+        initrd_max = initrd_max.min(max_initrd_addr);
         if initrd_size >= initrd_max {
             bail!("initrd is too large");
         }
@@ -99,11 +107,21 @@ fn patch_kernel(
 ///
 /// QEMU 10.0 and later expose an unpatched copy as `etc/boot/kernel`, but only OVMF versions that support named `fw_cfg` files (upstream 2025.02 and later) load that file.
 /// Older OVMF releases read the kernel from predefined `fw_cfg` entries, and QEMU releases before 10.2 patch that image for Intel TDX guests.
-fn measured_kernel_is_patched(qemu_release: (u32, u32), ovmf_version: (u16, u8)) -> bool {
+/// The OVMF version is required only for QEMU 10.0 and 10.1.
+pub fn measured_kernel_is_patched(
+    qemu_release: (u32, u32),
+    ovmf_version: Option<(u16, u8)>,
+) -> Result<bool> {
     if qemu_release < QEMU_UNPATCHED_KERNEL_COPY_VERSION {
-        return true;
+        return Ok(true);
     }
-    qemu_release < QEMU_NO_CGS_KERNEL_PATCH_VERSION && ovmf_version < OVMF_NAMED_BLOBS_VERSION
+    if qemu_release >= QEMU_NO_CGS_KERNEL_PATCH_VERSION {
+        return Ok(false);
+    }
+    let ovmf = ovmf_version.context(
+        "OVMF version required for direct boot RTMR1 measurement with QEMU 10.0 or 10.1",
+    )?;
+    Ok(ovmf < OVMF_NAMED_BLOBS_VERSION)
 }
 
 /// Measures a QEMU-patched TDX kernel image from file paths (for direct boot).
@@ -117,7 +135,7 @@ fn maybe_patch_kernel(
     ovmf_version: (u16, u8),
 ) -> Result<Vec<u8>> {
     // Leave the kernel unchanged when OVMF would measure an image without QEMU's setup-header patch.
-    if !measured_kernel_is_patched(qemu_release, ovmf_version) {
+    if !measured_kernel_is_patched(qemu_release, Some(ovmf_version))? {
         return Ok(kernel_data);
     }
 
@@ -337,7 +355,7 @@ mod tests {
 
         for (qemu_release, ovmf_version, expected_patched) in cases {
             assert_eq!(
-                measured_kernel_is_patched(qemu_release, ovmf_version),
+                measured_kernel_is_patched(qemu_release, Some(ovmf_version)).unwrap(),
                 expected_patched,
                 "unexpected patch decision for QEMU {qemu_release:?} and OVMF {ovmf_version:?}"
             );
@@ -345,7 +363,86 @@ mod tests {
     }
 
     #[test]
-    fn maybe_patch_kernel_skips_patch_for_qemu_10_and_ovmf_2025_02_and_later() {
+    fn patch_kernel_low_memory_boundary() {
+        let mut kernel = vec![0; 0x1000];
+        kernel[0x206..0x208].copy_from_slice(&0x20c_u16.to_le_bytes());
+        kernel[0x236..0x238].copy_from_slice(&0x40_u16.to_le_bytes());
+
+        for (memory_size, expected_initrd_addr) in [
+            (QEMU_LOWMEM_THRESHOLD - 1, 0xaffd_6000_u32),
+            (QEMU_LOWMEM_THRESHOLD, 0x7ffd_6000_u32),
+            (QEMU_LOWMEM_THRESHOLD + 1, 0x7ffd_6000_u32),
+        ] {
+            let patched = patch_kernel(&kernel, 0x1000, memory_size, 0x28000).unwrap();
+            let initrd_addr = u32::from_le_bytes(patched[0x218..0x21c].try_into().unwrap());
+            assert_eq!(initrd_addr, expected_initrd_addr);
+        }
+    }
+
+    #[test]
+    fn patch_kernel_small_memory_boundaries() {
+        let mut kernel = vec![0; 0x1000];
+        kernel[0x206..0x208].copy_from_slice(&0x20c_u16.to_le_bytes());
+        kernel[0x236..0x238].copy_from_slice(&0x40_u16.to_le_bytes());
+        let initrd = write_temp_initrd(&[1]);
+        let initrd_path = initrd.path().to_str().unwrap();
+
+        // QEMU's PC_FW_DATA reserves exactly 160 KiB (0x28000 bytes) at the top of low RAM: 128 KiB for ACPI tables and 32 KiB for other BIOS data.
+        let acpi_size = 0x28000_u32;
+
+        // Vary only the guest RAM size while keeping the kernel, one-byte initrd, firmware budget, and QEMU version fixed.
+        let patch_with_memory = |memory_size| {
+            maybe_patch_kernel(
+                kernel.clone(),
+                initrd_path,
+                Some(u64::from(memory_size)),
+                acpi_size,
+                (9, 2),
+                (2025, 2),
+            )
+        };
+
+        // Below 160 KiB, subtracting the firmware reservation would underflow.
+        for memory_size in [0, acpi_size - 1] {
+            let err = patch_with_memory(memory_size).unwrap_err();
+            assert!(format!("{err:#}").contains("insufficient memory"));
+        }
+
+        // At exactly 160 KiB, the reservation fits but subtracting one from zero would underflow.
+        let err = patch_with_memory(acpi_size).unwrap_err();
+        assert!(format!("{err:#}").contains("insufficient memory"));
+
+        // With one or two bytes left, the placement limit exists but the one-byte initrd is too large.
+        for memory_size in [acpi_size + 1, acpi_size + 2] {
+            let err = patch_with_memory(memory_size).unwrap_err();
+            assert!(format!("{err:#}").contains("initrd is too large"));
+        }
+
+        // With three bytes left, the one-byte initrd passes the size check and its address rounds down to zero.
+        let patched = patch_with_memory(acpi_size + 3).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(patched[0x218..0x21c].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(patched[0x21c..0x220].try_into().unwrap()),
+            1
+        );
+
+        // With more room, the initrd address rounds down to a nonzero 4 KiB boundary.
+        let patched =
+            patch_kernel(&kernel, 0x1000, (acpi_size + 0x2002).into(), acpi_size).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(patched[0x218..0x21c].try_into().unwrap()),
+            0x1000
+        );
+
+        // Without an initrd, placement is skipped even when no memory is available.
+        assert!(patch_kernel(&kernel, 0, 0, acpi_size).is_ok());
+    }
+
+    #[test]
+    fn maybe_patch_kernel_respects_ovmf_version_for_qemu_10_0() {
         let kernel = vec![1u8, 2, 3, 4];
         // The unpatched path needs neither a readable initrd nor a memory size.
         let out = maybe_patch_kernel(kernel.clone(), "/nonexistent", None, 0, (10, 0), (2025, 2))
