@@ -1,7 +1,7 @@
 # `runtime-capture/acpi_tables.bin` source of truth
 
 These bytes were extracted from a live TDX guest by running
-[`extract_config_files.py`](../../../extract_config_files.py) inside the guest
+[`extract_config_files.py`](../../../scripts/extract_config_files.py) inside the guest
 and copying out `/sys/firmware/qemu_fw_cfg/by_name/etc/acpi/tables/raw`.
 
 The presence of this `SOURCE-OF-TRUTH.md` file marks the fixture as runtime-

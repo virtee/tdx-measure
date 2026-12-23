@@ -4,7 +4,7 @@ This fixture records the ACPI and SMBIOS tables captured from a live Intel TDX g
 The captured `acpi_tables.bin` and `smbios_tables.bin`, test configuration `metadata.json`, and measurement expectations `expected.json` are committed to the repository.
 The required firmware binary, `OVMF-edk2-stable202505.fd`, is not committed and must be built locally before using the fixture.
 
-Both files were captured by running [`extract_config_files.py`](../../../extract_config_files.py) inside the guest:
+Both files were captured by running [`extract_config_files.py`](../../../scripts/extract_config_files.py) inside the guest:
 
 - `acpi_tables.bin` contains the raw QEMU `fw_cfg` ACPI tables payload copied out of `/sys/firmware/qemu_fw_cfg/by_name/etc/acpi/tables/raw`.
 - `smbios_tables.bin` contains the SMBIOS tables copied out of `/sys/firmware/dmi/tables/DMI`.
@@ -55,7 +55,7 @@ The QEMU command below therefore pins the value with `-smbios type=4,processor-i
   - The dated release identifies the image used for this capture rather than Canonical's changing `current` image.
     If that release becomes unavailable, the committed `acpi_tables.bin` and `smbios_tables.bin` remain the authoritative references for the tests.
 - Guest image preparation and creation of the cloud-init disk `user-data.img` followed the [Ubuntu Server TD guest image guide](https://ubuntu.com/server/docs/how-to/virtualisation/intel-tdx/#create-a-guest-image).
-- `vmlinuz-7.0.0-38-generic` and `initrd.img-7.0.0-38-generic` were extracted from that guest disk using `sudo python3 extract_kernel_initrd.py ubuntu-26.04-server-cloudimg-amd64.img`, following the **Ubuntu 26.04** kernel section of the root [README](../../../README.md).
+- `vmlinuz-7.0.0-38-generic` and `initrd.img-7.0.0-38-generic` were extracted from that guest disk using `sudo python3 scripts/extract_kernel_initrd.py ubuntu-26.04-server-cloudimg-amd64.img`, following the **Ubuntu 26.04** kernel section of the root [README](../../../README.md).
 
 The extractor attaches the image through NBD and mounts its partitions read-only; both extracted files come from the guest image, not the host.
 

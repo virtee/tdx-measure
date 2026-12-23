@@ -5,7 +5,7 @@ The captured `acpi_tables.bin`, test configuration `metadata.json`, and measurem
 The required firmware binary, `OVMF-edk2-stable202502.fd`, is not committed and must be built locally before using the fixture.
 
 `acpi_tables.bin` contains the raw QEMU `fw_cfg` ACPI tables payload extracted from a live Intel TDX guest.
-It was captured by running [`extract_config_files.py`](../../../extract_config_files.py) inside the guest and copying out `/sys/firmware/qemu_fw_cfg/by_name/etc/acpi/tables/raw`.
+It was captured by running [`extract_config_files.py`](../../../scripts/extract_config_files.py) inside the guest and copying out `/sys/firmware/qemu_fw_cfg/by_name/etc/acpi/tables/raw`.
 
 The presence of this `SOURCE-OF-TRUTH.md` file marks the `acpi_tables.bin` as runtime-captured: `tests/regen_fixtures.sh` will NOT overwrite `acpi_tables.bin` when refreshing the fixture.
 Instead, the script refreshes the expected MRTD and RTMR0 values in `expected.json`, which `tests/parse.rs` checks.
@@ -42,7 +42,7 @@ The ACPI table fixture was captured from an Ubuntu 26.04 Server TDX guest with 3
   - The dated release identifies the image used for this capture rather than Canonical's changing `current` image.
     If that release becomes unavailable, the committed `acpi_tables.bin` remains the authoritative ACPI reference for the tests.
 - Guest image preparation and creation of the cloud-init disk `user-data.img` followed the [Ubuntu Server TD guest image guide](https://ubuntu.com/server/docs/how-to/virtualisation/intel-tdx/#create-a-guest-image).
-- `vmlinuz-7.0.0-38-generic` and `initrd.img-7.0.0-38-generic` were extracted from that guest disk using `sudo python3 extract_kernel_initrd.py ubuntu-26.04-server-cloudimg-amd64.img`, following the **Ubuntu 26.04** kernel section of the root [README](../../../README.md).
+- `vmlinuz-7.0.0-38-generic` and `initrd.img-7.0.0-38-generic` were extracted from that guest disk using `sudo python3 scripts/extract_kernel_initrd.py ubuntu-26.04-server-cloudimg-amd64.img`, following the **Ubuntu 26.04** kernel section of the root [README](../../../README.md).
 
 The extractor attaches the image through NBD and mounts its partitions read-only; both extracted files come from the guest image, not the host.
 

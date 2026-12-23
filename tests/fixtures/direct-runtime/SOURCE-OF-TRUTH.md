@@ -38,7 +38,7 @@ Device topology, memory size, and ACPI/SMBIOS configuration do not affect RTMR2.
    - Any Ubuntu TDX guest disk image and Linux kernel whose EFI stub supports CC measurements (upstream Linux 6.9+, or an Ubuntu 24.04 `6.8.0` kernel with the backport) reproduces the same RTMR2 values; RTMR2 does not hash the kernel binary or disk contents.
    - Download Canonical's Ubuntu 24.04 Server cloud image (`ubuntu-24.04-server-cloudimg-amd64.img` from [Canonical Cloud Images](https://cloud-images.ubuntu.com/releases/noble/release/)) and prepare the TD guest disk following the [Ubuntu Server TD guest image guide](https://ubuntu.com/server/docs/how-to/virtualisation/intel-tdx/#create-a-guest-image) or Canonical's [TDX guest image instructions](https://github.com/canonical/tdx/tree/main?tab=readme-ov-file#5-create-td-image).
      You can also use the Ubuntu 26.04 cloud image workflow documented in the root [README](../../../README.md).
-   - Extract the `vmlinuz-*` kernel from the guest image using [`extract_kernel_initrd.py`](../../../extract_kernel_initrd.py) (`sudo apt install python3-apt qemu-utils` and `sudo python3 extract_kernel_initrd.py <guest-image>`).
+   - Extract the `vmlinuz-*` kernel from the guest image using [`extract_kernel_initrd.py`](../../../scripts/extract_kernel_initrd.py) (`sudo apt install python3-apt qemu-utils` and `sudo python3 scripts/extract_kernel_initrd.py <guest-image>`).
 
 3. Generate the two synthetic `-initrd` files:
 

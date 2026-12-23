@@ -8,7 +8,9 @@ Requirements:
     sudo apt install python3-apt python3-pytest
 
 Run from the repository root:
-    pytest tests/test_extract_kernel_initrd.py
+    /usr/bin/python3 -m pytest tests/python/test_extract_kernel_initrd.py
+
+Use the system interpreter: `apt_pkg` from python3-apt is not available to a pytest installed with pipx or in an isolated virtualenv.
 
 These tests are self-contained and do not require qemu-utils, root access, or a real disk image.
 NBD commands are faked or monkeypatched.
@@ -23,8 +25,11 @@ from pathlib import Path
 import pytest
 
 # Import the module under test
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
+sys.path.insert(0, str(SCRIPTS_DIR))
 import extract_kernel_initrd as eki
+
+SCRIPT = Path(eki.__file__).resolve()
 
 
 # ---------------------------------------------------------------------------
@@ -679,7 +684,7 @@ class TestMainCli:
             [
                 sys.executable,
                 "-S",
-                str(Path(__file__).resolve().parent.parent / "extract_kernel_initrd.py"),
+                str(SCRIPT),
                 "--help",
             ],
             capture_output=True,
@@ -691,7 +696,7 @@ class TestMainCli:
 
     def test_help_exits_zero(self):
         result = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve().parent.parent / "extract_kernel_initrd.py"), "--help"],
+            [sys.executable, str(SCRIPT), "--help"],
             capture_output=True,
             text=True,
         )
@@ -700,7 +705,7 @@ class TestMainCli:
 
     def test_missing_image_exits_nonzero(self, tmp_path):
         result = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve().parent.parent / "extract_kernel_initrd.py"), str(tmp_path / "nonexistent.qcow2")],
+            [sys.executable, str(SCRIPT), str(tmp_path / "nonexistent.qcow2")],
             capture_output=True,
             text=True,
         )
@@ -712,10 +717,10 @@ class TestMainCli:
         dummy_image.write_bytes(b"fake")
 
         monkeypatch.setattr(eki.os, "geteuid", lambda: 1000)
-        monkeypatch.setattr(sys, "argv", ["renamed-extractor", str(dummy_image)])
-
-        with pytest.raises(SystemExit, match="sudo python3 renamed-extractor"):
-            eki.main()
+        for invoked in ("renamed-extractor", "scripts/extract_kernel_initrd.py"):
+            monkeypatch.setattr(sys, "argv", [invoked, str(dummy_image)])
+            with pytest.raises(SystemExit, match=f"sudo python3 {invoked}"):
+                eki.main()
 
     def test_missing_qemu_nbd_exits_nonzero(self, tmp_path, monkeypatch):
         dummy_image = tmp_path / "dummy.qcow2"

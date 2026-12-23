@@ -118,6 +118,9 @@ cargo test --lib kernel::tests::direct_runtime
 ./tests/fetch_ovmf.sh
 ./tests/fetch_kernel.sh
 
+# Build the release CLI before regenerating fixtures or running tests that invoke the binary:
+cargo build --release
+
 # When the QEMU pin or a fixture's metadata.json changes (needs jq + Docker):
 ./tests/regen_fixtures.sh
 

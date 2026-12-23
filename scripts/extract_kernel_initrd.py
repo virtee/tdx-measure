@@ -392,10 +392,10 @@ def main() -> None:
 
     # Check for root privileges and required tools.
     if os.geteuid() != 0:
-        script_name = Path(sys.argv[0]).name
+        script_path = sys.argv[0] or "scripts/extract_kernel_initrd.py"
         sys.exit(
             "Error: Run this script as root because qemu-nbd and mount require it.\n"
-            f"Try: sudo python3 {script_name} ..."
+            f"Try: sudo python3 {script_path} ..."
         )
     if shutil.which("qemu-nbd") is None:
         sys.exit(

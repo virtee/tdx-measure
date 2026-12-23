@@ -1,0 +1,36 @@
+<!--
+Copyright (c) 2026 Intel Corporation
+SPDX-License-Identifier: Apache-2.0
+-->
+
+# Python tests
+
+This directory contains tests for the Python helpers in [`scripts/`](../../scripts), separate from Cargo's Rust integration tests.
+
+## Run the suite
+
+On Ubuntu, install the dependencies below and run pytest from the repository root:
+
+```bash
+sudo apt install python3-apt python3-pytest
+/usr/bin/python3 -m pytest tests/python -q
+```
+
+## Test scripts
+
+When adding a test script, add a section below with a link to the file, what it covers, any special requirements, and a command to run it on its own.
+
+### `test_extract_kernel_initrd.py`
+
+[`test_extract_kernel_initrd.py`](test_extract_kernel_initrd.py) covers the [kernel and initrd extractor](../../scripts/extract_kernel_initrd.py): Debian version ordering, kernel/initrd selection, file extraction, NBD device and mount handling, and CLI behavior.
+The tests mock disk operations and do not require QEMU, root privileges, or a real disk image.
+
+The interpreter must be able to import both `pytest` and `apt_pkg`, which the extractor imports at load time.
+Ubuntu's system Python is the simplest option with the packages above.
+A virtual environment created from the system Python with `--system-site-packages` also works, but an isolated environment does not see the system's `apt_pkg` by default.
+
+Run just this test script from the repository root:
+
+```bash
+/usr/bin/python3 -m pytest tests/python/test_extract_kernel_initrd.py -q
+```
