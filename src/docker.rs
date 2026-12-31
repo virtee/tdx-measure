@@ -7,8 +7,8 @@
 use anyhow::{bail, Context, Result};
 use log::{info, warn};
 use std::ffi::OsString;
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 pub(crate) const DOCKERFILE_QEMU: &str = include_str!("../Dockerfile.qemu");
 const CONTAINER_NAME: &str = "acpi-tables-generator";
@@ -29,7 +29,6 @@ pub struct QemuPkg<'a> {
 }
 
 /// Returns the host's `kvm` group id, if the group exists.
-/// Used to grant the container access to `/dev/kvm` and `/dev/vhost-vsock`.
 fn kvm_group_id() -> Option<String> {
     let out = Command::new("getent")
         .args(["group", "kvm"])
@@ -43,6 +42,26 @@ fn kvm_group_id() -> Option<String> {
         .lines()
         .next()
         .and_then(|line| line.split(':').nth(2).map(str::to_owned))
+}
+
+/// The groups that own `/dev/kvm` and `/dev/vhost-vsock`, so the container can open them.
+/// udev rules may assign either device to a group other than `kvm`, which is only the fallback.
+fn device_group_ids() -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut gids: Vec<String> = Vec::new();
+    for device in ["/dev/kvm", "/dev/vhost-vsock"] {
+        if let Ok(metadata) = fs_err::metadata(device) {
+            // Root's group is never handed to the container.
+            let gid = metadata.gid().to_string();
+            if metadata.gid() != 0 && !gids.contains(&gid) {
+                gids.push(gid);
+            }
+        }
+    }
+    if gids.is_empty() {
+        gids.extend(kvm_group_id());
+    }
+    gids
 }
 
 /// Determines the QEMU_SOURCE arg for the Dockerfile.
@@ -66,6 +85,23 @@ fn unique_suffix() -> String {
             .unwrap_or_default()
             .as_nanos()
     )
+}
+
+/// `docker build --progress` needs BuildKit; without buildx the legacy builder fails on the unknown flag.
+fn ensure_buildx() -> Result<()> {
+    let status = Command::new("docker")
+        .args(["buildx", "version"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("Failed to invoke `docker`")?;
+    if !status.success() {
+        bail!(
+            "docker buildx is not installed; install docker-buildx-plugin from Docker's repository, \
+             or docker-buildx on Ubuntu and Debian"
+        );
+    }
+    Ok(())
 }
 
 /// Builds the `docker build` command shared by the fetcher and full-build images.
@@ -110,6 +146,7 @@ pub(crate) fn build_docker_image(
     pkg: &QemuPkg,
     acpi_tables_name: &str,
 ) -> Result<()> {
+    ensure_buildx()?;
     info!("Building Docker image: {ACPI_TABLES_IMAGE_NAME}");
     if pkg.source.starts_with("ppa:") {
         info!("QEMU source: {} (QEMU {})", pkg.source, pkg.version);
@@ -144,6 +181,7 @@ pub(crate) fn build_docker_image(
 
 /// Builds only the fetcher stage, used to learn the concrete QEMU version without a full build.
 fn build_version_resolver_image(dockerfile_dir: &Path, pkg: &QemuPkg, tag: &str) -> Result<()> {
+    ensure_buildx()?;
     info!("Building Docker version-resolver image: {tag}");
     let mut cmd = docker_build_cmd(dockerfile_dir, pkg, pkg.version, tag, Some("fetcher"));
     let status = cmd
@@ -204,9 +242,13 @@ pub fn resolve_qemu_archive_version(pkg: &QemuPkg) -> Result<String> {
     run_version_resolver(build_ctx.path(), pkg)
 }
 
+/// A host file and the container path it is bind-mounted at read-only.
+pub(crate) type ReadOnlyMount = (PathBuf, String);
+
 pub(crate) fn run_docker_container(
     bios: &Path,
     output_dir: &Path,
+    inputs: &[ReadOnlyMount],
     qemu_args: &[OsString],
     need_kvm: bool,
     need_vhost_vsock: bool,
@@ -224,15 +266,14 @@ pub(crate) fn run_docker_container(
     cmd.stdout(std::io::stderr());
     cmd.args(["run", "--rm", "--name", CONTAINER_NAME]);
 
-    // The `kvm` group also owns `/dev/vhost-vsock` on Linux, so add it whenever either device matters.
-    if let Some(gid) = kvm_group_id() {
+    for gid in device_group_ids() {
         cmd.arg("--group-add").arg(gid);
     }
     if need_kvm {
         if !Path::new("/dev/kvm").exists() {
             bail!(
-                "accelerator requires /dev/kvm but the host has none \
-                 (use `accel: \"tcg\"` in the qemu block to skip KVM)"
+                "the Canonical direct-boot arguments use KVM, but the host has no /dev/kvm \
+                 (describe the TD in the qemu block to generate with TCG)"
             );
         }
         cmd.args(["--device", "/dev/kvm:/dev/kvm"]);
@@ -244,6 +285,10 @@ pub(crate) fn run_docker_container(
         .arg(format!("{}:{OVMF_IN_CONTAINER}:ro", bios.display()));
     cmd.arg("-v")
         .arg(format!("{}:/output", output_dir.display()));
+    for (host, container) in inputs {
+        cmd.arg("-v")
+            .arg(format!("{}:{container}:ro", host.display()));
+    }
     cmd.arg(ACPI_TABLES_IMAGE_NAME);
     cmd.args(qemu_args);
 

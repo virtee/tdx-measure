@@ -219,24 +219,72 @@ Create `metadata.json` file with the below metadata:
     With `-cpu host`, the SMBIOS processor information (type 4) contains the host CPU signature, which is measured. Extract the file on a host with the same CPU model as the target, or pin the value with QEMU's `-smbios type=4,processor-id=...` option on both.
   - `qemu` *(optional)*: Generic QEMU shape descriptor consumed by `--create-acpi-tables`.
     When present, the QEMU command is built from this block plus a minimal set of measurement-related core flags (`-smp ... -m ... -bios ... -nodefaults -vga none -nographic -no-reboot`).
-    All fields except `machine` are passed verbatim; `machine` is normalized so `smm=off` and `pic=off` are present even when omitted.
     When absent, the tool falls back to the Canonical direct-boot args (see Canonical's [`boot_direct.sh`](https://github.com/canonical/tdx/blob/a599cf54510ec81667cedfb183e4da9f96be536d/guest-tools/direct-boot/boot_direct.sh#L54-L68)).
     If your TD configuration does not match Canonical's, you need to provide the QEMU shape matching your TD configuration, otherwise the tool's `RTMR[0]` prediction will not match the value measured by a real TD.
+    The dumper is an ordinary VM in a container that bind-mounts only the BIOS and the `acpi_tables` input files, so the fields marked *(rewritten)* below are not passed through verbatim: they are substituted with self-contained equivalents, and each substitution or drop is logged as a warning.
+    The whole block is checked before the dumper image is built, so a rejected entry is reported right away.
+    This lets a block be copied verbatim from a real launch, because ACPI describes device topology rather than disk contents or backend state.
     Fields:
-    - `machine` *(required when block is present)*: value passed to `-machine`, with `smm=off` and `pic=off` appended when omitted.
+    - `machine` *(required when block is present, rewritten)*: value passed to `-machine`, e.g. `"q35,kernel_irqchip=split,memory-backend=mem0"`.
+      `confidential-guest-support=` is dropped, because the dumper does not create a TDX guest object; the object the dropped property referred to is removed from `objects` as well, so nothing is left dangling.
+      `smm=off` and `pic=off` are appended when omitted.
       When duplicates exist, QEMU last-wins semantics apply: only the final value of each flag is checked, so `smm=on,smm=off` is accepted (effective value `off`) while `smm=off,smm=on` is rejected (effective value `on`).
-      Example: `"q35,kernel_irqchip=split,memory-backend=mem0"`.
     - `cpu` *(optional, default `"host"`)*: value passed verbatim to `-cpu`.
       Use a named model with an explicit `phys-bits=N` (e.g. `"Skylake-Server,phys-bits=46"`) to make the run independent of the host CPU.
     - `accel` *(optional, default `"kvm"`)*: value passed verbatim to `-accel`.
       Use `"tcg"` to skip KVM (CI runners without `/dev/kvm`, ARM hosts via x86 emulation, …).
+      Without `/dev/kvm`, `"kvm"` falls back to TCG: `-cpu host` becomes `max`, KVM-only CPU properties are dropped and `phys-bits` is set from CPUID.
+      Without `/dev/vhost-vsock`, a `vhost-vsock-pci` device is replaced by a `qemu-xhci` controller in the same PCI slot.
+      With it, the device gets a random `guest-cid`, because the TD keeps its own CID while it runs.
+      Neither changes the ACPI tables, so they can be generated inside a TD whose kernel does not expose them.
     - `globals`: list of strings, each emitted as `-global <value>`.
-    - `objects`: list of strings, each emitted as `-object <value>`.
-    - `netdevs`: list of strings, each emitted as `-netdev <value>`.
-    - `devices`: list of strings, each emitted as `-device <value>`.
+    - `objects` *(rewritten)*: list of strings, each emitted as `-object <value>`.
+      Both the flat `key=value` syntax and the JSON syntax QEMU accepts are understood, since a `tdx-guest` needs JSON to express a nested `quote-generation-socket`.
+      In the flat syntax the type may be the leading bare token or an explicit `qom-type=`, and a repeated property takes its last value, as in QEMU.
+      The same applies to `netdevs` (`type=`) and `devices` (`driver=`).
+      A `memory-backend-file` or `memory-backend-memfd` entry becomes a plain `memory-backend-ram` with the same `id` and `size`, since `mem-path` names a host path and memfd/hugetlb support is host-specific, while only `id` and `size` shape the tables.
+      Such an entry without `id` or `size` is rejected, because neither can be inferred.
+      The entry that `machine` referred to through `confidential-guest-support=` is dropped, because removing that property leaves nothing pointing at it and it only describes a TD the dumper does not create.
+      `secret`, `secret_keyring` and `tls-creds-*` entries are dropped, because they hold host credentials, and every chardev, netdev or block backend that could reference them is collapsed as described below.
+      A `thread-context` entry is dropped too, because it pins host CPUs and its only consumer, a memory backend's `prealloc-context=`, is removed by the rewrite above.
+      An `rng-random` or `rng-egd` entry becomes `rng-builtin` with the same `id`, since it reads a host entropy device or daemon, while the referencing `virtio-rng` frontend only needs some backend.
+      Every other object type is passed through verbatim.
+    - `numas`: list of strings, each emitted as `-numa <value>`.
+      The value is any `-numa` sub-type (`node`, `dist`, `cpu`, `hmat-lb`, `hmat-cache`), e.g. `"node,nodeid=0,cpus=0-3,memdev=mem0"`.
+      A `memdev=` reference resolves against `objects` regardless of the order the two are emitted in.
+    - `acpi_tables`: list of strings, each emitted as `-acpitable <value>`.
+      This adds an extra table to the ones QEMU generates, and is distinct from the top-level `boot_config.acpi_tables`, which is a path to the dumped table blob.
+      The files named by `file=` or `data=` (a `:`-separated list) are resolved relative to `metadata.json`, like the other paths, and are mounted read-only into the container with their paths rewritten to match.
+    - `chardevs` *(rewritten)*: list of strings, each emitted as `-chardev <value>`.
+      Every entry becomes `null,id=<id>`, since no chardev backend shapes the tables, while sockets, files, ptys and fds all depend on the host, and a listening socket would block the dumper waiting for a client.
+      The `id` is preserved so a referencing device still resolves, and so is `mux=`, so a chardev shared by several frontends still realizes.
+      An entry left unreferenced by a `devices` or `netdevs` rewrite is dropped entirely.
+      An entry without `id` is rejected, because nothing else identifies it.
+    - `netdevs` *(rewritten)*: list of strings, each emitted as `-netdev <value>`.
+      Every entry becomes `user,id=<id>,restrict=on`, since no netdev backend shapes the tables, while `vhost-user`, `tap`, `vhost-vdpa`, `bridge` and client sockets all depend on the host, and even `user` can through `smb=`, `tftp=` or `hostfwd=`.
+      The `id` is preserved so a referencing `-device ...,netdev=<id>` still resolves, and `restrict=on` keeps the dumper off the network.
+      An entry without `id` is rejected, because nothing else identifies it.
+    - `blockdevs` *(rewritten)*: list of strings, each emitted as `-blockdev <value>`.
+      Every entry is collapsed to `driver=null-co,node-name=<original>`, so `node-name` is required and an entry without one is rejected.
+      QEMU separates the block backend (`-blockdev`) from the guest-visible hardware (`-device`), which binds to a backend only by `node-name`, so the dumper does not need to reproduce the original node graph; collapsing every entry also removes each host-specific property (`filename`, `aio`, `cache.*`, `locking`, `server.*`, …) without having to enumerate them.
+      An entry used as firmware storage through `-machine pflash0=`/`pflash1=` is rejected instead, because an empty backing cannot stand in for firmware; the dumper expects TDVF to come from the `bios` field.
+    - `drives` *(rewritten)*: list of strings, each emitted as `-drive <value>`.
+      `-drive` is the legacy syntax that carries backend and frontend in one string, so an entry is rewritten whenever it has any property other than the frontend ones QEMU defines for it (`id`, `if`, `bus`, `unit`, `index`, `media`, `read-only`), whether its backing is named by `file=`, by nested `file.*` options or by a `driver=` with its own options.
+      The rewrite keeps only those frontend properties and replaces the backing with `driver=null-co`, because the backend options (`format`, `aio`, `cache`, `l2-cache-size`, …) depend on the replaced driver and `null-co` rejects them.
+      An entry with only frontend properties, such as an empty CD-ROM drive, is passed through verbatim.
+      An `if=pflash` entry is rejected instead, because QEMU ignores `-bios` once pflash is configured and an empty backing cannot stand in for firmware; the dumper expects TDVF to come from the `bios` field.
+    - `devices` *(rewritten)*: list of strings, each emitted as `-device <value>`.
       **Order is part of the API contract**: QEMU's PCI auto-slot assignment iterates `-device` arguments in command-line order and picks the lowest free slot, so `devices` must be authored in the same order as the reference launch you are mirroring.
       A `slot=N` argument on a `pcie-root-port` is only a hint and shifts if the slot is already taken by an earlier auto-assigned device.
       Order within `globals` / `objects` / `netdevs` / `fw_cfg` does not influence the ACPI tables.
+      A `vhost-user-blk-pci`, `vhost-user-scsi-pci` or `vhost-user-rng-pci` frontend becomes its emulated `virtio-*` equivalent and loses its `chardev=` reference.
+      A `-transitional` or `-non-transitional` suffix is carried over to the replacement, so the guest-visible interface is unchanged.
+      The device itself is kept, so the PCI topology the tables describe is unchanged; the block frontend additionally gets a synthesized `null-co` backend, and the socket chardev it used is dropped.
+      A SCSI frontend also loses `bootindex`, `boot_tpgt` and `t10_pi`, which `virtio-scsi-pci` does not define.
+      The synthesized backend is named `acpi-<device id>` (or `acpi-virtio-disk` without an id), with a numeric suffix when a `blockdevs` node name, a `drives` id or an earlier synthesized backend already uses the name.
+      Every `virtio-net-pci` variant loses `tx_queue_size`, which QEMU caps at 256 for the `user` peer every netdev becomes; the queue size does not shape the tables.
+      A `vfio-*`, `vhost-scsi*`, `vhost-vdpa*` or other `vhost-user-*` device is rejected, because it needs host hardware or a backend process, and QEMU has no self-contained equivalent to substitute without changing the PCI topology.
+      Every other device type is passed through verbatim.
     - `fw_cfg`: list of strings, each emitted as `-fw_cfg <value>`.
     - `serial` *(optional)*: value passed to `-serial`.
       When omitted, no `-serial` flag is emitted.

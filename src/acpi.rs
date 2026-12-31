@@ -8,16 +8,25 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use log::info;
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::docker::{
-    build_docker_image, run_docker_container, QemuPkg, DOCKERFILE_QEMU, OVMF_IN_CONTAINER,
+    build_docker_image, run_docker_container, QemuPkg, ReadOnlyMount, DOCKERFILE_QEMU,
+    OVMF_IN_CONTAINER,
+};
+use crate::qemu_sanitize::{
+    adapt_to_host, join_props, sanitize_blockdevs, sanitize_chardev, sanitize_device,
+    sanitize_drive, sanitize_machine, sanitize_netdev, sanitize_object, split_props,
+    supplied_block_names, vhost_user_chardevs, Host,
 };
 use crate::util::read_file_data;
 use crate::{ImageConfig, Machine, QemuShape};
 
 const LDR_LENGTH: usize = 4096;
+/// Container directory the `-acpitable` input files are mounted under.
+const ACPITABLE_INPUTS_IN_CONTAINER: &str = "/acpitable-inputs";
 const FIXED_STRING_LEN: usize = 56;
 
 pub struct Tables {
@@ -331,39 +340,13 @@ fn find_acpi_table(tables: &[u8], signature: &str) -> Result<(u32, u32, u32)> {
     bail!("Table not found: {signature}");
 }
 
-/// Enforces Intel TDX constraints on `smm` and `pic` in a QEMU `-machine` string.
-/// Mirrors QEMU's tdx_kvm_init(): https://github.com/qemu/qemu/blob/2d3df8abca265c9bcc9e438d691d561592060998/target/i386/kvm/tdx.c#L679-L700
-/// If absent, defaults to =off; if explicitly set to =on, returns an error.
-fn sanitize_machine(machine: &str) -> Result<String> {
-    let mut out = machine.to_owned();
-    for flag in ["smm", "pic"] {
-        // Use the last occurrence - QEMU uses last-wins semantics for duplicate keys.
-        let existing = out
-            .split(',')
-            .filter_map(|part| {
-                let (k, v) = part.split_once('=')?;
-                (k == flag).then_some(v)
-            })
-            .next_back();
-        match existing {
-            Some("off") => {}
-            Some(value) => bail!("Intel TDX requires {flag}=off in the qemu.machine field of metadata.json; got {flag}={value}"),
-            None => {
-                if !out.is_empty() && !out.ends_with(',') {
-                    out.push(',');
-                }
-                out.push_str(&format!("{flag}=off"));
-            }
-        }
-    }
-    Ok(out)
-}
-
 /// Builds the QEMU command line that the patched in-container QEMU will run to dump `etc/acpi/tables`.
 /// When `qemu` is `Some(_)`, the command is built from the block plus the measurement-related core flags, a normalized `-machine` value (`smm=off` / `pic=off` added when absent, rejected when `=on`).
 /// When `qemu` is `None`, the script falls back to the Canonical direct-boot defaults so Intel's reference scenario keeps working unchanged.
 fn build_qemu_args(qemu: Option<&QemuShape>, cpus: u8, memory: &str) -> Result<Vec<OsString>> {
     let mut args: Vec<OsString> = Vec::new();
+    let mut blockdevs = Vec::new();
+    let mut removable_chardevs = HashSet::new();
     let push = |args: &mut Vec<OsString>, k: &str, v: &str| {
         args.push(k.into());
         args.push(v.into());
@@ -380,17 +363,58 @@ fn build_qemu_args(qemu: Option<&QemuShape>, cpus: u8, memory: &str) -> Result<V
             push(&mut args, "-vga", "none");
             args.push("-nographic".into());
             push(&mut args, "-bios", OVMF_IN_CONTAINER);
-            push(&mut args, "-machine", &sanitize_machine(&q.machine)?);
+            push(&mut args, "-L", "/usr/share/seabios");
+            push(&mut args, "-L", "/usr/lib/ipxe/qemu");
+
+            let (machine, cgs_id) = sanitize_machine(&q.machine)?;
+            push(&mut args, "-machine", machine.as_str());
+
             for v in &q.globals {
                 push(&mut args, "-global", v);
             }
             for v in &q.objects {
-                push(&mut args, "-object", v);
+                if let Some(obj) = sanitize_object(v, cgs_id.as_deref())? {
+                    push(&mut args, "-object", &obj);
+                }
+            }
+            for v in &q.numas {
+                push(&mut args, "-numa", v);
+            }
+            for v in &q.acpi_tables {
+                push(&mut args, "-acpitable", v);
+            }
+
+            let supplied_nodes = supplied_block_names(&q.blockdevs, &q.drives)?;
+            let mut devices: Vec<String> = Vec::new();
+            for v in &q.devices {
+                if let Some(device) =
+                    sanitize_device(v, &supplied_nodes, &mut blockdevs, &mut removable_chardevs)?
+                {
+                    devices.push(device);
+                }
+            }
+
+            vhost_user_chardevs(&q.netdevs, &mut removable_chardevs)?;
+            for v in &q.chardevs {
+                // An empty result means the chardev was released by a device rewrite and must not be emitted at all.
+                let cdev = sanitize_chardev(v, &removable_chardevs)?;
+                if !cdev.is_empty() {
+                    push(&mut args, "-chardev", &cdev);
+                }
             }
             for v in &q.netdevs {
-                push(&mut args, "-netdev", v);
+                push(&mut args, "-netdev", &sanitize_netdev(v)?);
             }
-            for v in &q.devices {
+
+            let sanitized = sanitize_blockdevs(&q.blockdevs, &q.machine)?;
+            for v in sanitized.iter().chain(&blockdevs) {
+                push(&mut args, "-blockdev", v);
+            }
+
+            for v in &q.drives {
+                push(&mut args, "-drive", &sanitize_drive(v)?);
+            }
+            for v in &devices {
                 push(&mut args, "-device", v);
             }
             for v in &q.fw_cfg {
@@ -431,6 +455,39 @@ fn format_qemu_memory_arg(raw: &str) -> Result<String> {
     let bytes = crate::parse_memory_size(raw)
         .with_context(|| format!("Invalid boot_config.memory ({raw})"))?;
     Ok(format!("{bytes}B"))
+}
+
+/// Points the files an `-acpitable` reads at the container paths they will be mounted under.
+/// Both `file=` and `data=` name host files, as a `:`-separated list, which QEMU opens inside the container.
+/// Each file is resolved like the other metadata paths and returned with its container path, for a read-only mount.
+fn stage_acpitable_inputs(
+    acpi_tables: &[String],
+    metadata_path: &Path,
+) -> Result<(Vec<String>, Vec<ReadOnlyMount>)> {
+    let mut mounts = Vec::new();
+    let mut tables = Vec::with_capacity(acpi_tables.len());
+    for spec in acpi_tables {
+        let mut props = Vec::new();
+        for prop in split_props(spec) {
+            let Some((key @ ("file" | "data"), paths)) = prop.split_once('=') else {
+                props.push(prop);
+                continue;
+            };
+            let mut staged = Vec::new();
+            for path in paths.split(':') {
+                let host = resolve_metadata_path(metadata_path, path)
+                    .canonicalize()
+                    .with_context(|| format!("-acpitable {key}= input not found: {path}"))?;
+                let name = host.file_name().and_then(OsStr::to_str).unwrap_or("table");
+                let container = format!("{ACPITABLE_INPUTS_IN_CONTAINER}/{}-{name}", mounts.len());
+                staged.push(container.clone());
+                mounts.push((host, container));
+            }
+            props.push(format!("{key}={}", staged.join(":")));
+        }
+        tables.push(join_props(props));
+    }
+    Ok((tables, mounts))
 }
 
 /// Generates ACPI tables for direct boot by building and running a
@@ -486,6 +543,36 @@ pub fn generate_acpi_tables(metadata_path: &Path, pkg: &QemuPkg) -> Result<()> {
         acpi_tables_target.display()
     );
 
+    // The QEMU arguments are validated before the image is built, so a metadata error surfaces before a multi-minute build.
+    let (qemu, acpitable_inputs) = match &boot_config.qemu {
+        Some(q) => {
+            let (acpi_tables, mounts) = stage_acpitable_inputs(&q.acpi_tables, metadata_path)?;
+            let staged = QemuShape {
+                acpi_tables,
+                ..q.clone()
+            };
+            (Some(adapt_to_host(&staged, &Host::detect())?), mounts)
+        }
+        None => (None, Vec::new()),
+    };
+    let qemu_args = build_qemu_args(qemu.as_ref(), cpus, &qemu_memory)?;
+    if let (Some(requested), Some(q)) = (&boot_config.qemu, &qemu) {
+        // The effective value is what QEMU actually receives.
+        // It determines the ACPI tables used for measurement.
+        let effective_machine = qemu_args
+            .iter()
+            .zip(qemu_args.iter().skip(1))
+            .find(|(k, _)| *k == "-machine")
+            .map(|(_, v)| v.to_string_lossy());
+        info!(
+            "QEMU config: requested_machine='{}', effective_machine='{}', cpu='{}', accel='{}'",
+            requested.machine,
+            effective_machine.as_deref().unwrap_or("?"),
+            q.cpu,
+            q.accel,
+        );
+    }
+
     // Stage the Dockerfile into a temp build context so `docker build` finds it.
     let build_ctx = tempfile::tempdir().context("Failed to create docker build context")?;
     fs_err::write(build_ctx.path().join("Dockerfile.qemu"), DOCKERFILE_QEMU)?;
@@ -496,33 +583,14 @@ pub fn generate_acpi_tables(metadata_path: &Path, pkg: &QemuPkg) -> Result<()> {
     let output_dir = tempfile::tempdir().context("Failed to create ACPI output dir")?;
     fs_err::set_permissions(output_dir.path(), std::fs::Permissions::from_mode(0o777))?;
 
-    let qemu_args = build_qemu_args(boot_config.qemu.as_ref(), cpus, &qemu_memory)?;
-    if let Some(q) = &boot_config.qemu {
-        // The effective value is what QEMU actually receives.
-        // It determines the ACPI tables used for measurement.
-        let effective_machine = qemu_args
-            .iter()
-            .zip(qemu_args.iter().skip(1))
-            .find(|(k, _)| *k == "-machine")
-            .map(|(_, v)| v.to_string_lossy());
-        info!(
-            "QEMU config: requested_machine='{}', effective_machine='{}', cpu='{}', accel='{}'",
-            q.machine,
-            effective_machine.as_deref().unwrap_or("?"),
-            q.cpu,
-            q.accel,
-        );
-    }
-    let need_kvm = boot_config
-        .qemu
-        .as_ref()
-        .map(|q| q.accel == "kvm")
-        .unwrap_or(true);
+    // The canonical direct-boot defaults always use KVM.
+    let need_kvm = qemu.as_ref().map(|q| q.accel == "kvm").unwrap_or(true);
     let need_vhost_vsock = boot_config.qemu.is_some();
 
     run_docker_container(
         &bios,
         output_dir.path(),
+        &acpitable_inputs,
         &qemu_args,
         need_kvm,
         need_vhost_vsock,
@@ -794,28 +862,50 @@ mod tests {
 
     #[test]
     fn build_qemu_args_qemu_block_passes_fields_verbatim_and_in_documented_order() {
-        let shape = QemuShape {
-            machine: "q35,kernel_irqchip=split,smm=off,pic=off".into(),
-            cpu: "Skylake-Server,phys-bits=46".into(),
-            accel: "tcg".into(),
-            globals: vec!["q35-pcihost.pci-hole64-size=4096G".into()],
-            objects: vec!["memory-backend-ram,id=mem0,size=16384M".into()],
-            netdevs: vec!["hubport,id=net0,hubid=0".into()],
-            devices: vec![
-                "e1000,netdev=net0,bus=pcie.0,addr=0x2,romfile=".into(),
-                "virtio-rng-pci".into(),
-            ],
-            fw_cfg: vec!["name=opt/ovmf/X-PciMmio64Mb,string=262144".into()],
-            serial: Some("stdio".to_string()),
-        };
-        let args = build_qemu_args(Some(&shape), 8, "16384M")
-            .unwrap()
-            .into_iter()
-            .map(|s| s.into_string().unwrap())
-            .collect::<Vec<_>>();
+        // Driven through the public metadata.json contract so JSON field-name and `#[serde(default)]` regressions are caught alongside flag-mapping and ordering regressions.
+        // Every backend here is already container-safe, so each value must survive verbatim.
+        let config: ImageConfig = serde_json::from_str(
+            r#"{
+            "boot_config": {
+                "cpus": 8,
+                "memory": "16384M",
+                "bios": "OVMF.fd",
+                "acpi_tables": "tables.bin",
+                "qemu": {
+                    "machine": "q35,kernel_irqchip=split,smm=off,pic=off",
+                    "cpu": "Skylake-Server,phys-bits=46",
+                    "accel": "tcg",
+                    "globals": ["q35-pcihost.pci-hole64-size=4096G"],
+                    "objects": ["memory-backend-ram,id=mem0,size=16384M"],
+                    "numas": ["node,nodeid=0,cpus=0-3"],
+                    "acpi_tables": ["sig=SSDT,data=foo"],
+                    "chardevs": ["null,id=char0"],
+                    "netdevs": ["hubport,id=net0,hubid=0"],
+                    "blockdevs": ["node-name=root,driver=null-co,size=1G"],
+                    "drives": ["driver=null-co,if=none,id=drive0"],
+                    "devices": [
+                        "e1000,netdev=net0,bus=pcie.0,addr=0x2,romfile=",
+                        "virtio-rng-pci"
+                    ],
+                    "fw_cfg": ["name=opt/ovmf/X-PciMmio64Mb,string=262144"],
+                    "serial": "stdio"
+                }
+            }
+        }"#,
+        )
+        .unwrap();
+        let boot_config = config.boot_config.unwrap();
+        let args = build_qemu_args(
+            boot_config.qemu.as_ref(),
+            boot_config.cpus.unwrap(),
+            boot_config.memory.as_deref().unwrap(),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.into_string().unwrap())
+        .collect::<Vec<_>>();
 
-        // Core seven flags first (in a documented order), then -machine, then
-        // user-supplied lists in -global / -object / -netdev / -device / -fw_cfg order.
+        // Core flags first, then -machine, then the user lists in emission order: -global / -object / -numa / -acpitable / -chardev / -netdev / -blockdev / -drive / -device / -fw_cfg / -serial.
         assert_eq!(
             args,
             vec![
@@ -834,14 +924,29 @@ mod tests {
                 "-nographic",
                 "-bios",
                 OVMF_IN_CONTAINER,
+                "-L",
+                "/usr/share/seabios",
+                "-L",
+                "/usr/lib/ipxe/qemu",
                 "-machine",
                 "q35,kernel_irqchip=split,smm=off,pic=off",
                 "-global",
                 "q35-pcihost.pci-hole64-size=4096G",
                 "-object",
                 "memory-backend-ram,id=mem0,size=16384M",
+                "-numa",
+                "node,nodeid=0,cpus=0-3",
+                "-acpitable",
+                "sig=SSDT,data=foo",
+                "-chardev",
+                "null,id=char0",
+                // Every netdev collapses to a restricted user one, since no backend shapes the tables.
                 "-netdev",
-                "hubport,id=net0,hubid=0",
+                "user,id=net0,restrict=on",
+                "-blockdev",
+                "driver=null-co,node-name=root",
+                "-drive",
+                "driver=null-co,if=none,id=drive0",
                 "-device",
                 "e1000,netdev=net0,bus=pcie.0,addr=0x2,romfile=",
                 "-device",
@@ -862,6 +967,11 @@ mod tests {
             accel: "kvm".into(),
             globals: vec![],
             objects: vec![],
+            numas: vec![],
+            acpi_tables: vec![],
+            chardevs: vec![],
+            blockdevs: vec![],
+            drives: vec![],
             netdevs: vec![],
             devices: vec![],
             fw_cfg: vec![],
@@ -894,6 +1004,11 @@ mod tests {
             accel: "kvm".into(),
             globals: vec![],
             objects: vec![],
+            numas: vec![],
+            acpi_tables: vec![],
+            chardevs: vec![],
+            blockdevs: vec![],
+            drives: vec![],
             netdevs: vec![],
             devices: vec![],
             fw_cfg: vec![],
@@ -931,6 +1046,11 @@ mod tests {
                 accel: "kvm".into(),
                 globals: vec![],
                 objects: vec![],
+                numas: vec![],
+                acpi_tables: vec![],
+                chardevs: vec![],
+                blockdevs: vec![],
+                drives: vec![],
                 netdevs: vec![],
                 devices: vec![],
                 fw_cfg: vec![],
@@ -953,6 +1073,11 @@ mod tests {
                 accel: "kvm".into(),
                 globals: vec![],
                 objects: vec![],
+                numas: vec![],
+                acpi_tables: vec![],
+                chardevs: vec![],
+                blockdevs: vec![],
+                drives: vec![],
                 netdevs: vec![],
                 devices: vec![],
                 fw_cfg: vec![],
@@ -974,6 +1099,11 @@ mod tests {
             accel: "kvm".into(),
             globals: vec![],
             objects: vec![],
+            numas: vec![],
+            acpi_tables: vec![],
+            chardevs: vec![],
+            blockdevs: vec![],
+            drives: vec![],
             netdevs: vec![],
             devices: vec![],
             fw_cfg: vec![],
@@ -1001,6 +1131,11 @@ mod tests {
             accel: "kvm".into(),
             globals: vec![],
             objects: vec![],
+            numas: vec![],
+            acpi_tables: vec![],
+            chardevs: vec![],
+            blockdevs: vec![],
+            drives: vec![],
             netdevs: vec![],
             devices: vec![],
             fw_cfg: vec![],
@@ -1042,6 +1177,11 @@ mod tests {
             accel: "kvm".into(),
             globals: vec![],
             objects: vec![],
+            numas: vec![],
+            acpi_tables: vec![],
+            chardevs: vec![],
+            blockdevs: vec![],
+            drives: vec![],
             netdevs: vec![],
             devices: vec![],
             fw_cfg: vec![],
@@ -1062,5 +1202,341 @@ mod tests {
         assert_eq!(format_qemu_memory_arg("1024B").unwrap(), "1024B");
         assert!(format_qemu_memory_arg("2048").is_err());
         assert!(format_qemu_memory_arg("").is_err());
+    }
+
+    #[test]
+    fn build_qemu_args_rewrites_host_backends_and_keeps_frontend_order() {
+        // End-to-end lock-in of the container-safety rewrites, driven through the public metadata.json contract.
+        // A production-style shape with a host `vhost-user` netdev + `socket` chardev, plus a container-safe drive/blockdev the user authored themselves.
+        let config: ImageConfig = serde_json::from_str(
+            r#"{
+            "boot_config": {
+                "cpus": 4,
+                "memory": "8G",
+                "bios": "OVMF.fd",
+                "acpi_tables": "tables.bin",
+                "qemu": {
+                    "machine": "q35",
+                    "cpu": "host",
+                    "accel": "kvm",
+                    "objects": ["memory-backend-ram,id=mem0,size=8G"],
+                    "numas": [
+                        "node,nodeid=0,cpus=0-1",
+                        "node,nodeid=1,cpus=2-3"
+                    ],
+                    "acpi_tables": ["sig=SSDT,data=foo"],
+                    "chardevs": ["socket,id=char0,path=/tmp/qemu.sock,server=on,wait=off"],
+                    "netdevs": ["vhost-user,chardev=char0,id=net0"],
+                    "blockdevs": ["node-name=root,driver=null-co,size=1G"],
+                    "drives": ["driver=null-co,if=none,id=drive0"],
+                    "devices": [
+                        "virtio-net-pci,netdev=net0",
+                        "virtio-blk,drive=drive0"
+                    ]
+                }
+            }
+        }"#,
+        )
+        .unwrap();
+        let boot_config = config.boot_config.unwrap();
+        let args = build_qemu_args(
+            boot_config.qemu.as_ref(),
+            boot_config.cpus.unwrap(),
+            boot_config.memory.as_deref().unwrap(),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.into_string().unwrap())
+        .collect::<Vec<_>>();
+
+        assert_eq!(
+            args,
+            vec![
+                "-accel",
+                "kvm",
+                "-m",
+                "8G",
+                "-smp",
+                "4,maxcpus=4",
+                "-cpu",
+                "host",
+                "-no-reboot",
+                "-nodefaults",
+                "-vga",
+                "none",
+                "-nographic",
+                "-bios",
+                OVMF_IN_CONTAINER,
+                "-L",
+                "/usr/share/seabios",
+                "-L",
+                "/usr/lib/ipxe/qemu",
+                // `q35` gains `smm=off` (no confidential-guest-support in the dumper).
+                "-machine",
+                "q35,smm=off,pic=off",
+                "-object",
+                "memory-backend-ram,id=mem0,size=8G",
+                "-numa",
+                "node,nodeid=0,cpus=0-1",
+                "-numa",
+                "node,nodeid=1,cpus=2-3",
+                "-acpitable",
+                "sig=SSDT,data=foo",
+                // The host `socket` chardev is dropped entirely: only the netdev referenced it, and the netdev is now a self-contained `user`. vhost-user netdev dropped, replaced by self-contained SLIRP so the referencing `virtio-net-pci,netdev=net0` still resolves.
+                "-netdev",
+                "user,id=net0,restrict=on",
+                "-blockdev",
+                "driver=null-co,node-name=root",
+                "-drive",
+                "driver=null-co,if=none,id=drive0",
+                "-device",
+                "virtio-net-pci,netdev=net0",
+                "-device",
+                "virtio-blk,drive=drive0",
+            ]
+        );
+    }
+
+    #[test]
+    fn stage_acpitable_inputs_mounts_every_table_file_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["ssdt.aml", "a.dat", "b.dat"] {
+            fs_err::write(dir.path().join(name), b"x").unwrap();
+        }
+        let metadata = dir.path().join("metadata.json");
+
+        let (tables, mounts) = stage_acpitable_inputs(
+            &[
+                "sig=SSDT,file=ssdt.aml".to_string(),
+                "sig=OEM1,oem_id=X,data=a.dat:b.dat".to_string(),
+                "sig=OEM2,rev=1".to_string(),
+            ],
+            &metadata,
+        )
+        .unwrap();
+
+        // Both `file=` and `data=` name host files, so every path in either list is rewritten to its mount point.
+        assert_eq!(
+            tables,
+            vec![
+                "sig=SSDT,file=/acpitable-inputs/0-ssdt.aml",
+                "sig=OEM1,oem_id=X,data=/acpitable-inputs/1-a.dat:/acpitable-inputs/2-b.dat",
+                "sig=OEM2,rev=1",
+            ]
+        );
+        let host = |name: &str| dir.path().canonicalize().unwrap().join(name);
+        assert_eq!(
+            mounts,
+            vec![
+                (host("ssdt.aml"), "/acpitable-inputs/0-ssdt.aml".to_string()),
+                (host("a.dat"), "/acpitable-inputs/1-a.dat".to_string()),
+                (host("b.dat"), "/acpitable-inputs/2-b.dat".to_string()),
+            ]
+        );
+
+        // A missing table file is reported here, not by QEMU inside the container.
+        let err = stage_acpitable_inputs(&["file=missing.aml".to_string()], &metadata)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing.aml"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn build_qemu_args_substitutes_host_image_backends_for_container_safe_ones() {
+        // Regression cover for the reported failure mode: a metadata block copied verbatim from a real launch references host images, which the dumper container cannot open ("Could not open '...': No such file or directory").
+        // Topology must survive; only the backings are swapped.
+        let config: ImageConfig = serde_json::from_str(
+            r#"{
+            "boot_config": {
+                "cpus": 4,
+                "memory": "16G",
+                "bios": "OVMF.fd",
+                "acpi_tables": "tables.bin",
+                "qemu": {
+                    "machine": "q35,kernel_irqchip=split,memory-backend=mem0",
+                    "cpu": "host",
+                    "accel": "kvm",
+                    "objects": ["memory-backend-ram,id=mem0,size=16G"],
+                    "chardevs": ["socket,id=mon0,path=/var/run/qemu/mon.sock,server=on,wait=off"],
+                    "blockdevs": [
+                        "node-name=f0,driver=file,filename=cloudimg.qcow2",
+                        "node-name=root,driver=qcow2,file=f0"
+                    ],
+                    "drives": [
+                        "file=resolute-server-cloudimg-amd64.img,if=none,id=virtio-disk0",
+                        "file=user-data.img,if=none,id=cloud-init,format=raw"
+                    ],
+                    "devices": [
+                        "virtio-blk-pci,drive=virtio-disk0",
+                        "virtio-blk-pci,drive=cloud-init"
+                    ]
+                }
+            }
+        }"#,
+        )
+        .unwrap();
+        let boot_config = config.boot_config.unwrap();
+        let args = build_qemu_args(
+            boot_config.qemu.as_ref(),
+            boot_config.cpus.unwrap(),
+            boot_config.memory.as_deref().unwrap(),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.into_string().unwrap())
+        .collect::<Vec<_>>();
+        let tail: Vec<&str> = args
+            .iter()
+            .skip_while(|a| *a != "-chardev")
+            .map(String::as_str)
+            .collect();
+
+        assert_eq!(
+            tail,
+            vec![
+                // The host monitor socket is kept, because a chardev id may still be referenced by a device, but its host `path=` is swapped for a null backend that always opens inside the container.
+                "-chardev",
+                "null,id=mon0",
+                // The whole node graph collapses: each node keeps only its `node-name`, which is all a `-device ...,drive=` reference resolves against.
+                "-blockdev",
+                "driver=null-co,node-name=f0",
+                "-blockdev",
+                "driver=null-co,node-name=root",
+                // `if=`/`id=` survive so the referencing devices still resolve; `format=raw` must be dropped, since QEMU rejects it next to an explicit `driver=`.
+                "-drive",
+                "driver=null-co,if=none,id=virtio-disk0",
+                "-drive",
+                "driver=null-co,if=none,id=cloud-init",
+                "-device",
+                "virtio-blk-pci,drive=virtio-disk0",
+                "-device",
+                "virtio-blk-pci,drive=cloud-init",
+            ]
+        );
+    }
+
+    #[test]
+    fn qemu_block_rejects_missing_machine_and_defaults_the_rest() {
+        // `machine` is the only required field, so a block without it must be rejected rather than silently dumping tables for a default machine type that does not match the measured guest.
+        let err = serde_json::from_str::<ImageConfig>(
+            r#"{
+            "boot_config": {
+                "cpus": 1,
+                "memory": "1G",
+                "bios": "OVMF.fd",
+                "acpi_tables": "tables.bin",
+                "qemu": { "cpu": "host" }
+            }
+        }"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("machine"), "unexpected error: {err}");
+
+        // Every other field defaults, and the documented defaults for `cpu` and `accel` are what a TDX host would use.
+        let config: ImageConfig = serde_json::from_str(
+            r#"{
+            "boot_config": {
+                "cpus": 1,
+                "memory": "1G",
+                "bios": "OVMF.fd",
+                "acpi_tables": "tables.bin",
+                "qemu": { "machine": "q35" }
+            }
+        }"#,
+        )
+        .unwrap();
+        let qemu = config.boot_config.unwrap().qemu.unwrap();
+        assert_eq!(qemu.cpu, "host");
+        assert_eq!(qemu.accel, "kvm");
+        assert_eq!(qemu.serial, None);
+        assert!(qemu.devices.is_empty());
+    }
+
+    #[test]
+    fn build_qemu_args_sanitizes_a_libvirt_shape_written_in_json() {
+        // libvirt writes every QAPI-fied option as JSON, so a block transcribed from a libvirt-managed TD arrives in that syntax throughout.
+        // Reading only the flat form made `-netdev`/`-blockdev` fail outright on their "missing" id/node-name, and let a `vhost-user-blk-pci` reach the container untouched, where QEMU then died on a vhost-user socket that exists only on the real host.
+        let config: ImageConfig = serde_json::from_str(
+            r#"{
+            "boot_config": {
+                "cpus": 4,
+                "memory": "8G",
+                "bios": "OVMF.fd",
+                "acpi_tables": "tables.bin",
+                "qemu": {
+                    "machine": "pc-q35-8.1,confidential-guest-support=lsec0,hpet=off",
+                    "objects": [
+                        "{\"qom-type\":\"memory-backend-file\",\"id\":\"ram-node0\",\"mem-path\":\"/dev/hugepages\",\"size\":8589934592}",
+                        "{\"qom-type\":\"tdx-guest\",\"id\":\"lsec0\"}"
+                    ],
+                    "chardevs": [
+                        "socket,id=charnet0,path=/var/run/ovs/vhu0,server=on",
+                        "socket,id=chr-vu-disk0,path=/var/tmp/vhost0"
+                    ],
+                    "netdevs": ["{\"type\":\"vhost-user\",\"chardev\":\"charnet0\",\"queues\":16,\"id\":\"hostnet0\"}"],
+                    "blockdevs": ["{\"driver\":\"file\",\"filename\":\"/g.qcow2\",\"node-name\":\"n1\"}"],
+                    "devices": [
+                        "{\"driver\":\"vhost-user-blk-pci\",\"chardev\":\"chr-vu-disk0\",\"id\":\"disk0\",\"bus\":\"pci.4\",\"addr\":\"0x1\"}",
+                        "{\"driver\":\"virtio-net-pci\",\"netdev\":\"hostnet0\",\"id\":\"net0\",\"mac\":\"00:16:3e:56:bc:a0\",\"tx_queue_size\":1024}"
+                    ]
+                }
+            }
+        }"#,
+        )
+        .unwrap();
+        let boot_config = config.boot_config.unwrap();
+        let args = build_qemu_args(
+            boot_config.qemu.as_ref(),
+            boot_config.cpus.unwrap(),
+            boot_config.memory.as_deref().unwrap(),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.into_string().unwrap())
+        .collect::<Vec<_>>();
+
+        assert_eq!(
+            args,
+            vec![
+                "-accel",
+                "kvm",
+                "-m",
+                "8G",
+                "-smp",
+                "4,maxcpus=4",
+                "-cpu",
+                "host",
+                "-no-reboot",
+                "-nodefaults",
+                "-vga",
+                "none",
+                "-nographic",
+                "-bios",
+                OVMF_IN_CONTAINER,
+                "-L",
+                "/usr/share/seabios",
+                "-L",
+                "/usr/lib/ipxe/qemu",
+                "-machine",
+                "pc-q35-8.1,hpet=off,smm=off,pic=off",
+                // The JSON `memory-backend-file` loses its host `mem-path`, and the `tdx-guest` object goes with the `confidential-guest-support=` that referenced it.
+                "-object",
+                "memory-backend-ram,id=ram-node0,size=8589934592",
+                // Both host socket chardevs were released by the rewrites below, so neither is emitted at all.
+                "-netdev",
+                "user,id=hostnet0,restrict=on",
+                "-blockdev",
+                "driver=null-co,node-name=n1",
+                "-blockdev",
+                "driver=null-co,node-name=acpi-disk0",
+                // A rewritten device stays in the syntax it arrived in, keeping the PCI slot that decides the ACPI topology.
+                "-device",
+                r#"{"addr":"0x1","bus":"pci.4","drive":"acpi-disk0","driver":"virtio-blk-pci","id":"disk0"}"#,
+                // The NIC loses only the tx_queue_size its rewritten `user` peer would reject.
+                "-device",
+                r#"{"driver":"virtio-net-pci","id":"net0","mac":"00:16:3e:56:bc:a0","netdev":"hostnet0"}"#,
+            ]
+        );
     }
 }

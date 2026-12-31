@@ -83,6 +83,7 @@ fn archive_lookup_keeps_docker_diagnostics_on_stderr() {
         &docker,
         r#"#!/bin/sh
 case "$1" in
+    buildx) exit 0 ;;
     build) echo 'Building resolver' ;;
     run) echo '10.2' ;;
     rmi) echo 'Untagged resolver' ;;
