@@ -29,7 +29,6 @@ pub struct QemuPkg<'a> {
 }
 
 /// Returns the host's `kvm` group id, if the group exists.
-/// Used to grant the container access to `/dev/kvm` and `/dev/vhost-vsock`.
 fn kvm_group_id() -> Option<String> {
     let out = Command::new("getent")
         .args(["group", "kvm"])
@@ -43,6 +42,26 @@ fn kvm_group_id() -> Option<String> {
         .lines()
         .next()
         .and_then(|line| line.split(':').nth(2).map(str::to_owned))
+}
+
+/// The groups that own `/dev/kvm` and `/dev/vhost-vsock`, so the container can open them.
+/// udev rules may assign either device to a group other than `kvm`, which is only the fallback.
+fn device_group_ids() -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut gids: Vec<String> = Vec::new();
+    for device in ["/dev/kvm", "/dev/vhost-vsock"] {
+        if let Ok(metadata) = fs_err::metadata(device) {
+            // Root's group is never handed to the container.
+            let gid = metadata.gid().to_string();
+            if metadata.gid() != 0 && !gids.contains(&gid) {
+                gids.push(gid);
+            }
+        }
+    }
+    if gids.is_empty() {
+        gids.extend(kvm_group_id());
+    }
+    gids
 }
 
 /// Determines the QEMU_SOURCE arg for the Dockerfile.
@@ -228,8 +247,7 @@ pub(crate) fn run_docker_container(
     cmd.stdout(std::io::stderr());
     cmd.args(["run", "--rm", "--name", CONTAINER_NAME]);
 
-    // The `kvm` group also owns `/dev/vhost-vsock` on Linux, so add it whenever either device matters.
-    if let Some(gid) = kvm_group_id() {
+    for gid in device_group_ids() {
         cmd.arg("--group-add").arg(gid);
     }
     if need_kvm {
