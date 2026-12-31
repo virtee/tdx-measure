@@ -45,3 +45,13 @@ Run just this test script from the repository root:
 ```bash
 /usr/bin/python3 -m pytest tests/python/test_extract_config_files.py -q
 ```
+
+[`qemu_to_metadata.py`](../../scripts/qemu_to_metadata.py), the QEMU command-line to `metadata.json` converter, is standard library only too, so CI runs its tests on 3.10 as well.
+Its golden test reads `tests/fixtures/runtime-capture/metadata.json`, which keeps the converter honest against a shape that a real TD produced:
+
+```bash
+python3 -m pytest tests/python/test_qemu_to_metadata.py -q
+```
+
+The Rust side of that contract is [`tests/qemu_to_metadata.rs`](../qemu_to_metadata.rs), part of `cargo test`.
+It runs the converter with `python3` and feeds its output back through `ImageConfig`, so it fails if the converter and `QemuShape` disagree on a key.

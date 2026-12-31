@@ -343,6 +343,46 @@ The following examples illustrate the common invocation patterns:
 --qemu-source main --qemu-base-image 'ubuntu:26.04@sha256:...' --create-acpi-tables
 ```
 
+#### Generating metadata from a QEMU command line
+
+Use [`qemu_to_metadata.py`](scripts/qemu_to_metadata.py) to generate a `metadata.json`
+from a running QEMU process or a saved QEMU launch command.
+
+For a VM running on this machine:
+
+```bash
+./scripts/qemu_to_metadata.py --pid 12345 -o metadata.json
+```
+
+For a VM running on another host:
+
+```bash
+ssh tdx-host cat /proc/12345/cmdline | ./scripts/qemu_to_metadata.py --stdin -o metadata.json
+```
+
+For a saved command line or launch script:
+
+```bash
+./scripts/qemu_to_metadata.py -f launch-td.sh -o metadata.json
+```
+
+A `/proc/<pid>/cmdline` capture is preferred because the kernel has already
+separated its arguments. Shell command files are also supported, but quoting,
+variables, and unquoted spaces may prevent exact reconstruction.
+
+Review all warnings after conversion. Fields that cannot be read from the QEMU
+command are left out of `metadata.json` and reported as warnings. `rsdp` and
+`table_loader` are then derived from `acpi_tables`. Add the other reported
+fields (for example `smbios` for OVMF 2025.05 and later, or the indirect-boot
+files dumped from the TD) before measurement. Use `--strict` to fail when the
+command contains unsupported options, such as an explicit `-smp` CPU topology
+or a non-disk device that boots ahead of the disk.
+
+For an indirect boot, the converter takes `indirect.qcow2` from the disk
+device with the lowest `bootindex`. Without a `bootindex`, it uses an image only
+when exactly one is qcow2 (a `.qcow2` file, `format=qcow2`, or a qcow2
+`-blockdev`), so a raw cloud-init seed is never taken for the guest image.
+
 ### Indirect Boot
 
 > **Supported distributions:** Ubuntu 24.04
