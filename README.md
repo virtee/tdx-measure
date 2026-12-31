@@ -315,6 +315,7 @@ This requires a working `docker` (with buildx) and, when `accel: "kvm"` is in ef
 
 The generated ACPI tables depend only on the official QEMU release (`--qemu-version`) and the `qemu` shape in the metadata.
 The tool downloads `qemu-<version>.tar.xz` from [download.qemu.org](https://download.qemu.org), verifies its signature against the QEMU release signing key pinned in [`qemu-release-key.asc`](qemu-release-key.asc), and builds it in a single pinned build image, so no distribution package or archive is involved.
+QEMU 8.x releases are built with Intel's TDX edge-trigger ACPI patch, which the QEMU 8.x builds on TDX hosts carry, so their interrupts are reported as in a TD.
 Distribution package versions such as `1:10.2.1+ds-1ubuntu4` are rejected; pass the upstream release they are based on (`10.2.1`).
 Distribution patches that change ACPI generation are therefore not modeled.
 

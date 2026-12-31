@@ -63,6 +63,17 @@ RUN perl -i -0pe 's/(acpi_build_update\(void \*build_opaque\)[\s\S]*?acpi_build\
     perl -i -pe 's/x86ms->eoi_intercept_unsupported;/1;/g' "$acpi_build_c" "$acpi_common_c" && \
     perl -i -pe "s/^(\s*)(subdir\('pc-bios'\)|subdir\('tests'\))/\$1# \$2/g" "$meson_build"
 
+# TDX hosts on QEMU 8.x run builds with Intel's "forcibly report edge trigger in acpi tables" patch, which the releases lack.
+# Later releases gate the same behaviour on eoi_intercept_unsupported, forced on above.
+# The DSDT interrupt links become edge-triggered, and the MADT overrides IRQ 0-15 and the second IOAPIC's as edge, active-high.
+# The build fails if the source no longer matches, rather than emitting level-triggered tables.
+RUN if [ "${QEMU_VERSION%%.*}" = 8 ]; then \
+        perl -i -pe 's/aml_interrupt\(AML_CONSUMER, AML_LEVEL/aml_interrupt(AML_CONSUMER, AML_EDGE/' "$acpi_build_c" && \
+        perl -i -0pe 's{    if \(x86ms->apic_xrupt_override\) \{\n.*?\n    \}\n\n    for \(i = 1; i < 16; i\+\+\) \{.*?\n    \}\n}{    if (x86ms->apic_xrupt_override) {\n        build_xrupt_override(table_data, 0, 2, 1 | (1 << 2));\n    }\n    for (i = x86ms->apic_xrupt_override ? 1 : 0; i < 16; i++) {\n        build_xrupt_override(table_data, i, i, 1 | (1 << 2));\n    }\n    if (x86ms->ioapic2) {\n        for (i = 0; i < 16; i++) {\n            build_xrupt_override(table_data, IO_APIC_SECONDARY_IRQBASE + i,\n                                 IO_APIC_SECONDARY_IRQBASE + i, 1 | (1 << 2));\n        }\n    }\n}s' "$acpi_common_c" && \
+        ! grep -q "AML_CONSUMER, AML_LEVEL" "$acpi_build_c" && \
+        grep -q "IO_APIC_SECONDARY_IRQBASE + i, 1 | (1 << 2)" "$acpi_common_c"; \
+    fi
+
 # Configure QEMU with minimal features to reduce build time and image size - only KVM acceleration is needed for ACPI table generation
 RUN ./configure \
     --disable-bsd-user \
