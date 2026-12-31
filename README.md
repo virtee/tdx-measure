@@ -235,6 +235,7 @@ Create `metadata.json` file with the below metadata:
       Use `"tcg"` to skip KVM (CI runners without `/dev/kvm`, ARM hosts via x86 emulation, …).
       Without `/dev/kvm`, `"kvm"` falls back to TCG: `-cpu host` becomes `max`, KVM-only CPU properties are dropped and `phys-bits` is set from CPUID.
       Without `/dev/vhost-vsock`, a `vhost-vsock-pci` device is replaced by a `qemu-xhci` controller in the same PCI slot.
+      With it, the device gets a random `guest-cid`, because the TD keeps its own CID while it runs.
       Neither changes the ACPI tables, so they can be generated inside a TD whose kernel does not expose them.
     - `globals`: list of strings, each emitted as `-global <value>`.
     - `objects` *(rewritten)*: list of strings, each emitted as `-object <value>`.

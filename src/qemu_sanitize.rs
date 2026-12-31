@@ -675,12 +675,15 @@ pub(crate) fn adapt_to_host(qemu: &QemuShape, host: &Host) -> Result<QemuShape> 
         adapted.accel = "tcg".to_string();
         adapted.cpu = cpu;
     }
-    if !host.vhost_vsock {
-        for device in &mut adapted.devices {
-            let ty = spec_head_type(device, DEVICE_TYPE_KEY)?;
-            if split_virtio_variant(&ty).0 != "vhost-vsock-pci" {
-                continue;
-            }
+    for device in &mut adapted.devices {
+        let ty = spec_head_type(device, DEVICE_TYPE_KEY)?;
+        if split_virtio_variant(&ty).0 != "vhost-vsock-pci" {
+            continue;
+        }
+        if host.vhost_vsock {
+            // A CID is unique per host, so the TD's own is taken whenever that TD is running.
+            *device = set_guest_cid(device, random_guest_cid())?;
+        } else {
             let placeholder = slot_placeholder(device)?;
             warn!(
                 "/dev/vhost-vsock not found: replacing {device:?} with {placeholder:?}, which occupies the same PCI slot"
@@ -752,6 +755,29 @@ fn slot_placeholder(device: &str) -> Result<String> {
     Ok(placeholder)
 }
 
+/// A random CID in the range open to guests; 0-2 and 0xFFFF_FFFF are reserved.
+fn random_guest_cid() -> u32 {
+    use std::hash::{BuildHasher, RandomState};
+    let random = RandomState::new().hash_one(std::process::id());
+    3 + (random % u64::from(u32::MAX - 4)) as u32
+}
+
+/// Replaces the `guest-cid` of a device that has one; QEMU takes it as a number in the JSON syntax.
+fn set_guest_cid(device: &str, cid: u32) -> Result<String> {
+    if spec_prop(device, "guest-cid")?.is_none() {
+        return Ok(device.to_string());
+    }
+    if !is_json_spec(device) {
+        return Ok(format!(
+            "{},guest-cid={cid}",
+            spec_remove_prop(device, "guest-cid")?
+        ));
+    }
+    let mut props = json_props(device)?;
+    props.insert("guest-cid".to_string(), Value::from(cid));
+    Ok(dump_json_props(props))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -821,7 +847,20 @@ mod tests {
             (adapted.accel.as_str(), adapted.cpu.as_str()),
             ("kvm", "host")
         );
-        assert_eq!(adapted.devices, qemu.devices);
+        assert_eq!(adapted.devices[0], qemu.devices[0]);
+        for (device, cid) in [(&adapted.devices[1], "3"), (&adapted.devices[2], "4")] {
+            let random: u32 = spec_prop(device, "guest-cid")
+                .unwrap()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!((3..u32::MAX).contains(&random), "{random}");
+            assert_ne!(random.to_string(), cid);
+        }
+        assert!(adapted.devices[1].contains("id=vsock0,bus=pcie.0,addr=0x5"));
+        assert!(
+            adapted.devices[2].starts_with('{') && !adapted.devices[2].contains(r#""guest-cid":""#)
+        );
     }
 
     #[test]
