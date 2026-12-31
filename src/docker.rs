@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use log::{info, warn};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 pub(crate) const DOCKERFILE_QEMU: &str = include_str!("../Dockerfile.qemu");
 const CONTAINER_NAME: &str = "acpi-tables-generator";
@@ -87,6 +87,23 @@ fn unique_suffix() -> String {
     )
 }
 
+/// `docker build --progress` needs BuildKit; without buildx the legacy builder fails on the unknown flag.
+fn ensure_buildx() -> Result<()> {
+    let status = Command::new("docker")
+        .args(["buildx", "version"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("Failed to invoke `docker`")?;
+    if !status.success() {
+        bail!(
+            "docker buildx is not installed; install docker-buildx-plugin from Docker's repository, \
+             or docker-buildx on Ubuntu and Debian"
+        );
+    }
+    Ok(())
+}
+
 /// Builds the `docker build` command shared by the fetcher and full-build images.
 /// `qemu_version` is passed explicitly so a caller can pin a version resolved by an earlier fetcher run.
 /// An empty `qemu_version` means "latest in the archive", so a unique `QEMU_FETCH_NONCE` is passed to stop Docker from reusing a cached fetch of an older tip.
@@ -129,6 +146,7 @@ pub(crate) fn build_docker_image(
     pkg: &QemuPkg,
     acpi_tables_name: &str,
 ) -> Result<()> {
+    ensure_buildx()?;
     info!("Building Docker image: {ACPI_TABLES_IMAGE_NAME}");
     if pkg.source.starts_with("ppa:") {
         info!("QEMU source: {} (QEMU {})", pkg.source, pkg.version);
@@ -163,6 +181,7 @@ pub(crate) fn build_docker_image(
 
 /// Builds only the fetcher stage, used to learn the concrete QEMU version without a full build.
 fn build_version_resolver_image(dockerfile_dir: &Path, pkg: &QemuPkg, tag: &str) -> Result<()> {
+    ensure_buildx()?;
     info!("Building Docker version-resolver image: {tag}");
     let mut cmd = docker_build_cmd(dockerfile_dir, pkg, pkg.version, tag, Some("fetcher"));
     let status = cmd
