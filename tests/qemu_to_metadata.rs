@@ -80,14 +80,10 @@ fn convert(argv: &[&str]) -> Value {
 #[test]
 fn converter_output_round_trips_through_image_config() {
     let emitted = convert(COMMAND);
-    let config: ImageConfig = serde_json::from_value(emitted.clone()).unwrap();
+    let config: ImageConfig = serde_json::from_value(emitted).unwrap();
     config.validate().unwrap();
     assert_eq!(config.memory_size().unwrap(), 1536 << 20);
-
-    // `QemuShape` ignores unknown keys, so a renamed or missing field only shows up as a difference here.
-    let boot_config = config.boot_config.unwrap();
-    let qemu = serde_json::to_value(boot_config.qemu.unwrap()).unwrap();
-    assert_eq!(qemu, emitted["boot_config"]["qemu"]);
+    // The `qemu` block is read by tdx-acpi-gen, which checks it in `qemu_to_metadata_output_is_read_field_for_field`.
 }
 
 #[test]

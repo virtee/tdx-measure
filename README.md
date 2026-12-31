@@ -314,7 +314,7 @@ When `--create-acpi-tables` is passed, the tool builds a small Docker image that
 This requires a working `docker` (with buildx) and, when `accel: "kvm"` is in effect, KVM on the host.
 
 The generated ACPI tables depend only on the official QEMU release (`--qemu-version`) and the `qemu` shape in the metadata.
-The tool downloads `qemu-<version>.tar.xz` from [download.qemu.org](https://download.qemu.org), verifies its signature against the QEMU release signing key pinned in [`qemu-release-key.asc`](qemu-release-key.asc), and builds it in a single pinned build image, so no distribution package or archive is involved.
+The tool downloads `qemu-<version>.tar.xz` from [download.qemu.org](https://download.qemu.org), verifies its signature against the QEMU release signing key pinned in [`qemu-release-key.asc`](acpi-gen/qemu-release-key.asc), and builds it in a single pinned build image, so no distribution package or archive is involved.
 QEMU 8.x releases are built with Intel's TDX edge-trigger ACPI patch, which the QEMU 8.x builds on TDX hosts carry, so their interrupts are reported as in a TD.
 Distribution package versions such as `1:10.2.1+ds-1ubuntu4` are rejected; pass the upstream release they are based on (`10.2.1`).
 Distribution patches that change ACPI generation are therefore not modeled.
@@ -710,7 +710,11 @@ sudo apt-get install jq
 
 ## Build the project
 
-The two crates (`tdx-measure` library at the repo root and `tdx-measure-cli` under `cli/`) form a single cargo workspace, so one command builds both and the binary lands in the shared `target/` directory:
+The three crates form a single cargo workspace, so one command builds all of them and the binary lands in the shared `target/` directory:
+
+- `tdx-measure` (repo root): the measurement library, which reads the ACPI tables and other platform files and computes MRTD and the RTMRs.
+- `tdx-acpi-gen` (`acpi-gen/`): generates the ACPI tables by building and running the requested QEMU release in Docker. Only `--create-acpi-tables` uses it, and `tdx-measure` does not depend on it.
+- `tdx-measure-cli` (`cli/`): the `tdx-measure` binary, which runs `tdx-acpi-gen` before measuring when `--create-acpi-tables` is given.
 
 ```
 cargo build --release

@@ -1,0 +1,15 @@
+[package]
+name = "tdx-acpi-gen"
+description = "Generates the ACPI tables of an Intel TDX VM by running QEMU in Docker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+fs-err.workspace = true
+log = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json.workspace = true
+tdx-measure = { path = ".." }
+tempfile = "3.27.0"

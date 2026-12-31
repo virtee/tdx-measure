@@ -12,7 +12,6 @@ use crate::{image, kernel, uki, TdxMeasurements};
 use anyhow::{bail, ensure, Context, Result};
 use fs_err as fs;
 use log::{debug, info, warn};
-use std::path::Path;
 use std::sync::Mutex;
 
 /// Why shim fallback detection without Secure Boot support needs the disk image.
@@ -120,11 +119,7 @@ pub struct Machine<'a> {
     /// The BootCurrent variable captured in the TD, which tells whether shim booted through its fallback.
     pub boot_current: Option<&'a str>,
     pub boot_mode: BootMode,
-    pub metadata_path: &'a Path,
-    pub create_acpi_table: bool,
     pub qemu_release: Option<(u32, u32)>,
-    /// Official QEMU release used to generate ACPI tables when `create_acpi_table` is set.
-    pub qemu_version: Option<&'a str>,
     pub ovmf_version: Option<(u16, u8)>,
     /// Cached UKI metadata populated during measurement so callers (e.g. `--transcript`) do not re-read the disk.
     /// `Mutex` keeps `Machine` `Sync` while allowing each measurement or boot-disk change to refresh the cache.
@@ -694,8 +689,6 @@ mod tests {
     fn direct_boot_machine() -> Machine<'static> {
         Machine::builder()
             .boot_mode(BootMode::Direct)
-            .metadata_path(Path::new(""))
-            .create_acpi_table(false)
             .kernel("kernel")
             .initrd("initrd")
             .ovmf_version((2025, 5))
@@ -1011,8 +1004,6 @@ mod tests {
         let qcow2 = directory.path().join("missing.qcow2");
         let machine = Machine::builder()
             .boot_mode(BootMode::Indirect)
-            .metadata_path(directory.path())
-            .create_acpi_table(false)
             .qcow2(qcow2.to_str().unwrap())
             .kernel_cmdline("")
             .mok_list_trusted("MokListTrustedRT")
@@ -1044,8 +1035,6 @@ mod tests {
             Machine::builder()
                 .maybe_memory_size(memory_size)
                 .boot_mode(BootMode::Direct)
-                .metadata_path(dir.path())
-                .create_acpi_table(false)
                 .kernel(kernel_str)
                 .initrd(initrd_str)
                 .ovmf_version((2025, 5))
@@ -1079,8 +1068,6 @@ mod tests {
             Machine::builder()
                 .maybe_memory_size(memory_size)
                 .boot_mode(BootMode::Direct)
-                .metadata_path(dir.path())
-                .create_acpi_table(false)
                 .kernel(kernel_str)
                 .ovmf_version((2025, 5))
                 .qemu_release(qemu_release)
@@ -1124,8 +1111,6 @@ mod tests {
         let direct_boot = || {
             Machine::builder()
                 .boot_mode(BootMode::Direct)
-                .metadata_path(directory.path())
-                .create_acpi_table(false)
                 .initrd(initrd.to_str().unwrap())
         };
         let rtmr1_only = direct_boot()

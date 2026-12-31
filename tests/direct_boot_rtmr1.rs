@@ -16,8 +16,6 @@ fn rtmr1(qemu_release: (u32, u32), ovmf_version: (u16, u8)) -> String {
     let machine = Machine::builder()
         .memory_size(fixture::MEMORY_SIZE)
         .boot_mode(BootMode::Direct)
-        .metadata_path(Path::new(""))
-        .create_acpi_table(false)
         .kernel(kernel.to_str().unwrap())
         .initrd(initrd.path().to_str().unwrap())
         .ovmf_version(ovmf_version)

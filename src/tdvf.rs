@@ -1215,8 +1215,6 @@ pub(crate) mod tests {
             .boot_order("")
             .path_boot_xxxx("")
             .boot_mode(BootMode::Direct)
-            .metadata_path(std::path::Path::new(""))
-            .create_acpi_table(false)
             .maybe_ovmf_version(ovmf_version.and_then(crate::parse_ovmf_version))
             .build()
     }
@@ -1288,8 +1286,6 @@ pub(crate) mod tests {
                 .boot_order(boot_order_s)
                 .path_boot_xxxx(boot_dir_s)
                 .boot_mode(BootMode::Indirect)
-                .metadata_path(dir.path())
-                .create_acpi_table(false)
                 .maybe_ovmf_version(crate::parse_ovmf_version(ver))
                 .build()
         };
@@ -1354,8 +1350,6 @@ pub(crate) mod tests {
                 .boot_order("")
                 .path_boot_xxxx("")
                 .boot_mode(BootMode::Direct)
-                .metadata_path(dir.path())
-                .create_acpi_table(false)
                 .maybe_ovmf_version(crate::parse_ovmf_version(ver))
                 .build()
         };
@@ -1485,8 +1479,6 @@ pub(crate) mod tests {
                 .path_boot_xxxx(boot_dir_s)
                 .smbios(smbios_s)
                 .boot_mode(boot_mode)
-                .metadata_path(dir.path())
-                .create_acpi_table(false)
                 .maybe_ovmf_version(crate::parse_ovmf_version("edk2-stable202505"))
                 .build()
         };
@@ -1704,8 +1696,6 @@ pub(crate) mod tests {
             .path_boot_xxxx("")
             .maybe_smbios(Some("/nonexistent/path/smbios.bin"))
             .boot_mode(BootMode::Direct)
-            .metadata_path(std::path::Path::new(""))
-            .create_acpi_table(false)
             .maybe_ovmf_version(crate::parse_ovmf_version("edk2-stable202505"))
             .build();
 
