@@ -5,10 +5,12 @@
 //! Rewrites a TD's QEMU shape into one the containerized ACPI dumper can run.
 //! Host-specific backends (vhost-user sockets, host images, memory-backend files) are replaced with self-contained equivalents, while the frontends that shape the ACPI tables are kept.
 
+use crate::QemuShape;
 use anyhow::{anyhow, bail, Context, Result};
 use log::warn;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::path::Path;
 
 /// Enforces Intel TDX constraints on `smm` and `pic` in a QEMU `-machine` string.
 /// Mirrors QEMU's tdx_kvm_init(): https://github.com/qemu/qemu/blob/2d3df8abca265c9bcc9e438d691d561592060998/target/i386/kvm/tdx.c#L679-L700
@@ -627,9 +629,200 @@ pub(crate) fn vhost_user_chardevs(
     Ok(())
 }
 
+/// What the host running the dumper container offers to QEMU.
+pub(crate) struct Host {
+    pub kvm: bool,
+    pub vhost_vsock: bool,
+    /// The physical address width from CPUID, which `-cpu host` passes on to a KVM guest.
+    pub phys_bits: Option<u32>,
+}
+
+impl Host {
+    pub(crate) fn detect() -> Self {
+        Host {
+            kvm: Path::new("/dev/kvm").exists(),
+            vhost_vsock: Path::new("/dev/vhost-vsock").exists(),
+            phys_bits: cpuid_phys_bits(),
+        }
+    }
+}
+
+/// Physical address width reported by CPUID leaf 0x8000_0008; inside a TD this is the TD's own width.
+fn cpuid_phys_bits() -> Option<u32> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // `__cpuid` is unsafe on older toolchains only, and every x86_64 CPU has the instruction.
+        #[allow(unused_unsafe)]
+        let max_leaf = unsafe { std::arch::x86_64::__cpuid(0x8000_0000) }.eax;
+        if max_leaf >= 0x8000_0008 {
+            #[allow(unused_unsafe)]
+            let leaf = unsafe { std::arch::x86_64::__cpuid(0x8000_0008) };
+            return Some(leaf.eax & 0xff);
+        }
+    }
+    None
+}
+
+/// Adapts `qemu` to a host without `/dev/kvm` or `/dev/vhost-vsock`, such as a TD, keeping the ACPI tables the same.
+pub(crate) fn adapt_to_host(qemu: &QemuShape, host: &Host) -> Result<QemuShape> {
+    let mut adapted = qemu.clone();
+    if adapted.accel.split(',').next() == Some("kvm") && !host.kvm {
+        let cpu = tcg_cpu_model(&adapted.cpu, host.phys_bits);
+        warn!(
+            "/dev/kvm not found: generating with TCG and -cpu {cpu:?} instead of KVM and -cpu {:?}",
+            adapted.cpu
+        );
+        adapted.accel = "tcg".to_string();
+        adapted.cpu = cpu;
+    }
+    if !host.vhost_vsock {
+        for device in &mut adapted.devices {
+            let ty = spec_head_type(device, DEVICE_TYPE_KEY)?;
+            if split_virtio_variant(&ty).0 != "vhost-vsock-pci" {
+                continue;
+            }
+            let placeholder = slot_placeholder(device)?;
+            warn!(
+                "/dev/vhost-vsock not found: replacing {device:?} with {placeholder:?}, which occupies the same PCI slot"
+            );
+            *device = placeholder;
+        }
+    }
+    Ok(adapted)
+}
+
+/// CPU properties that only exist under KVM, which TCG rejects.
+const KVM_ONLY_CPU_PROPS: &[&str] = &[
+    "host-phys-bits",
+    "host-cache-info",
+    "migratable",
+    "kvm=",
+    "kvm-",
+    "kvmclock",
+    "hv-",
+];
+
+/// Turns a KVM `-cpu` value into one TCG accepts without changing the ACPI tables.
+/// `host` becomes `max` and KVM-only properties are dropped.
+/// The physical address width KVM would use is set explicitly, because QEMU sizes the 64-bit PCI window in the DSDT from it.
+fn tcg_cpu_model(cpu: &str, host_phys_bits: Option<u32>) -> String {
+    let mut tokens = cpu.split(',');
+    let model = tokens.next().unwrap_or("host");
+    let props: Vec<&str> = tokens.collect();
+    let value_of = |key: &str| {
+        props
+            .iter()
+            .rev()
+            .find_map(|p| p.strip_prefix(key)?.strip_prefix('='))
+    };
+    let passes_host_width = matches!(model, "host" | "max")
+        && value_of("phys-bits").is_none()
+        && !matches!(value_of("host-phys-bits"), Some("off" | "false" | "no"));
+    let limit = value_of("host-phys-bits-limit")
+        .and_then(|l| l.parse::<u32>().ok())
+        .filter(|&l| l != 0);
+
+    let mut out = vec![if model == "host" { "max" } else { model }.to_string()];
+    out.extend(
+        props
+            .iter()
+            .filter(|p| {
+                let name = p.trim_start_matches(['+', '-']);
+                !KVM_ONLY_CPU_PROPS.iter().any(|k| name.starts_with(k))
+            })
+            .map(|p| p.to_string()),
+    );
+    if passes_host_width {
+        if let Some(bits) = host_phys_bits {
+            out.push(format!("phys-bits={}", limit.map_or(bits, |l| bits.min(l))));
+        }
+    }
+    out.join(",")
+}
+
+/// A backend-free `qemu-xhci` controller at the `bus`/`addr` of `device`.
+/// The DSDT describes a slot by whether it is occupied, not by what occupies it, so dropping the device would change the tables.
+fn slot_placeholder(device: &str) -> Result<String> {
+    let mut placeholder = "qemu-xhci".to_string();
+    for key in ["bus", "addr", "multifunction", "id"] {
+        if let Some(value) = spec_prop(device, key)? {
+            placeholder.push_str(&format!(",{key}={value}"));
+        }
+    }
+    Ok(placeholder)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shape(accel: &str, cpu: &str, devices: &[&str]) -> QemuShape {
+        serde_json::from_value(serde_json::json!({
+            "machine": "q35", "accel": accel, "cpu": cpu, "devices": devices
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn tcg_cpu_model_drops_kvm_properties_and_pins_the_host_width() {
+        let cpu = "host,host-cache-info=on,l3-cache=off,migratable=on,+kvm-pv-eoi,pmu=off";
+        assert_eq!(
+            tcg_cpu_model(cpu, Some(46)),
+            "max,l3-cache=off,pmu=off,phys-bits=46"
+        );
+        assert_eq!(
+            tcg_cpu_model("host,host-phys-bits-limit=40", Some(46)),
+            "max,phys-bits=40"
+        );
+        // An explicit width, and a named model that does not pass the host's through, are left alone.
+        assert_eq!(
+            tcg_cpu_model("host,host-phys-bits=off,phys-bits=40", Some(46)),
+            "max,phys-bits=40"
+        );
+        assert_eq!(tcg_cpu_model("Skylake-Server", Some(46)), "Skylake-Server");
+    }
+
+    #[test]
+    fn adapt_to_host_replaces_what_the_host_lacks() {
+        let qemu = shape(
+            "kvm",
+            "host",
+            &[
+                "virtio-blk-pci,drive=d0",
+                "vhost-vsock-pci,guest-cid=3,id=vsock0,bus=pcie.0,addr=0x5",
+                r#"{"driver":"vhost-vsock-pci-non-transitional","guest-cid":4,"multifunction":true,"addr":"0x6.0"}"#,
+            ],
+        );
+
+        let bare = Host {
+            kvm: false,
+            vhost_vsock: false,
+            phys_bits: Some(52),
+        };
+        let adapted = adapt_to_host(&qemu, &bare).unwrap();
+        assert_eq!(adapted.accel, "tcg");
+        assert_eq!(adapted.cpu, "max,phys-bits=52");
+        assert_eq!(
+            adapted.devices,
+            [
+                "virtio-blk-pci,drive=d0",
+                "qemu-xhci,bus=pcie.0,addr=0x5,id=vsock0",
+                "qemu-xhci,addr=0x6.0,multifunction=true",
+            ]
+        );
+
+        let full = Host {
+            kvm: true,
+            vhost_vsock: true,
+            phys_bits: Some(52),
+        };
+        let adapted = adapt_to_host(&qemu, &full).unwrap();
+        assert_eq!(
+            (adapted.accel.as_str(), adapted.cpu.as_str()),
+            ("kvm", "host")
+        );
+        assert_eq!(adapted.devices, qemu.devices);
+    }
 
     #[test]
     fn sanitize_machine_drops_tdx_support_and_enforces_smm_pic_off() {

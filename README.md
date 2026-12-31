@@ -233,6 +233,9 @@ Create `metadata.json` file with the below metadata:
       Use a named model with an explicit `phys-bits=N` (e.g. `"Skylake-Server,phys-bits=46"`) to make the run independent of the host CPU.
     - `accel` *(optional, default `"kvm"`)*: value passed verbatim to `-accel`.
       Use `"tcg"` to skip KVM (CI runners without `/dev/kvm`, ARM hosts via x86 emulation, …).
+      Without `/dev/kvm`, `"kvm"` falls back to TCG: `-cpu host` becomes `max`, KVM-only CPU properties are dropped and `phys-bits` is set from CPUID.
+      Without `/dev/vhost-vsock`, a `vhost-vsock-pci` device is replaced by a `qemu-xhci` controller in the same PCI slot.
+      Neither changes the ACPI tables, so they can be generated inside a TD whose kernel does not expose them.
     - `globals`: list of strings, each emitted as `-global <value>`.
     - `objects` *(rewritten)*: list of strings, each emitted as `-object <value>`.
       Both the flat `key=value` syntax and the JSON syntax QEMU accepts are understood, since a `tdx-guest` needs JSON to express a nested `quote-generation-socket`.

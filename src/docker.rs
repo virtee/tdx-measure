@@ -235,8 +235,8 @@ pub(crate) fn run_docker_container(
     if need_kvm {
         if !Path::new("/dev/kvm").exists() {
             bail!(
-                "accelerator requires /dev/kvm but the host has none \
-                 (use `accel: \"tcg\"` in the qemu block to skip KVM)"
+                "the Canonical direct-boot arguments use KVM, but the host has no /dev/kvm \
+                 (describe the TD in the qemu block to generate with TCG)"
             );
         }
         cmd.args(["--device", "/dev/kvm:/dev/kvm"]);

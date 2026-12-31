@@ -17,9 +17,9 @@ use crate::docker::{
     OVMF_IN_CONTAINER,
 };
 use crate::qemu_sanitize::{
-    join_props, sanitize_blockdevs, sanitize_chardev, sanitize_device, sanitize_drive,
-    sanitize_machine, sanitize_netdev, sanitize_object, split_props, supplied_block_names,
-    vhost_user_chardevs,
+    adapt_to_host, join_props, sanitize_blockdevs, sanitize_chardev, sanitize_device,
+    sanitize_drive, sanitize_machine, sanitize_netdev, sanitize_object, split_props,
+    supplied_block_names, vhost_user_chardevs, Host,
 };
 use crate::util::read_file_data;
 use crate::{ImageConfig, Machine, QemuShape};
@@ -551,12 +551,12 @@ pub fn generate_acpi_tables(metadata_path: &Path, pkg: &QemuPkg) -> Result<()> {
                 acpi_tables,
                 ..q.clone()
             };
-            (Some(staged), mounts)
+            (Some(adapt_to_host(&staged, &Host::detect())?), mounts)
         }
         None => (None, Vec::new()),
     };
     let qemu_args = build_qemu_args(qemu.as_ref(), cpus, &qemu_memory)?;
-    if let Some(q) = &boot_config.qemu {
+    if let (Some(requested), Some(q)) = (&boot_config.qemu, &qemu) {
         // The effective value is what QEMU actually receives.
         // It determines the ACPI tables used for measurement.
         let effective_machine = qemu_args
@@ -566,7 +566,7 @@ pub fn generate_acpi_tables(metadata_path: &Path, pkg: &QemuPkg) -> Result<()> {
             .map(|(_, v)| v.to_string_lossy());
         info!(
             "QEMU config: requested_machine='{}', effective_machine='{}', cpu='{}', accel='{}'",
-            q.machine,
+            requested.machine,
             effective_machine.as_deref().unwrap_or("?"),
             q.cpu,
             q.accel,
@@ -583,11 +583,8 @@ pub fn generate_acpi_tables(metadata_path: &Path, pkg: &QemuPkg) -> Result<()> {
     let output_dir = tempfile::tempdir().context("Failed to create ACPI output dir")?;
     fs_err::set_permissions(output_dir.path(), std::fs::Permissions::from_mode(0o777))?;
 
-    let need_kvm = boot_config
-        .qemu
-        .as_ref()
-        .map(|q| q.accel == "kvm")
-        .unwrap_or(true);
+    // The canonical direct-boot defaults always use KVM.
+    let need_kvm = qemu.as_ref().map(|q| q.accel == "kvm").unwrap_or(true);
     let need_vhost_vsock = boot_config.qemu.is_some();
 
     run_docker_container(
