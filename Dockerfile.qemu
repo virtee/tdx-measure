@@ -1,71 +1,51 @@
 # Copyright (c) 2025-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-ARG DISTRIBUTION=ubuntu:25.04
-FROM ${DISTRIBUTION} AS fetcher
+# One pinned build environment is used for every QEMU version, so the generated ACPI tables depend only on the QEMU release.
+FROM ubuntu:24.04@sha256:33ceb71981b602c1a7443a53469e4dba065f7503eab3078a2d7a57a2ab987517
 
-# QEMU_SOURCE selects how the source tarball is fetched:
-#   "ppa"  -> pull-ppa-source from ppa:kobuk-team/tdx-release (Intel TDX QEMU build for 24.04/25.04)
-#   "main" -> pull-lp-source from the distribution's main archive
-ARG QEMU_SOURCE=ppa
-ARG QEMU_VERSION=
+# Official QEMU release version, e.g. 10.2.1 or 10.2.0-rc1.
+ARG QEMU_VERSION
+ARG ACPI_TABLES_NAME
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Only the tooling needed to fetch the source package and read its changelog version.
-# The heavier build toolchain is installed later, in the "builder" stage, so resolving the QEMU version does not require setting up the whole build environment first.
-RUN apt-get update && \
-    apt-get install --no-install-recommends --yes \
-        lsb-release \
-        ubuntu-dev-tools && \
-    apt-get clean && \
-    rm -rf /var/lib/apt/lists/*
-
-ARG QEMU_PPA=ppa:kobuk-team/tdx-release
-
-WORKDIR /
-# Set to a unique value by the tool whenever QEMU_VERSION is empty, so the fetch below cannot reuse a cached layer holding a stale archive tip.
-# Left empty for pinned versions, whose fetch layers remain cacheable.
-ARG QEMU_FETCH_NONCE=
-# Without an explicit QEMU_VERSION, fetch the latest package for the base image's release rather than the fetchers' default of Ubuntu's development series.
-RUN echo "QEMU fetch nonce: ${QEMU_FETCH_NONCE:-none}" && \
-    QEMU_TARGET="${QEMU_VERSION:-$(lsb_release -cs)}" && \
-    if [ "$QEMU_SOURCE" = "ppa" ]; then \
-        pull-ppa-source --ppa ${QEMU_PPA} qemu "$QEMU_TARGET"; \
-    elif [ "$QEMU_SOURCE" = "main" ]; then \
-        pull-lp-source qemu "$QEMU_TARGET"; \
-    else \
-        echo "Unknown QEMU_SOURCE: $QEMU_SOURCE"; exit 1; \
-    fi
-
-RUN QEMU_WRK_DIR=$(find / -maxdepth 1 -type d -name "qemu*" | head -n 1) && \
-    echo "Found QEMU directory: $QEMU_WRK_DIR" && \
-    dpkg-parsechangelog -l "$QEMU_WRK_DIR/debian/changelog" -S Version > /qemu-version.txt && \
-    ln -s "$QEMU_WRK_DIR" /qemu-source
-
-CMD ["cat", "/qemu-version.txt"]
-
-FROM fetcher AS builder
-
-ARG ACPI_TABLES_NAME
-
+# Release tarballs vendor the meson and pycotap wheels that newer QEMU releases require, so no extra Python packages are needed.
 RUN apt-get update && \
     apt-get install --no-install-recommends --yes \
         build-essential \
+        ca-certificates \
+        curl \
         git \
+        gpg \
+        gpgv \
+        libfdt-dev \
         libglib2.0-dev \
         libslirp-dev \
         libnuma-dev \
+        libpixman-1-dev \
         seabios \
         ipxe-qemu \
         meson \
         ninja-build \
-        python3-pycotap \
-        python3-venv && \
+        python3-venv \
+        xz-utils && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/* && \
-    useradd -m -s /sbin/nologin qemu-user && \
-    chown -R qemu-user:qemu-user "$(readlink -f /qemu-source)"
+    useradd -m -s /sbin/nologin qemu-user
+
+# Download the release from download.qemu.org and verify it against the pinned QEMU release signing key before unpacking.
+COPY qemu-release-key.asc /tmp/qemu-release-key.asc
+WORKDIR /tmp
+RUN test -n "$QEMU_VERSION" && \
+    curl -fsSLO "https://download.qemu.org/qemu-${QEMU_VERSION}.tar.xz" && \
+    curl -fsSLO "https://download.qemu.org/qemu-${QEMU_VERSION}.tar.xz.sig" && \
+    gpg --dearmor < /tmp/qemu-release-key.asc > /tmp/qemu-release-key.gpg && \
+    gpgv --keyring /tmp/qemu-release-key.gpg "qemu-${QEMU_VERSION}.tar.xz.sig" "qemu-${QEMU_VERSION}.tar.xz" && \
+    tar -xJf "qemu-${QEMU_VERSION}.tar.xz" -C / && \
+    rm -f "qemu-${QEMU_VERSION}.tar.xz" "qemu-${QEMU_VERSION}.tar.xz.sig" && \
+    ln -s "/qemu-${QEMU_VERSION}" /qemu-source && \
+    chown -R qemu-user:qemu-user "/qemu-${QEMU_VERSION}"
 
 WORKDIR /qemu-source
 
@@ -82,6 +62,17 @@ ARG meson_build="meson.build"
 RUN perl -i -0pe 's/(acpi_build_update\(void \*build_opaque\)[\s\S]*?acpi_build\([^;]*;)/\1'"$acpi_tables_dump_loc"'/gs' "$acpi_build_c" && \
     perl -i -pe 's/x86ms->eoi_intercept_unsupported;/1;/g' "$acpi_build_c" "$acpi_common_c" && \
     perl -i -pe "s/^(\s*)(subdir\('pc-bios'\)|subdir\('tests'\))/\$1# \$2/g" "$meson_build"
+
+# TDX hosts on QEMU 8.x run builds with Intel's "forcibly report edge trigger in acpi tables" patch, which the releases lack.
+# Later releases gate the same behaviour on eoi_intercept_unsupported, forced on above.
+# The DSDT interrupt links become edge-triggered, and the MADT overrides IRQ 0-15 and the second IOAPIC's as edge, active-high.
+# The build fails if the source no longer matches, rather than emitting level-triggered tables.
+RUN if [ "${QEMU_VERSION%%.*}" = 8 ]; then \
+        perl -i -pe 's/aml_interrupt\(AML_CONSUMER, AML_LEVEL/aml_interrupt(AML_CONSUMER, AML_EDGE/' "$acpi_build_c" && \
+        perl -i -0pe 's{    if \(x86ms->apic_xrupt_override\) \{\n.*?\n    \}\n\n    for \(i = 1; i < 16; i\+\+\) \{.*?\n    \}\n}{    if (x86ms->apic_xrupt_override) {\n        build_xrupt_override(table_data, 0, 2, 1 | (1 << 2));\n    }\n    for (i = x86ms->apic_xrupt_override ? 1 : 0; i < 16; i++) {\n        build_xrupt_override(table_data, i, i, 1 | (1 << 2));\n    }\n    if (x86ms->ioapic2) {\n        for (i = 0; i < 16; i++) {\n            build_xrupt_override(table_data, IO_APIC_SECONDARY_IRQBASE + i,\n                                 IO_APIC_SECONDARY_IRQBASE + i, 1 | (1 << 2));\n        }\n    }\n}s' "$acpi_common_c" && \
+        ! grep -q "AML_CONSUMER, AML_LEVEL" "$acpi_build_c" && \
+        grep -q "IO_APIC_SECONDARY_IRQBASE + i, 1 | (1 << 2)" "$acpi_common_c"; \
+    fi
 
 # Configure QEMU with minimal features to reduce build time and image size - only KVM acceleration is needed for ACPI table generation
 RUN ./configure \

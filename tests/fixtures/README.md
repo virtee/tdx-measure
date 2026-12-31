@@ -84,7 +84,7 @@ The test suite does not build them automatically.
 Run that script once after checking out the repository, or again whenever its pinned inputs change.
 Each fixture is regenerated with `--distribution` read from its optional one-line `distribution` file, or `ubuntu:26.04` when there is none.
 The distribution selects the QEMU release the dumper builds, so a fixture captured from a TD running another QEMU must pin the matching distribution.
-`canonical-defaults` pins `ubuntu:25.04`, the kobuk-team/tdx-release PPA QEMU 9.2.1 that Canonical's direct-boot reference is built against.
+`canonical-defaults` pins `ubuntu:25.04` (QEMU 9.2.1), the upstream release of the kobuk-team/tdx-release PPA QEMU that Canonical's direct-boot reference is built against.
 The `upstream-edk2-202502`, `upstream-edk2-202505` and both `upstream-edk2-202511*` fixtures read their captured tables from `q35-32vcpu-16g-tables/`, which their live TDs reproduced byte for byte, instead of committing copies.
 Upstream OVMF only measures the SMBIOS table into RTMR0 from `edk2-stable202505` onward, so `upstream-edk2-202502` does not set `boot_config.smbios`.
 
@@ -176,3 +176,12 @@ cargo test --release --test regen -- --ignored --nocapture
 ./tests/fetch_fixtures.sh --shim-fallback
 cargo test --release --test shim_fallback -- --ignored --nocapture
 ```
+
+The regen suite also has a QEMU 8.1 smoke test. It uses temporary metadata with `pc-q35-8.1` and TCG, builds the official QEMU `8.1.3` release selected only by `--qemu-version`, measures with the shared `OVMF.fd` (`--ovmf-version 2025.02-3ubuntu2`), and requires ACPI output plus MRTD/RTMR0 calculation to succeed:
+
+```bash
+cargo build --release
+cargo test --release --test regen qemu_8_1 -- --ignored --nocapture
+```
+
+This is a compatibility test, not a comparison against a vendor's QEMU 8.1 tree with Intel TDX patches or a runtime-captured measurement.

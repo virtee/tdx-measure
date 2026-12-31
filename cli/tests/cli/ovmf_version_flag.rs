@@ -77,7 +77,7 @@ fn invalid_ovmf_version_override_is_not_masked_by_distribution_default() {
 /// Direct-boot RTMR2 also needs the OVMF version to determine initrd command-line ordering.
 #[test]
 fn missing_ovmf_version_in_runtime_mode_is_rejected() {
-    let out = run_runtime_only(&["--qemu-version", "10.2"]);
+    let out = run_runtime_only(&["--qemu-version", "10.2.1"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success(),
@@ -96,7 +96,7 @@ fn missing_ovmf_version_in_runtime_mode_is_rejected() {
 /// Full direct boot measurement requires an OVMF version even after QEMU validation passes.
 #[test]
 fn full_measurement_without_ovmf_version_is_rejected() {
-    let out = run_full(&["--qemu-version", "10.2"]);
+    let out = run_full(&["--qemu-version", "10.2.1"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success(),
@@ -147,7 +147,7 @@ fn rtmr1_only_uses_the_kernel_selected_by_the_ovmf_override() {
                 "--distribution",
                 "ubuntu:26.04",
                 "--qemu-version",
-                "1:10.1.0+ds-5ubuntu2.6",
+                "10.1.0",
                 "--ovmf-version",
                 ovmf,
             ],

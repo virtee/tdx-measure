@@ -66,7 +66,7 @@ fn distribution_is_optional_when_ovmf_version_is_provided() {
     );
 }
 
-/// `--create-acpi-tables` without `--distribution` and without explicit `--qemu-source`/`--qemu-base-image` is rejected.
+/// `--create-acpi-tables` without `--qemu-version` or `--distribution` is rejected.
 #[test]
 fn create_acpi_tables_without_distribution_is_rejected() {
     let out = run(&[
@@ -77,7 +77,7 @@ fn create_acpi_tables_without_distribution_is_rejected() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "expected failure, got success");
     assert!(
-        stderr.contains("--create-acpi-tables requires --distribution"),
+        stderr.contains("--create-acpi-tables requires --qemu-version"),
         "stderr missing requirement message: {stderr}",
     );
 }

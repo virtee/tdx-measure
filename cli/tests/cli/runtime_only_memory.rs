@@ -62,7 +62,7 @@ fn runtime_only_direct_boot_qemu_under_10_requires_and_honors_memory() {
 
     let qemu9_args = [
         "--qemu-version",
-        "1:9.2.1+ds-1ubuntu4",
+        "9.2.1",
         "--ovmf-version",
         "edk2-stable202505",
     ];
@@ -98,7 +98,7 @@ fn runtime_only_direct_boot_qemu_10_2_allows_omitted_memory() {
 
     let qemu10_args = [
         "--qemu-version",
-        "1:10.2.1+ds-1ubuntu4",
+        "10.2.1",
         "--ovmf-version",
         "edk2-stable202505",
     ];
@@ -119,7 +119,7 @@ fn runtime_only_reports_missing_memory_alongside_missing_boot_files() {
         None,
         &[
             "--qemu-version",
-            "1:9.2.1+ds-1ubuntu4",
+            "9.2.1",
             "--ovmf-version",
             "edk2-stable202505",
         ],
@@ -144,7 +144,7 @@ fn runtime_only_qemu_10_1_memory_depends_on_ovmf() {
         run_runtime_only_json(
             dir.path(),
             memory,
-            &["--qemu-version", "10.1", "--ovmf-version", ovmf],
+            &["--qemu-version", "10.1.0", "--ovmf-version", ovmf],
         )
     };
     let missing = run("edk2-stable202411", None);

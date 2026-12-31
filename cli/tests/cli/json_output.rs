@@ -69,39 +69,51 @@ fn transcript_notice_and_debug_logs_stay_on_stderr() {
     assert!(fs::read_to_string(transcript).unwrap().contains("quiet"));
 }
 
-/// Resolving the QEMU archive tip for RTMR1 must keep Docker build and cleanup messages out of the JSON output.
+/// Generating the ACPI tables must keep the Docker build and run output out of the JSON output.
 #[cfg(unix)]
 #[test]
-fn archive_lookup_keeps_docker_diagnostics_on_stderr() {
+fn acpi_generation_keeps_docker_diagnostics_on_stderr() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
     let docker = dir.path().join("docker");
+    let fixtures = workspace_root().join("tests/fixtures");
 
-    // The stub writes everything to stdout, but only `docker run` returns the version the CLI must capture.
+    // The stub writes to stdout, and its `run` also puts tables into the mounted output directory.
     fs::write(
         &docker,
-        r#"#!/bin/sh
+        format!(
+            r#"#!/bin/sh
 case "$1" in
     buildx) exit 0 ;;
-    build) echo 'Building resolver' ;;
-    run) echo '10.2' ;;
-    rmi) echo 'Untagged resolver' ;;
+    build) echo 'Building QEMU' ;;
+    run)
+        echo 'Running QEMU'
+        for arg in "$@"; do
+            case "$arg" in *:/output) /bin/cp '{}' "${{arg%:/output}}/acpi_tables.bin" ;; esac
+        done ;;
     *) exit 1 ;;
 esac
 "#,
+            fixtures
+                .join("canonical-defaults/acpi_tables.bin")
+                .display()
+        ),
     )
     .unwrap();
     fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
 
-    // Use a real kernel so RTMR1 can complete after the simulated archive lookup and produce JSON.
+    // TCG, so the test needs no KVM.
     let metadata = dir.path().join("metadata.json");
-    fs::write(dir.path().join("initrd"), b"test initrd").unwrap();
     let config = json!({
-        "direct": {
-            "kernel": workspace_root().join("tests/fixtures/direct-boot-kernel/vmlinuz"),
-            "initrd": "initrd"
-        }
+        "boot_config": {
+            "cpus": 1,
+            "memory": "2048M",
+            "bios": fixtures.join("OVMF.fd"),
+            "acpi_tables": "acpi_tables.bin",
+            "qemu": {"machine": "q35", "accel": "tcg"}
+        },
+        "direct": {}
     });
     fs::write(&metadata, config.to_string()).unwrap();
 
@@ -111,23 +123,23 @@ esac
         .arg(metadata)
         .args([
             "--measurements",
-            "rtmr1",
+            "rtmr0",
             "--distribution",
             "ubuntu:26.04",
-            // An explicit empty version triggers archive lookup instead of using the distribution's pinned version.
-            "--qemu-version",
-            "",
+            "--ovmf-version",
+            "edk2-stable202502",
+            "--create-acpi-tables",
             "--json",
         ])
         .output()
         .unwrap();
 
-    assert_single_register(&output, "rtmr1");
+    assert_single_register(&output, "rtmr0");
 
-    // Check both subprocesses because the build and cleanup commands configure their output streams separately.
+    // The build and run commands configure their output streams separately.
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("Building resolver"), "{stderr}");
-    assert!(stderr.contains("Untagged resolver"), "{stderr}");
+    assert!(stderr.contains("Building QEMU"), "{stderr}");
+    assert!(stderr.contains("Running QEMU"), "{stderr}");
 }
 
 /// A missing boot variable must trigger a warning on stderr without interrupting RTMR0 measurement.

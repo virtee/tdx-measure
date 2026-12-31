@@ -13,8 +13,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::docker::{
-    build_docker_image, run_docker_container, QemuPkg, ReadOnlyMount, DOCKERFILE_QEMU,
-    OVMF_IN_CONTAINER,
+    build_docker_image, run_docker_container, write_build_context, ReadOnlyMount, OVMF_IN_CONTAINER,
 };
 use crate::qemu_sanitize::{
     adapt_to_host, join_props, sanitize_blockdevs, sanitize_chardev, sanitize_device,
@@ -38,11 +37,10 @@ pub struct Tables {
 impl Machine<'_> {
     pub fn build_tables(&self) -> Result<Tables> {
         if self.boot_mode.is_direct() && self.create_acpi_table {
-            let pkg = self
-                .qemu_pkg
-                .as_ref()
-                .context("QEMU package not resolved for ACPI generation")?;
-            generate_acpi_tables(self.metadata_path, pkg)?;
+            let qemu_version = self
+                .qemu_version
+                .context("QEMU version not resolved for ACPI generation")?;
+            generate_acpi_tables(self.metadata_path, qemu_version)?;
         }
 
         let acpi_tables = self
@@ -494,7 +492,8 @@ fn stage_acpitable_inputs(
 /// patched-QEMU Docker container. The patched QEMU writes the
 /// `etc/acpi/tables` blob it would have exposed via fw_cfg to
 /// `boot_config.acpi_tables` and exits before TD entry.
-pub fn generate_acpi_tables(metadata_path: &Path, pkg: &QemuPkg) -> Result<()> {
+/// `qemu_version` is an official QEMU release (e.g. `10.2.1`) built from the upstream tarball.
+pub fn generate_acpi_tables(metadata_path: &Path, qemu_version: &str) -> Result<()> {
     let raw_metadata = fs_err::read_to_string(metadata_path)
         .context("Failed to read metadata.json for ACPI generation")?;
     let image_config: ImageConfig = serde_json::from_str(&raw_metadata)
@@ -573,10 +572,10 @@ pub fn generate_acpi_tables(metadata_path: &Path, pkg: &QemuPkg) -> Result<()> {
         );
     }
 
-    // Stage the Dockerfile into a temp build context so `docker build` finds it.
+    // Stage the Dockerfile and QEMU release key into a temp build context so `docker build` finds them.
     let build_ctx = tempfile::tempdir().context("Failed to create docker build context")?;
-    fs_err::write(build_ctx.path().join("Dockerfile.qemu"), DOCKERFILE_QEMU)?;
-    build_docker_image(build_ctx.path(), pkg, acpi_tables_name)?;
+    write_build_context(build_ctx.path())?;
+    build_docker_image(build_ctx.path(), qemu_version, acpi_tables_name)?;
 
     // Bind-mounted output dir must be writable by the container's non-root `qemu-user`.
     use std::os::unix::fs::PermissionsExt;

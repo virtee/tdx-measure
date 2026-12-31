@@ -8,7 +8,6 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_human_bytes as hex_bytes;
 
-pub use docker::{resolve_qemu_archive_version, QemuPkg};
 pub use kernel::measured_kernel_is_patched;
 pub use machine::{BootMode, Machine, MeasurementSelection};
 pub use tdvf::{
@@ -75,39 +74,27 @@ pub const QEMU_NO_CGS_KERNEL_PATCH_VERSION: (u32, u32) = (10, 2);
 /// EDK II commit `20df7c42bd44` ("OvmfPkg/QemuKernelLoaderFsDxe: add support for named blobs") first shipped in `edk2-stable202502`.
 pub const OVMF_NAMED_BLOBS_VERSION: (u16, u8) = (2025, 2);
 
-/// Parses a QEMU package version string into its (major, minor) release.
-///
-/// Both components are required: QEMU's direct-boot behaviour can change in a minor release.
+/// Parses an official QEMU release version (`X.Y.Z` or `X.Y.Z-rcN`, as published on download.qemu.org) into its (major, minor) release.
+/// Returns `None` for anything else, including distribution package versions such as `1:10.2.1+ds-1ubuntu4`.
 pub fn parse_qemu_version(version: &str) -> Option<(u32, u32)> {
-    // Strip a Debian epoch prefix (e.g. "1:10.2.1+ds-1ubuntu4" -> "10.2.1+ds-1ubuntu4").
-    // If present, the epoch must contain one or more ASCII digits.
-    let ver = match version.split_once(':') {
-        Some((epoch, release)) => {
-            if epoch.is_empty() || !epoch.bytes().all(|byte| byte.is_ascii_digit()) {
-                return None;
-            }
-            release
-        }
+    let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let release = match version.split_once("-rc") {
+        Some((release, rc)) if is_number(rc) => release,
+        Some(_) => return None,
         None => version,
     };
-    let mut parts = ver.split('.');
-    let major = parts.next()?.parse().ok()?;
-    // The minor component ends at its first non-digit (e.g. "2+ds-1ubuntu4" in "10.2+ds-1ubuntu4").
-    let minor = parts
-        .next()?
-        .split(|c: char| !c.is_ascii_digit())
-        .next()?
-        .parse()
-        .ok()?;
-    Some((major, minor))
+    let parts: Vec<&str> = release.split('.').collect();
+    if parts.len() != 3 || !parts.iter().all(|p| is_number(p)) {
+        return None;
+    }
+    Some((parts[0].parse().ok()?, parts[1].parse().ok()?))
 }
 
-/// Package metadata for a single supported distribution.
+/// Default QEMU and OVMF versions for a single supported distribution.
 pub struct DistributionDef {
     pub name: &'static str,
-    pub qemu_source: &'static str,
-    pub qemu_default_version: &'static str,
-    pub qemu_base_image: &'static str,
+    /// Official QEMU release that `--distribution` selects for `--create-acpi-tables`.
+    pub qemu_version: &'static str,
     pub ovmf_default_version: &'static str,
 }
 
@@ -138,22 +125,15 @@ impl SupportedDistributions {
 }
 
 /// Single source of truth for every distribution this tool supports.
-/// All data (names, source selectors, pinned versions, OCI base images) lives here.
 pub const SUPPORTED_DISTRIBUTIONS: SupportedDistributions = SupportedDistributions(&[
     DistributionDef {
         name: "ubuntu:25.04",
-        qemu_source: "ppa:kobuk-team/tdx-release",
-        qemu_default_version: "1:9.2.1+ds-1ubuntu4+tdx2.0~ppa2",
-        qemu_base_image:
-            "ubuntu:25.04@sha256:27771fb7b40a58237c98e8d3e6b9ecdd9289cec69a857fccfb85ff36294dac20",
+        qemu_version: "9.2.1",
         ovmf_default_version: "2025.02-3ubuntu2.2",
     },
     DistributionDef {
         name: "ubuntu:26.04",
-        qemu_source: "main",
-        qemu_default_version: "1:10.2.1+ds-1ubuntu4",
-        qemu_base_image:
-            "ubuntu:26.04@sha256:f3d28607ddd78734bb7f71f117f3c6706c666b8b76cbff7c9ff6e5718d46ff64",
+        qemu_version: "10.2.1",
         ovmf_default_version: "2025.11-3ubuntu7.2",
     },
 ]);
@@ -511,16 +491,6 @@ pub fn parse_memory_size(s: &str) -> Result<u64> {
 mod tests {
     use super::*;
 
-    /// Returns true if `image` ends with `@sha256:` followed by exactly 64 hex characters.
-    fn has_pinned_digest(image: &str) -> bool {
-        match image.split_once("@sha256:") {
-            Some((_, digest)) => {
-                digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit())
-            }
-            None => false,
-        }
-    }
-
     #[test]
     fn indirect_boot_accepts_at_most_one_of_qcow2_and_disk() {
         let config = |qcow2: Option<&str>, disk: Option<&str>| {
@@ -579,18 +549,9 @@ mod tests {
             let def = SUPPORTED_DISTRIBUTIONS.find(name).unwrap();
             assert_eq!(def.name, name);
             assert!(
-                def.qemu_source == "main" || def.qemu_source.starts_with("ppa:"),
-                "qemu_source for {name} must be 'main' or 'ppa:<owner>/<name>', got '{}'",
-                def.qemu_source
-            );
-            assert!(
-                !def.qemu_default_version.is_empty(),
-                "qemu_default_version for {name} must not be empty"
-            );
-            assert!(
-                has_pinned_digest(def.qemu_base_image),
-                "qemu_base_image for {name} must include a 64-char sha256 digest, got '{}'",
-                def.qemu_base_image
+                parse_qemu_version(def.qemu_version).is_some(),
+                "qemu_version '{}' for {name} must be an official QEMU release version",
+                def.qemu_version
             );
             assert!(
                 !def.ovmf_default_version.is_empty(),
@@ -727,44 +688,27 @@ mod tests {
     }
 
     #[test]
-    fn parses_qemu_versions_with_epoch() {
-        assert_eq!(
-            parse_qemu_version("1:9.2.1+ds-1ubuntu4+tdx2.0~ppa2"),
-            Some((9, 2))
-        );
-        assert_eq!(parse_qemu_version("1:10.2.1+ds-1ubuntu4"), Some((10, 2)));
-        assert_eq!(parse_qemu_version("1:10.1.0+ds-5ubuntu2.6"), Some((10, 1)));
+    fn parses_official_qemu_release_versions() {
+        assert_eq!(parse_qemu_version("8.1.3"), Some((8, 1)));
+        assert_eq!(parse_qemu_version("10.2.1"), Some((10, 2)));
+        assert_eq!(parse_qemu_version("10.2.0-rc1"), Some((10, 2)));
     }
 
     #[test]
-    fn parses_plain_qemu_versions() {
-        assert_eq!(parse_qemu_version("9.2.1"), Some((9, 2)));
-        assert_eq!(parse_qemu_version("10.0"), Some((10, 0)));
-        assert_eq!(parse_qemu_version("10.10.0"), Some((10, 10)));
-    }
-
-    #[test]
-    fn parses_qemu_package_versions_without_epoch() {
-        // The minor component ends at the first non-digit of a Debian package version.
-        assert_eq!(parse_qemu_version("10.2+ds-1ubuntu4"), Some((10, 2)));
-        assert_eq!(parse_qemu_version("10.1.0+ds-5ubuntu2.6"), Some((10, 1)));
-    }
-
-    #[test]
-    fn rejects_qemu_versions_with_invalid_epochs() {
-        for version in [":10.2", "garbage:10.2", "+1:10.2", "1:2:10.2"] {
-            assert_eq!(parse_qemu_version(version), None, "accepted {version}");
+    fn rejects_non_release_qemu_versions() {
+        for version in [
+            "",
+            "unknown",
+            "10",
+            "10.0",
+            "10.2.1.1",
+            "10.2.0-rc",
+            "10.2.0-rcX",
+            "1:10.2.1+ds-1ubuntu4",
+            "1:9.2.1+ds-1ubuntu4+tdx2.0~ppa2",
+        ] {
+            assert_eq!(parse_qemu_version(version), None, "{version}");
         }
-    }
-
-    #[test]
-    fn rejects_unparseable_qemu_versions() {
-        assert_eq!(parse_qemu_version("unknown"), None);
-        assert_eq!(parse_qemu_version(""), None);
-        // A major version alone does not say which minor release's behaviour applies.
-        assert_eq!(parse_qemu_version("10"), None);
-        assert_eq!(parse_qemu_version("1:10"), None);
-        assert_eq!(parse_qemu_version("10.x"), None);
     }
 
     #[test]
@@ -776,18 +720,6 @@ mod tests {
         // An omitted qcow2 still serializes as null, as it did before it moved into BootDiskConfig.
         let serialized = serde_json::to_value(&omitted).expect("serialize without qcow2");
         assert_eq!(serialized.get("qcow2"), Some(&serde_json::Value::Null));
-    }
-
-    #[test]
-    fn every_distribution_default_qemu_version_is_parseable() {
-        for name in SUPPORTED_DISTRIBUTIONS.names() {
-            let def = SUPPORTED_DISTRIBUTIONS.find(name).unwrap();
-            assert!(
-                parse_qemu_version(def.qemu_default_version).is_some(),
-                "default QEMU version '{}' for {name} is not parseable",
-                def.qemu_default_version
-            );
-        }
     }
 
     #[test]

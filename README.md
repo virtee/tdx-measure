@@ -29,21 +29,14 @@ This project is a fork of dstack-mr from the [Dstack-TEE/dstack](https://github.
       --platform-only                       Compute MRTD and RTMR0 only
       --runtime-only                        Compute RTMR1 and RTMR2 only
       --transcript <TRANSCRIPT>             Write a human-readable transcript of metadata for the selected measurements to a file
-      --distribution <DISTRIBUTION>         Set distribution, which brings default QEMU version, QEMU source, QEMU base image, and OVMF versions.
+      --distribution <DISTRIBUTION>         Set distribution, which brings default QEMU and OVMF versions.
       --qemu-version <QEMU_VERSION>         If provided with --distribution, overwrite distribution default.
                                             Without --distribution, set the QEMU version.
-      --qemu-source <QEMU_SOURCE>           If provided with --distribution, overwrite distribution default.
-                                            Without --distribution, set the QEMU source.
-                                            QEMU package source: main | ppa:<OWNER>/<NAME>
-                                            Must be paired with --qemu-base-image
-      --qemu-base-image <QEMU_BASE_IMAGE>   If provided with --distribution, overwrite distribution default.
-                                            Without --distribution, set the QEMU base OCI image.
-                                            Full reference including digest, e.g. ubuntu:26.04@sha256:...
-                                            Must be paired with --qemu-source
+                                            Official QEMU release version: X.Y.Z or X.Y.Z-rcN (e.g. 10.2.1)
       --ovmf-version <OVMF_VERSION>         Select or override the OVMF version (accepted: edk2-stableYYYYMM or YYYY.MM-N[ubuntuN[.N]][+SUFFIX])
       --create-acpi-tables                  Dynamically generate ACPI tables.
                                             Only valid with direct boot and RTMR0 selected
-                                            Requires --distribution or both --qemu-source and --qemu-base-image.
+                                            Requires --qemu-version or --distribution.
   -h, --help                                Print help
   -V, --version                             Print version
 ```
@@ -90,7 +83,6 @@ Once you know which inputs your measurements require, use the following rules to
   Only a nonempty resulting command line is measured.
   If `direct.cmdline` is also omitted or empty, no events are extended and RTMR2 remains 48 zero bytes (so the `direct` section may be empty).
   A nonempty initrd still adds the version-dependent argument and contributes its digest, even when `direct.cmdline` is empty.
-- QEMU version lookup: An empty `--qemu-version` resolves the archive tip only when calculating direct-boot RTMR1 or [generating ACPI tables](#generating-acpi-tables).
 - File paths: Input paths must point to existing files or directories.
   Omit optional paths instead of setting them to empty strings.
   When [generating ACPI tables](#generating-acpi-tables) (direct boot with RTMR0 selected), `boot_config.acpi_tables` is a nonempty output path instead of an input path and `boot_config.cpus` is required.
@@ -321,26 +313,30 @@ These are calculated by the tool automatically.
 When `--create-acpi-tables` is passed, the tool builds a small Docker image that patches QEMU to dump `etc/acpi/tables` and exits before TD entry.
 This requires a working `docker` (with buildx) and, when `accel: "kvm"` is in effect, KVM on the host.
 
-The three parameters that control QEMU — version (`--qemu-version`), package source (`--qemu-source`), and base OCI image (`--qemu-base-image`) — can be supplied in one of three ways:
+The generated ACPI tables depend only on the official QEMU release (`--qemu-version`) and the `qemu` shape in the metadata.
+The tool downloads `qemu-<version>.tar.xz` from [download.qemu.org](https://download.qemu.org), verifies its signature against the QEMU release signing key pinned in [`qemu-release-key.asc`](qemu-release-key.asc), and builds it in a single pinned build image, so no distribution package or archive is involved.
+QEMU 8.x releases are built with Intel's TDX edge-trigger ACPI patch, which the QEMU 8.x builds on TDX hosts carry, so their interrupts are reported as in a TD.
+Distribution package versions such as `1:10.2.1+ds-1ubuntu4` are rejected; pass the upstream release they are based on (`10.2.1`).
+Distribution patches that change ACPI generation are therefore not modeled.
 
-- **Distribution only** (`--distribution`): all three values are resolved from a known-good pin for the given distribution (`1:9.2.1+ds-1ubuntu4+tdx2.0~ppa2` for `ubuntu:25.04`, `1:10.2.1+ds-1ubuntu4` for `ubuntu:26.04`), so the same metadata and CLI flags always produce the same ACPI bytes regardless of when the run happens.
-- **Distribution with overrides**: `--distribution` sets the defaults and individual flags (`--qemu-version`, `--qemu-source`, `--qemu-base-image`) override specific values — useful, for example, to validate a Stable Release Update (a post-release Ubuntu bug-fix package) or to fetch the latest QEMU published for the base image's release (e.g., `resolute` for `ubuntu:26.04`) by passing `""` for `--qemu-version`.
-- **Explicit parameters only**: omit `--distribution` and supply `--qemu-source` and `--qemu-base-image` directly; in this case `--qemu-version` is also available but optional.
+The QEMU version is resolved in this order:
+
+- An explicit `--qemu-version` always wins.
+- Otherwise the distribution default is used (`9.2.1` for `ubuntu:25.04`, `10.2.1` for `ubuntu:26.04`).
+
+The same metadata and CLI flags always produce the same ACPI bytes regardless of when the run happens.
 
 The following examples illustrate the common invocation patterns:
 
 ```
-# Use distribution's pinned QEMU version (default):
+# Use an explicit QEMU release; no distribution is needed:
+--qemu-version 8.1.3 --create-acpi-tables
+
+# Use the distribution's default QEMU release:
 --distribution ubuntu:26.04 --create-acpi-tables
 
-# Override with an explicit QEMU version:
---distribution ubuntu:26.04 --create-acpi-tables --qemu-version '1:10.2.1+ds-1ubuntu5'
-
-# Fetch the latest QEMU for the distribution's release:
---distribution ubuntu:26.04 --create-acpi-tables --qemu-version ""
-
-# Without --distribution, provide explicit QEMU parameters:
---qemu-source main --qemu-base-image 'ubuntu:26.04@sha256:...' --create-acpi-tables
+# Override the distribution's default QEMU release:
+--distribution ubuntu:26.04 --create-acpi-tables --qemu-version 10.1.0
 ```
 
 #### Generating metadata from a QEMU command line
